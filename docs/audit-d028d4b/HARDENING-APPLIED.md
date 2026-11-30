@@ -1,6 +1,6 @@
 # Claude Cage 0.2.2 第一阶段安全加固交付报告
 
-第二阶段的供应链锁定、TLS 与隐私加固另有交付报告。[第二阶段实施与离线验收](HARDENING-STAGE2-APPLIED.md)
+三阶段汇总、Windows DPAPI 和原生会话验收见[第三阶段收官报告](HARDENING-STAGE3-APPLIED.md)。供应链锁定和 TLS 加固见[第二阶段实施与离线验收](HARDENING-STAGE2-APPLIED.md)。
 
 ## 交付与验收结论
 
