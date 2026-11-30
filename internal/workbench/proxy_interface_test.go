@@ -404,14 +404,14 @@ func TestSettingsProbeRebindsActiveCoreOnlyWithoutBootstrapPreflight(t *testing.
 		t.Fatal(err)
 	}
 	p.Selected = p.Sources[0].Nodes[0].ID
-	p.Revision = managedproxy.Token()
+	p.Revision = managedproxy.NewRuntimeRevision()
 	p.BootstrapDNS = []string{"https://1.1.1.1/dns-query"}
 	p.GuestDNS = []string{"https://1.1.1.1/dns-query"}
-	if err := p.Save(s.profile); err != nil {
-		t.Fatal(err)
-	}
 	cfg, err := loadConfig(s.configPath)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Save(s.profile); err != nil {
 		t.Fatal(err)
 	}
 	cfg.ProxyURL = p.Endpoint()
@@ -602,8 +602,11 @@ func TestProxyInterfaceRebindInvalidatesBindingCheck(t *testing.T) {
 	prevValidate, prevStart := validateProxyCore, startProxyCore
 	t.Cleanup(func() { validateProxyCore, startProxyCore = prevValidate, prevStart })
 	validateProxyCore = func(context.Context, string, managedproxy.Store) error { return nil }
-	// Leave config.yaml untouched so only the rebind itself drops the pass.
-	startProxyCore = func(managedproxy.RuntimeTransaction, context.Context, managedproxy.Store) error { return nil }
+	// The real switch removes the retired runtime file. Publish the same
+	// binding from the new core, so the verification must run again.
+	startProxyCore = func(managedproxy.RuntimeTransaction, context.Context, managedproxy.Store) error {
+		return os.WriteFile(filepath.Join(managedproxy.Dir(s.profile), "config.yaml"), []byte("interface-name: en0\n"), 0600)
+	}
 	for range 2 {
 		if err := s.ensureProxyInterfaceBeforeUse(context.Background()); err != nil {
 			t.Fatal(err)

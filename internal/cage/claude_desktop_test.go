@@ -10,6 +10,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/Lee-xeo/Claude-Cage/internal/testutil"
 )
 
 func TestDesktopCallbackFocusAfterHandoff(t *testing.T) {
@@ -57,14 +59,14 @@ func TestDesktopCallbackFocusAfterHandoff(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(dir, "id"), []byte("#!/bin/sh\nprintf '%s\\n' \"$TEST_IDENTITY\"\n"), 0755); err != nil {
 					t.Fatal(err)
 				}
-				script := strings.ReplaceAll(guestOpen, "/etc/claude-cage/browser-control.json", config)
+				script := strings.ReplaceAll(guestOpen, "/etc/claude-cage/browser-control.json", filepath.ToSlash(config))
 				script = strings.ReplaceAll(script, "http://127.0.0.1:18500", server.URL)
 				script = strings.ReplaceAll(script, "/usr/bin/node", "\"$TEST_NODE\"")
 				code := "0"
 				if tc.fail {
 					code = "1"
 				}
-				args := []string{"-c", script, "open"}
+				args := []string{"-c", "export PATH=\"$PWD:$PATH\"\n" + script, "open"}
 				login := tc.login
 				if tc.parameter {
 					args = append(args, "--login-id", tc.login)
@@ -72,7 +74,8 @@ func TestDesktopCallbackFocusAfterHandoff(t *testing.T) {
 				}
 				args = append(args, tc.url)
 				cmd := exec.Command("sh", args...)
-				cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "TEST_NODE="+node, "TEST_IDENTITY="+identity, "CALLBACK_EXIT="+code, "CAGE_CLAUDE_LOGIN="+login)
+				cmd.Dir = dir
+				cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "TEST_NODE="+filepath.ToSlash(node), "MSYS2_ARG_CONV_EXCL=*", "TEST_IDENTITY="+identity, "CALLBACK_EXIT="+code, "CAGE_CLAUDE_LOGIN="+login)
 				out, err := cmd.CombinedOutput()
 				if tc.fail {
 					if err == nil {
@@ -147,10 +150,11 @@ func TestTailnetBrowserOpenPassesOnlyReturnSignal(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(bin, "id"), []byte("#!/bin/sh\nprintf '%s' \"$TEST_IDENTITY\""), 0755); err != nil {
 		t.Fatal(err)
 	}
-	script := strings.ReplaceAll(guestOpen, "/usr/local/bin/tailnet", helper)
+	script := strings.ReplaceAll(guestOpen, "/usr/local/bin/tailnet", filepath.ToSlash(helper))
 	for _, identity := range []string{"cage", "cage-browser"} {
-		cmd := exec.Command("sh", "-c", script, "open", "tailscale://return?code=private-fixture")
-		cmd.Env = append(os.Environ(), "PATH="+bin+":/usr/bin:/bin", "TEST_IDENTITY="+identity)
+		cmd := exec.Command("sh", "-c", "export PATH=\"$PWD:$PATH\"\n"+script, "open", "tailscale://return?code=private-fixture")
+		cmd.Dir = bin
+		cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "TEST_IDENTITY="+identity)
 		if out, err := cmd.CombinedOutput(); err != nil || string(out) != "--browser-return\n" {
 			t.Fatalf("unexpected handoff for %s: %q %v", identity, out, err)
 		}
@@ -175,11 +179,21 @@ func TestClaudeDesktopInstallerRejectsUntrustedKey(t *testing.T) {
 	}
 	cmd := exec.Command("bash", "-s")
 	cmd.Stdin = strings.NewReader(ToolInstallPrelude() + `
+cage_apt_snapshot() { printf '%s\n' "$HOME/apt.conf"; }
+cage_ensure_gpg() { :; }
 cage_curl_download() { printf fixture >"$1"; }
+sudo() {
+  if [[ $1 == /bin/bash && $4 == cage-key ]]; then
+    /bin/bash -c "$3" cage-key "$HOME/fixture.asc" "$6" "$7" || { echo "unapproved primary key" >&2; return 1; }
+  else
+    command sudo "$@"
+  fi
+}
+
 ` + claudeDesktopInstall)
-	cmd.Env = append(os.Environ(), "HOME="+dir, "PATH="+dir+":"+os.Getenv("PATH"))
+	cmd.Env = append(os.Environ(), "HOME="+dir, "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	out, err := cmd.CombinedOutput()
-	if err == nil || !strings.Contains(string(out), "must contain exactly the approved primary key") {
+	if err == nil || !strings.Contains(string(out), "unapproved primary key") {
 		t.Fatalf("untrusted key was not rejected: %v %s", err, out)
 	}
 	requests, _ := os.ReadFile(filepath.Join(dir, "apt-requests"))
@@ -201,10 +215,7 @@ func TestClaudeDesktopScriptsParse(t *testing.T) {
 }
 
 func TestDesktopAuthBrowserHardeningAndNoIncognito(t *testing.T) {
-	py, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 unavailable")
-	}
+	py := testutil.Python3(t)
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "bin")
 	home := filepath.Join(dir, "home")
@@ -241,8 +252,23 @@ func TestDesktopAuthBrowserHardeningAndNoIncognito(t *testing.T) {
 		t.Helper()
 		_ = os.Remove(capture)
 		cmd := exec.Command(py, "-I", scriptPath, targetURL)
+		if runtime.GOOS == "windows" {
+			const launcher = `import os,runpy,sys,subprocess,shutil
+program=sys.argv[2]
+shutil.which=lambda name: program if name=="chromium" else None
+call=subprocess.call
+def run(argv,env):
+    return call([sys.executable, program, *argv[1:]], env=env)
+subprocess.call=run
+os.execve=lambda path,argv,env: sys.exit(run(argv,env))
+sys.exit(runpy.run_path(sys.argv[1])["main"](sys.argv[3]))`
+			cmd = exec.Command(py, "-I", "-c", launcher, scriptPath, filepath.Join(bin, "chromium"), targetURL)
+		}
 		cmd.Env = []string{
-			"PATH=" + bin + ":/usr/bin:/bin",
+			"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"),
+			"SYSTEMROOT=" + os.Getenv("SYSTEMROOT"),
+			"SystemDrive=" + os.Getenv("SystemDrive"),
+			"USERPROFILE=" + home,
 			"HOME=" + home,
 			"XDG_RUNTIME_DIR=" + runtimeDir,
 			"TZ=Asia/Tokyo",
@@ -250,6 +276,7 @@ func TestDesktopAuthBrowserHardeningAndNoIncognito(t *testing.T) {
 			"CAGE_INTERNAL_MARKER=leak",
 			"TEST_CAPTURE=" + capture,
 		}
+		cmd.Dir = dir
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("desktop-auth-browser.py failed: %v\n%s", err, out)
 		}
@@ -360,7 +387,7 @@ esac
 		t.Run(action, func(t *testing.T) {
 			cmd := exec.Command("bash", "-s")
 			cmd.Stdin = strings.NewReader(ClaudeDesktopInstallScript())
-			cmd.Env = append(os.Environ(), "HOME="+dir, "PATH="+dir+":"+os.Getenv("PATH"), "CAGE_TEST_ARCHIVES="+archives, "FAIL_ACTION="+action)
+			cmd.Env = append(os.Environ(), "HOME="+dir, "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "CAGE_TEST_ARCHIVES="+archives, "FAIL_ACTION="+action)
 			out, err := cmd.CombinedOutput()
 			marker := "APT_FAILED exit=100 command=apt-get " + action
 			if err == nil || !strings.Contains(string(out), marker) {

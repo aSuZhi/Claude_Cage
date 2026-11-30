@@ -10,7 +10,7 @@ import (
 	"github.com/Lee-xeo/Claude-Cage/internal/version"
 )
 
-func TestAboutUsesLocalBuildAndAuthenticatedUpdateEgress(t *testing.T) {
+func TestAboutUsesLocalBuildAndDisablesOnlineUpdates(t *testing.T) {
 	// Proxy lookup prefers the lowercase name, so isolate both spellings from the host.
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
 	t.Setenv("https_proxy", "http://127.0.0.1:1")
@@ -40,7 +40,7 @@ func TestAboutUsesLocalBuildAndAuthenticatedUpdateEgress(t *testing.T) {
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &check) != nil {
 		t.Fatalf("%d %s", w.Code, w.Body.String())
 	}
-	if check.Source.Status != "failed" || check.Release.Status != "failed" {
+	if check.Source.Status != "disabled" || check.Release.Status != "disabled" {
 		t.Fatalf("%+v", check)
 	}
 	if strings.Contains(w.Body.String(), "secret") {

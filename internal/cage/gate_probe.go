@@ -15,6 +15,7 @@ import (
 	"net/http/httptrace"
 	"net/netip"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -311,7 +312,9 @@ func dialFailureError(failure managedproxy.DialFailure, reported []string, close
 
 func connectionInterrupted(err error) bool {
 	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED)
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED) ||
+		// Winsock reports WSAECONNABORTED / WSAECONNRESET, not POSIX errno.
+		runtime.GOOS == "windows" && (errors.Is(err, syscall.Errno(10053)) || errors.Is(err, syscall.Errno(10054)))
 }
 
 // coreInterfaceDialRefused reports whether the managed proxy core logged a

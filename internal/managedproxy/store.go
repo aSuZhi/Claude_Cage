@@ -64,7 +64,7 @@ func (src Source) RevokesTLS(previous Source) bool {
 }
 
 type Store struct {
-	wireDigest   [32]byte
+	wireEnvelope []byte
 	Version      int                          `json:"version"`
 	Port         int                          `json:"port"`
 	Auth         string                       `json:"auth"`
@@ -171,14 +171,18 @@ func Load(profile string) (Store, error) {
 	if err != nil {
 		return Store{}, err
 	}
-	defer clear(wire)
 	b, err := record.Open(wire)
 	if err != nil {
+		clear(wire)
 		return Store{}, err
 	}
 	defer clear(b)
 	value, err := parseStore(b, false)
-	value.wireDigest = sha256.Sum256(wire)
+	if err == nil {
+		value.wireEnvelope = wire
+	} else {
+		clear(wire)
+	}
 	return value, err
 }
 
@@ -239,6 +243,13 @@ func (s *Store) Save(profile string) error {
 	return WithRuntimeTransaction(profile, func(tx RuntimeTransaction) error { return tx.Save(s) })
 }
 
+func (s Store) wireDigest() [32]byte {
+	if s.wireEnvelope == nil {
+		return [32]byte{}
+	}
+	return sha256.Sum256(s.wireEnvelope)
+}
+
 func (s *Store) save(profile string) error {
 	b, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
@@ -248,9 +259,9 @@ func (s *Store) save(profile string) error {
 	if len(b) > maxStoreSize {
 		return errors.New("代理来源配置总大小超过 32 MiB，请减少来源或节点；原配置已保留")
 	}
-	digest, err := sourcesFile(profile).SaveIfCurrent(b, s.wireDigest)
+	wire, err := sourcesFile(profile).SaveEnvelopeIfCurrent(b, s.wireDigest())
 	if err == nil {
-		s.wireDigest = digest
+		s.wireEnvelope = wire
 	}
 	return err
 }

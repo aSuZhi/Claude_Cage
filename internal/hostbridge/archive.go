@@ -227,7 +227,7 @@ func InstallArchive(data []byte, expectedName, dir, appVersion string) (Manifest
 	if err := unpackPlugin(data, expectedName, staging); err != nil {
 		return Manifest{}, err
 	}
-	manifest, err := LoadManifest(filepath.Join(staging, expectedName))
+	manifest, err := LoadInstalledManifest(filepath.Join(staging, expectedName))
 	if err != nil {
 		return Manifest{}, err
 	}

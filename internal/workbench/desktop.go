@@ -69,19 +69,14 @@ func controllerRequestBudget(path string) time.Duration {
 
 func openController(profile string) (*controllerClient, error) {
 	path := filepath.Join(profile, "control.json")
-	if err := host.CheckPrivateFile(path); err != nil {
-		if os.IsNotExist(err) {
-			return nil, errControllerUnavailable
-		}
-		return nil, err
-	}
-	b, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
+	b, err := host.ReadPrivateBytes(path, 64<<10)
+	if os.IsNotExist(err) || errors.Is(err, host.ErrPrivateFileReplaced) {
 		return nil, errControllerUnavailable
 	}
 	if err != nil {
 		return nil, err
 	}
+	defer clear(b)
 	var record controlFile
 	if json.Unmarshal(b, &record) != nil || record.Port < 1024 || record.Port > 65535 || len(record.Token) != 64 || record.PID < 1 {
 		return nil, errors.New("后台记录无效，请保留现有环境并检查私有配置。")

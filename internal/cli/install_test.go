@@ -1,9 +1,12 @@
 package cli
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/paths"
@@ -24,14 +27,14 @@ func TestInstall(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if te.run("install") != 0 || !strings.Contains(te.out(), "Linked "+link+" -> "+exe) || !strings.Contains(te.out(), "is not on your PATH") {
+	if te.run("install") != 0 || !(strings.Contains(te.out(), "Linked "+link+" -> "+exe) || strings.Contains(te.out(), "Installed "+link+", a copy of "+exe)) || !strings.Contains(te.out(), "is not on your PATH") {
 		t.Fatalf("install: %s", te.out())
 	}
 	if !strings.Contains(te.out(), "agent-vm setup     # build the base VM, once") {
 		t.Errorf("next step: %s", te.out())
 	}
-	if t2, _ := os.Readlink(link); t2 != exe {
-		t.Errorf("link: %q", t2)
+	if !ours(link, exe) {
+		t.Fatal("installed executable identity differs")
 	}
 	if te.run("install") != 0 || !strings.Contains(te.out(), "already linked") {
 		t.Errorf("again: %s", te.out())
@@ -71,19 +74,26 @@ func TestInstall(t *testing.T) {
 	}
 	// A dangling link of someone else's: refused, left.
 	os.Remove(link)
-	os.Symlink(filepath.Join(home, "gone"), link)
-	if te.run("install") != 1 || !strings.Contains(te.out(), "already exists and is not a link to") {
-		t.Errorf("dangling link: %s", te.out())
-	}
-	// 0.2's link to its agent-vm.sh: replaced.
-	os.Remove(link)
-	os.Symlink(filepath.Join(home, "agent-vm", "agent-vm.sh"), link)
-	if te.run("install") != 0 || !strings.Contains(te.out(), "Replacing "+link) {
-		t.Errorf("0.2's link: %s", te.out())
-	}
-	if t2, _ := os.Readlink(link); t2 != exe {
-		t.Errorf("link after 0.2's: %q", t2)
-	}
+	t.Run("symbolic links", func(t *testing.T) {
+		if err := os.Symlink(filepath.Join(home, "gone"), link); err != nil {
+			if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+				t.Skipf("file symlink privilege unavailable: %v", err)
+			}
+			t.Fatal(err)
+		}
+		if te.run("install") != 1 || !strings.Contains(te.out(), "already exists and is not a link to") {
+			t.Errorf("dangling link: %s", te.out())
+		}
+		// 0.2's link to its agent-vm.sh: replaced.
+		os.Remove(link)
+		os.Symlink(filepath.Join(home, "agent-vm", "agent-vm.sh"), link)
+		if te.run("install") != 0 || !strings.Contains(te.out(), "Replacing "+link) {
+			t.Errorf("0.2's link: %s", te.out())
+		}
+		if !ours(link, exe) {
+			t.Error("old installation not replaced")
+		}
+	})
 	// A copy an earlier install recorded, since updated: replaced, and
 	// removed by uninstall.
 	os.Remove(link)

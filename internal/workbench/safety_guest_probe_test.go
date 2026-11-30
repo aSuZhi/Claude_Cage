@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/testutil"
 )
 
 func boolp(v bool) *bool { return &v }
@@ -45,10 +46,7 @@ func TestSafetyProbeBoundaryReportsLinuxEvidence(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Linux probe requires POSIX file flags")
 	}
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 not installed")
-	}
+	python := testutil.Python3(t)
 	dir := t.TempDir()
 	resolver := filepath.Join(dir, "resolv.conf")
 	if err := os.WriteFile(resolver, []byte("nameserver 127.0.0.53\nnameserver 192.168.5.2\n"), 0600); err != nil {

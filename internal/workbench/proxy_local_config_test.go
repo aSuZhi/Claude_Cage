@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -32,7 +33,7 @@ func configImportRequest(s *Server, method, path, body string, trusted bool) *ht
 func TestImportLocalConfigTrustStalenessValidationAndIdempotency(t *testing.T) {
 	s := testServer(t)
 	cfg, _ := loadConfig(s.configPath)
-	cfg.ProxyRevision = ""
+	cfg.ProxyURL, cfg.ProxyRevision = cage.DefaultConfig().ProxyURL, ""
 	if err := writePrivate(s.configPath, cfg); err != nil {
 		t.Fatal(err)
 	}

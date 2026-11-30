@@ -1,0 +1,30 @@
+diff --git a/pkg/sshutil/sshutil.go b/pkg/sshutil/sshutil.go
+index 154d32c1..58fa6705 100644
+--- a/pkg/sshutil/sshutil.go
++++ b/pkg/sshutil/sshutil.go
+@@ -306,7 +306,6 @@ func DefaultPubKeys(ctx context.Context, loadDotSSH bool) ([]PubKey, error) {
+ 		}
+ 		if err := lockutil.WithDirLock(configDir, func() error {
+ 			// no passphrase, no user@host comment
+-			privPath := filepath.Join(configDir, filenames.UserPrivateKey)
+ 			keygenExe := "ssh-keygen"
+ 			if runtime.GOOS == "windows" {
+ 				sshExe, sshErr := NewSSHExe()
+@@ -314,13 +313,12 @@ func DefaultPubKeys(ctx context.Context, loadDotSSH bool) ([]PubKey, error) {
+ 					return sshErr
+ 				}
+ 				keygenExe = companionForSSH(sshExe, "ssh-keygen")
+-				privPath, err = PathForSSH(ctx, sshExe, privPath)
+-				if err != nil {
+-					return err
+-				}
+ 			}
+ 			keygenCmd := exec.CommandContext(ctx, keygenExe, "-t", "ed25519", "-q", "-N", "",
+-				"-C", "lima", "-f", privPath)
++				"-C", "lima", "-f", filenames.UserPrivateKey)
++			// Resolve the filename in the locked native directory. A separate
++			// MSYS process may map cygpath's /tmp alias to a different host path.
++			keygenCmd.Dir = configDir
+ 			logrus.Debugf("executing %v", keygenCmd.Args)
+ 			if out, err := keygenCmd.CombinedOutput(); err != nil {
+ 				return fmt.Errorf("failed to run %v: %#q: %w", keygenCmd.Args, string(out), err)

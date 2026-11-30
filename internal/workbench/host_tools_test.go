@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
+	"github.com/Lee-xeo/Claude-Cage/internal/testutil"
 )
 
 func TestHostToolDirsListsTheCurrentProjectFirst(t *testing.T) {
@@ -47,10 +48,7 @@ func TestHostToolsTokenIsKeptAcrossStarts(t *testing.T) {
 // The script receives the entry on stdin and writes it into the profile of
 // whichever home it runs in.
 func TestHostToolsConfigInputWritesTheEntry(t *testing.T) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 is unavailable")
-	}
+	python := testutil.Python3(t)
 	home := t.TempDir()
 	cmd := exec.Command(python, "-", "computer", "add")
 	// Python finds the home folder through USERPROFILE on Windows.
@@ -73,10 +71,7 @@ func TestHostToolsConfigInputWritesTheEntry(t *testing.T) {
 // The relay is what the desktop app starts: messages written to its stdin
 // must reach the tools and the answers must come back on its stdout.
 func TestHostToolsRelayCarriesAToolCall(t *testing.T) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 is unavailable")
-	}
+	python := testutil.Python3(t)
 	dir := t.TempDir()
 	token, err := hostbridge.NewToken()
 	if err != nil {
@@ -151,10 +146,7 @@ func TestHostToolsRelayCarriesAToolCall(t *testing.T) {
 // With the server gone the client gets an error for its request rather
 // than silence.
 func TestHostToolsRelayAnswersWhenTheServerIsGone(t *testing.T) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 is unavailable")
-	}
+	python := testutil.Python3(t)
 	dir := t.TempDir()
 	relay := filepath.Join(dir, "relay.py")
 	endpoint := filepath.Join(dir, "endpoint.json")
@@ -182,6 +174,7 @@ func TestHostToolsViewListsPluginFolders(t *testing.T) {
 		}
 	}
 	write("clock", `{"name":"clock","version":"1.0.0","description":"Tells the time","permissions":[],"command":["python3","server.py"]}`)
+	write("guest-clock", `{"name":"guest-clock","version":"1.0.0","description":"Tells the time","permissions":[],"kind":"guest","engines":{"cage":">=0.1.0"},"contributes":{"mcpServers":[{"id":"main","command":["python3","server.py"]}]}}`)
 	write("broken", `{"name":"broken"}`)
 	write("renamed", `{"name":"other","version":"1","description":"A plugin.","permissions":["files"],"command":["x"]}`)
 	write("notes", "")
@@ -195,14 +188,17 @@ func TestHostToolsViewListsPluginFolders(t *testing.T) {
 		names = append(names, plugin.Name)
 		byName[plugin.Name] = plugin
 	}
-	if want := []string{"commands", "broken", "clock", "renamed"}; !reflect.DeepEqual(names, want) {
-		t.Fatalf("plugins %v, want %v", names, want)
+	if want := []string{"commands", "guest-clock"}; !reflect.DeepEqual(names, want) {
+		t.Fatalf("visible plugins %v, want %v", names, want)
 	}
-	if clock := byName["clock"]; clock.Loaded || clock.Supported || clock.Problem == "" || clock.Version != "1.0.0" || clock.Permissions == nil {
-		t.Fatalf("clock %+v", clock)
+	if _, err := hostbridge.LoadInstalledManifest(filepath.Join(s.hostPluginDir(), "clock")); !errors.Is(err, hostbridge.ErrHostPluginDisabled) {
+		t.Fatal(err)
 	}
-	if byName["clock"].Enabled || !byName["commands"].Enabled {
-		t.Fatalf("plugins start turned on: %+v", view.Plugins)
+	if clock := byName["guest-clock"]; clock.Kind != hostbridge.KindGuest || !clock.Supported || !clock.Enabled || clock.Loaded || clock.Version != "1.0.0" || clock.Permissions == nil {
+		t.Fatal(clock)
+	}
+	if !byName["commands"].BuiltIn || !byName["commands"].Enabled {
+		t.Fatal(byName["commands"])
 	}
 	if err := s.setHostPluginOn("clock", false); err != nil {
 		t.Fatal(err)
@@ -236,9 +232,6 @@ func TestHostToolsViewListsPluginFolders(t *testing.T) {
 	}
 	if s.removeHostPlugin("../x") == nil || s.removeHostPlugin("clock") == nil {
 		t.Fatal("removed something that is not an installed plugin")
-	}
-	if byName["broken"].Problem == "" || byName["renamed"].Problem == "" || !byName["commands"].BuiltIn {
-		t.Fatalf("plugins %+v", view.Plugins)
 	}
 	if len(byName["commands"].Prompts) != 1 || byName["commands"].Prompts[0].Name != "commands" {
 		t.Fatalf("commands prompts %+v", byName["commands"].Prompts)
@@ -315,7 +308,7 @@ func TestMissingProgramMessageAndProjectPlaceholderHelpers(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(blenderDir, hostbridge.ManifestFile), []byte(
-		`{"name":"blender","version":"0.1.0","description":"Blender","permissions":["files"],"command":["uv","run","--with","blender-mcp==1.3.1","python","server.py","--root","${PROJECT_DIR}"]}`,
+		`{"name":"blender","version":"0.1.0","description":"Blender","permissions":["files"],"kind":"guest","engines":{"cage":">=0.1.0"},"contributes":{"mcpServers":[{"id":"main","command":["uv","run","--with","blender-mcp==1.3.1","python","server.py","--root","${PROJECT_DIR}"]}]}}`,
 	), 0o644); err != nil {
 		t.Fatal(err)
 	}

@@ -143,7 +143,8 @@ func TestSetupPreinstall(t *testing.T) {
 // wizardRun is setupRun on a terminal, answering the wizard.
 func wizardRun(t *testing.T, answers ...string) (*testEnv, []string) {
 	t.Helper()
-	te := newTestEnv(t, vmtest.New(), answers...)
+	// An empty answer sequence still represents an interactive terminal.
+	te := newTestEnv(t, vmtest.New(), append([]string{}, answers...)...)
 	host.CPUs = func() int { return 64 }
 	host.MemGiB = func() int { return 256 }
 	var stdin []string

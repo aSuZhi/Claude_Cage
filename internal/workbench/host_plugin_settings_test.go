@@ -42,7 +42,7 @@ func settingText(value string) *string { return &value }
 
 func TestPluginSettingsAreKeptAndGiven(t *testing.T) {
 	s := testServer(t)
-	manifest := installSettingsPlugin(t, s, hostbridge.KindHost)
+	manifest := installSettingsPlugin(t, s, hostbridge.KindGuest)
 	ctx := context.Background()
 	_, err := s.pluginSettingsEnv(ctx, manifest)
 	if missing, ok := errors.AsType[*hostbridge.MissingSettingsError](err); !ok || !slices.Equal(missing.Settings, []string{"URL", "Token"}) {
@@ -62,7 +62,7 @@ func TestPluginSettingsAreKeptAndGiven(t *testing.T) {
 			t.Errorf("%s: saved", name)
 		}
 	}
-	if err := s.savePluginSettings("notes", map[string]*string{"url": settingText("https://example.com"), "token": settingText("tok'en $1"), "debug": settingText("true")}, false); err != nil {
+	if err := s.savePluginSettings("notes", map[string]*string{"url": settingText("https://example.com"), "token": settingText("tok'en $1"), "debug": settingText("true")}, true); err != nil {
 		t.Fatal(err)
 	}
 	env, err := s.pluginSettingsEnv(ctx, manifest)
@@ -101,15 +101,15 @@ func TestPluginSettingsAreKeptAndGiven(t *testing.T) {
 
 func TestPluginSecretsNeedCageUnlocked(t *testing.T) {
 	s := testServer(t)
-	manifest := installSettingsPlugin(t, s, hostbridge.KindHost)
-	if err := s.savePluginSettings("notes", map[string]*string{"url": settingText("u"), "token": settingText("one"), "extra": settingText("two")}, false); err != nil {
+	manifest := installSettingsPlugin(t, s, hostbridge.KindGuest)
+	if err := s.savePluginSettings("notes", map[string]*string{"url": settingText("u"), "token": settingText("one"), "extra": settingText("two")}, true); err != nil {
 		t.Fatal(err)
 	}
 	s.account.lock()
 	if _, err := s.pluginSettingsEnv(context.Background(), manifest); !errors.Is(err, errPluginSecretsLocked) {
 		t.Fatalf("locked: %v", err)
 	}
-	if err := s.savePluginSettings("notes", map[string]*string{"token": settingText("three")}, false); err == nil {
+	if err := s.savePluginSettings("notes", map[string]*string{"token": settingText("three")}, true); err == nil {
 		t.Fatal("saved a secret while locked")
 	}
 	// Plain values can still change.
@@ -120,7 +120,7 @@ func TestPluginSecretsNeedCageUnlocked(t *testing.T) {
 	// plugin of the same name installed later.
 	s.forgetPluginSettings("notes")
 	s.account.setKey(make([]byte, 32))
-	if err := s.savePluginSettings("notes", map[string]*string{"url": settingText("u"), "token": settingText("four")}, false); err != nil {
+	if err := s.savePluginSettings("notes", map[string]*string{"url": settingText("u"), "token": settingText("four")}, true); err != nil {
 		t.Fatal(err)
 	}
 	env, err := s.pluginSettingsEnv(context.Background(), manifest)
@@ -172,13 +172,13 @@ func TestGuestPluginSecretsNeedConsent(t *testing.T) {
 
 func TestSetHostToolsSavesPluginSettings(t *testing.T) {
 	s := testServer(t)
-	installSettingsPlugin(t, s, hostbridge.KindHost)
+	installSettingsPlugin(t, s, hostbridge.KindGuest)
 	view := s.hostToolsView()
 	index := slices.IndexFunc(view.Plugins, func(plugin hostPluginView) bool { return plugin.Name == "notes" })
 	if index < 0 || !view.Plugins[index].NeedsSettings || len(view.Plugins[index].Settings) != 5 {
 		t.Fatalf("view %+v", view.Plugins)
 	}
-	if err := s.savePluginSettings("notes", map[string]*string{"url": settingText("u"), "token": settingText("one")}, false); err != nil {
+	if err := s.savePluginSettings("notes", map[string]*string{"url": settingText("u"), "token": settingText("one")}, true); err != nil {
 		t.Fatal(err)
 	}
 	view = s.hostToolsView()

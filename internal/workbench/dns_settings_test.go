@@ -83,12 +83,12 @@ func TestSettingsDNSCheckRouteAndAgentCapabilityAreReadOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	store.Selected = store.Sources[0].Nodes[0].ID
-	store.Revision = managedproxy.Token()
-	if err := store.Save(s.profile); err != nil {
-		t.Fatal(err)
-	}
+	store.Revision = managedproxy.NewRuntimeRevision()
 	cfg, err := loadConfig(s.configPath)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Save(s.profile); err != nil {
 		t.Fatal(err)
 	}
 	cfg.ProxyURL = store.Endpoint()
@@ -171,14 +171,14 @@ func TestBootstrapDNSReplacementPreflightsCandidateCoreAndPreservesIsolation(t *
 			t.Fatal(err)
 		}
 		store.Selected = store.Sources[0].Nodes[0].ID
-		store.Revision = managedproxy.Token()
+		store.Revision = managedproxy.NewRuntimeRevision()
 		store.BootstrapDNS = []string{"https://1.1.1.1/dns-query"}
 		store.GuestDNS = []string{"https://1.1.1.1/dns-query"}
-		if err := store.Save(s.profile); err != nil {
-			t.Fatal(err)
-		}
 		cfg, err := loadConfig(s.configPath)
 		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Save(s.profile); err != nil {
 			t.Fatal(err)
 		}
 		cfg.ProxyURL = store.Endpoint()
@@ -281,7 +281,7 @@ func TestBootstrapDNSReplacementPreflightsCandidateCoreAndPreservesIsolation(t *
 					t.Fatal(err)
 				}
 				store.Selected = store.Sources[0].Nodes[0].ID
-				store.Revision = managedproxy.Token()
+				store.Revision = managedproxy.NewRuntimeRevision()
 				store.BootstrapDNS = []string{"https://1.1.1.1/dns-query"}
 				if err := store.Save(s.profile); err != nil {
 					t.Fatal(err)

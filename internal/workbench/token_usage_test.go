@@ -10,16 +10,12 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Lee-xeo/Claude-Cage/internal/testutil"
 )
 
 func TestTokenUsageCollector(t *testing.T) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		python, err = exec.LookPath("python")
-	}
-	if err != nil {
-		t.Skip("Python unavailable")
-	}
+	python := testutil.Python3(t)
 	cmd := exec.Command(python, "-I", "token_usage_test.py")
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("collector: %v\n%s", err, output)

@@ -51,7 +51,7 @@ esac
 			script := strings.ReplaceAll(APTBootstrapScript, ". /etc/os-release", ". \"$FIXTURE/os-release\"")
 			run := func() ([]byte, error) {
 				cmd := exec.Command("sh", "-c", script+"\nprintf continued >> \"$FIXTURE/continued\"\n")
-				cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "FIXTURE="+dir, "MODE="+mode, "TMPDIR="+dir)
+				cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "FIXTURE="+dir, "MODE="+mode, "TMPDIR="+dir)
 				return cmd.CombinedOutput()
 			}
 			out, err := run()
@@ -135,7 +135,7 @@ esac
 			script := strings.ReplaceAll(APTBootstrapScript, ". /etc/os-release", ". \"$FIXTURE/os-release\"")
 			script = strings.ReplaceAll(script, "/etc/ssl/certs/ca-certificates.crt", "$FIXTURE/ca.crt")
 			cmd := exec.Command("sh", "-c", script+"\nprintf continued >> \"$FIXTURE/continued\"\n")
-			cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "FIXTURE="+dir, "MODE="+tc.mode, "TMPDIR="+dir)
+			cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "FIXTURE="+dir, "MODE="+tc.mode, "TMPDIR="+dir)
 			out, err := cmd.CombinedOutput()
 			updates, _ := os.ReadFile(filepath.Join(dir, "updates"))
 			_, continued := os.Stat(filepath.Join(dir, "continued"))
@@ -182,7 +182,7 @@ esac
 			script := strings.ReplaceAll(APTBootstrapScript, ". /etc/os-release", ". \"$FIXTURE/os-release\"")
 			script = strings.ReplaceAll(script, "/var/lib/dpkg/updates", "$FIXTURE/updates")
 			cmd := exec.Command("sh", "-c", script+"\nprintf continued >> \"$FIXTURE/requests\"\n")
-			cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "FIXTURE="+dir, "MODE="+mode, "TMPDIR="+dir)
+			cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "FIXTURE="+dir, "MODE="+mode, "TMPDIR="+dir)
 			out, err := cmd.CombinedOutput()
 			requests, _ := os.ReadFile(filepath.Join(dir, "requests"))
 			want := map[string]string{"interrupted": "configure\ncontinued", "clean": "continued", "repair-fails": "configure\n"}[mode]
@@ -194,6 +194,9 @@ esac
 }
 func TestGuestInstallEntrypointsCheckAPTFirst(t *testing.T) {
 	for name, script := range map[string]string{"lima": DebianPrepareScript, "services": GuestSetup, "start": DefaultConfig().StartScript(), "tools": ToolsUpdateScript()} {
+		if name == "tools" {
+			_, script, _ = strings.Cut(script, "\ntrap cage_finish_verified_apt EXIT\n")
+		} // Ignore function definitions; check execution order.
 		gate := strings.Index(script, "CAGE_APT_BOOTSTRAP")
 		install := strings.Index(script, "apt-get install")
 		if gate < 0 || (install >= 0 && gate > install) {

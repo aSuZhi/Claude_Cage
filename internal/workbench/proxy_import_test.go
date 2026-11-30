@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"net/http"
 	"os"
 	"reflect"
@@ -18,7 +19,7 @@ import (
 func TestProxyImportAPIReportsPartialSuccessAndProtectsRefresh(t *testing.T) {
 	s := testServer(t)
 	cfg, _ := loadConfig(s.configPath)
-	cfg.ProxyRevision = ""
+	cfg.ProxyURL, cfg.ProxyRevision = cage.DefaultConfig().ProxyURL, ""
 	if err := writePrivate(s.configPath, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +112,7 @@ func TestProxyImportAndRefreshUseBundledCoreValidation(t *testing.T) {
 	}
 	s := testServer(t)
 	cfg, _ := loadConfig(s.configPath)
-	cfg.ProxyRevision = ""
+	cfg.ProxyURL, cfg.ProxyRevision = cage.DefaultConfig().ProxyURL, ""
 	if err := writePrivate(s.configPath, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +153,7 @@ const xhttpImport = `proxies: [{name: xhttp, type: vless, server: example.com, p
 func TestProxyImportAPIValidatesVLESSXHTTPWithCore(t *testing.T) {
 	s := testServer(t)
 	cfg, _ := loadConfig(s.configPath)
-	cfg.ProxyRevision = ""
+	cfg.ProxyURL, cfg.ProxyRevision = cage.DefaultConfig().ProxyURL, ""
 	if err := writePrivate(s.configPath, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +223,7 @@ func TestProxyImportBundledCoreAcceptsValidAndRejectsInvalidXHTTP(t *testing.T) 
 	}
 	s := testServer(t)
 	cfg, _ := loadConfig(s.configPath)
-	cfg.ProxyRevision = ""
+	cfg.ProxyURL, cfg.ProxyRevision = cage.DefaultConfig().ProxyURL, ""
 	if err := writePrivate(s.configPath, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +247,7 @@ func TestProxyImportBundledCoreAcceptsValidAndRejectsInvalidXHTTP(t *testing.T) 
 func TestProxySourceDNSRefreshAndConflictPreserveSavedConfiguration(t *testing.T) {
 	s := testServer(t)
 	cfg, _ := loadConfig(s.configPath)
-	cfg.ProxyRevision = ""
+	cfg.ProxyURL, cfg.ProxyRevision = cage.DefaultConfig().ProxyURL, ""
 	if err := writePrivate(s.configPath, cfg); err != nil {
 		t.Fatal(err)
 	}

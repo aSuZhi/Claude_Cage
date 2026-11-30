@@ -346,8 +346,17 @@ func (s *Store) appendEvents(events []Event) error {
 					}
 					f = nil
 				}
-				next := filepath.Join(s.dir, fmt.Sprintf("events-%d-%d.jsonl", s.now().UnixNano(), os.Getpid()))
-				if err := os.Rename(path, next); err != nil {
+				// Several rotations can occur in one Windows clock tick.
+				next, err := os.CreateTemp(s.dir, fmt.Sprintf("events-%d-*.jsonl", s.now().UnixNano()))
+				if err != nil {
+					return err
+				}
+				if err := next.Close(); err != nil {
+					_ = os.Remove(next.Name())
+					return err
+				}
+				if err := os.Rename(path, next.Name()); err != nil {
+					_ = os.Remove(next.Name())
 					return err
 				}
 				if err := s.cleanLocked(min(size, s.fileBytes, s.maxBytes)); err != nil {

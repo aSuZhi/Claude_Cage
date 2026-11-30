@@ -7,15 +7,15 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"github.com/Lee-xeo/Claude-Cage/internal/testutil"
 )
 
 func TestClaudeDesktopSnapshotFailureReason(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("snapshot executes in the Linux guest; fixture requires POSIX executables")
 	}
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("python3 unavailable")
-	}
+	testutil.Python3(t)
 	dir := t.TempDir()
 	for name, script := range map[string]string{
 		"dpkg-query": "#!/bin/sh\nprintf 'install ok installed\\n4.4212.0\\n'\n",
@@ -29,7 +29,7 @@ func TestClaudeDesktopSnapshotFailureReason(t *testing.T) {
 		{"failed", "oom-kill", "oom-kill"}, {"failed", "exit-code", ""}, {"active", "oom-kill", ""},
 	} {
 		cmd := exec.Command("sh", "-c", claudeDesktopSnapshot)
-		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "TEST_ACTIVE="+tc.active, "TEST_RESULT="+tc.result)
+		cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "TEST_ACTIVE="+tc.active, "TEST_RESULT="+tc.result)
 		out, err := cmd.CombinedOutput()
 		var state claudeDesktopState
 		if err != nil || json.Unmarshal(out, &state) != nil {

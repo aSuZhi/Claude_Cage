@@ -575,7 +575,7 @@ func (s *start) boot() error {
 	}
 	// Windows: QEMU's folder on PATH (winget does not put it there), for the
 	// hostagent this starts.
-	if !host.WindowsPrereqs(s.io.Stdout, s.io.Stderr) {
+	if !skipPrereqs && !host.WindowsPrereqs(s.io.Stdout, s.io.Stderr) {
 		return errStop
 	}
 	fmt.Fprintf(s.io.Stdout, "Starting VM '%s'...\n", s.name)

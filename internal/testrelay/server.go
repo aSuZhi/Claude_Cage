@@ -19,10 +19,9 @@ func New(t *testing.T, handler http.Handler) *httptest.Server {
 	s := httptest.NewTLSServer(handler)
 	t.Setenv("GODEBUG", os.Getenv("GODEBUG")+",x509usefallbackroots=1")
 	installRoots.Do(func() {
-		pool, err := x509.SystemCertPool()
-		if err != nil || pool == nil {
-			pool = x509.NewCertPool()
-		}
+		// A platform pool retains the Windows native-verifier flag. Use a
+		// dedicated test pool so the fallback verifier sees the fixture CA.
+		pool := x509.NewCertPool()
 		pool.AddCert(s.Certificate())
 		x509.SetFallbackRoots(pool)
 	})

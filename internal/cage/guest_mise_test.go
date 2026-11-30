@@ -107,8 +107,8 @@ printf 200`,
 			}
 			script := ToolInstallPrelude() + fmt.Sprintf("\nCAGE_MISE_%s_SHA256=%s\nCAGE_MISE_NPM_%s_SHA256=%s\n", strings.ToUpper(tc.arch), rh, strings.ToUpper(tc.arch), nh) + "cage_install_tool mise"
 			run := func() ([]byte, error) {
-				cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
-				cmd.Env = append(os.Environ(), "HOME="+dir, "PATH="+dir+":"+os.Getenv("PATH"), "NPM_ARCH="+npmArch, "TEST_ARCH="+tc.arch, "TEST_MODE="+tc.mode, "CAGE_SETUP_PROGRESS=1")
+				cmd := guestTestCommand(t, script, dir)
+				cmd.Env = append(os.Environ(), "HOME="+dir, "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "NPM_ARCH="+npmArch, "TEST_ARCH="+tc.arch, "TEST_MODE="+tc.mode, "CAGE_SETUP_PROGRESS=1")
 				return cmd.CombinedOutput()
 			}
 			out, err := run()

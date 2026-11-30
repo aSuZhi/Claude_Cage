@@ -2,6 +2,7 @@ package vm
 
 import (
 	"context"
+	"github.com/Lee-xeo/Claude-Cage/internal/paths"
 	"io"
 	"os"
 	"path/filepath"
@@ -14,8 +15,8 @@ func TestMoveOld(t *testing.T) {
 	l := newTestLima(t)
 	old := os.Getenv("LIMA_HOME")
 	off := false
-	proj := t.TempDir()
-	mounts := []Mount{{Location: proj, MountPoint: proj, Writable: true, SSHFS: &SSHFS{SFTPDriver: "builtin", Cache: &off, ReadonlyNames: []string{".git", ".hg"}}}}
+	proj := paths.Host(t.TempDir())
+	mounts := []Mount{{Location: proj, MountPoint: paths.Guest(proj), Writable: true, SSHFS: &SSHFS{SFTPDriver: "builtin", Cache: &off, ReadonlyNames: []string{".git", ".hg"}}}}
 	rev := ReverseSSHFS
 	if err := l.Create(ctx, "agent-vm-p-12345678", "template:debian-13", Settings{CPUs: 1, Mounts: &mounts, MountType: &rev}, io.Discard); err != nil {
 		t.Fatal(err)

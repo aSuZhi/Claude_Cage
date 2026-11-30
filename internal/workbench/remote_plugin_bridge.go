@@ -604,6 +604,9 @@ func (m *clientPluginBridgeManager) setShared(ctx context.Context, name string, 
 
 	dir := filepath.Join(m.pluginsDir(), name)
 	manifest, err := hostbridge.LoadInstalledManifest(dir)
+	if errors.Is(err, hostbridge.ErrHostPluginDisabled) {
+		return m.snapshot(), err
+	}
 	if err != nil || manifest.Name != name {
 		return m.snapshot(), errors.New("本机没有找到这个插件")
 	}

@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Lee-xeo/Claude-Cage/internal/testutil"
 )
 
 func TestGuestManifestIsPublishedOnlyAfterSuccessfulServiceStart(t *testing.T) {
@@ -168,10 +170,11 @@ func TestToolDownloadWithRealCurlAndTLS(t *testing.T) {
 	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.Certificate().Raw}), 0600); err != nil {
 		t.Fatal(err)
 	}
+	setCurlFixtureCA(t, ca)
 	hash := sha256.Sum256([]byte(data))
-	cmd := exec.Command("bash", "-c", "set -euo pipefail\n"+ToolInstallPrelude()+`cage_download_tool "$DOWNLOAD_URL" "$DOWNLOAD_HASH" "$HOME/package"
-cage_download_tool "$DOWNLOAD_URL" "$DOWNLOAD_HASH" "$HOME/package"`)
-	cmd.Env = append(os.Environ(), "HOME="+dir, "PATH="+dir+":"+os.Getenv("PATH"), "CURL_CA_BUNDLE="+ca, "DOWNLOAD_URL="+s.URL, fmt.Sprintf("DOWNLOAD_HASH=%x", hash), "NO_PROXY=127.0.0.1", "no_proxy=127.0.0.1")
+	cmd := guestTestCommand(t, "set -euo pipefail\n"+ToolInstallPrelude()+`cage_download_tool "$DOWNLOAD_URL" "$DOWNLOAD_HASH" "$HOME/package"
+cage_download_tool "$DOWNLOAD_URL" "$DOWNLOAD_HASH" "$HOME/package"`, "")
+	cmd.Env = append(os.Environ(), "HOME="+dir, "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "CURL_CA_BUNDLE="+ca, "DOWNLOAD_URL="+s.URL, fmt.Sprintf("DOWNLOAD_HASH=%x", hash), "NO_PROXY=127.0.0.1", "no_proxy=127.0.0.1")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v %s", err, out)
 	}
@@ -250,6 +253,7 @@ func TestToolDownloadIdleTimeoutAndManualResume(t *testing.T) {
 			if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.Certificate().Raw}), 0600); err != nil {
 				t.Fatal(err)
 			}
+			setCurlFixtureCA(t, ca)
 			hash := sha256.Sum256([]byte(data))
 			run := func() ([]byte, error) {
 				// Shorten only the test's idle interval; use the real curl, TLS,
@@ -257,8 +261,8 @@ func TestToolDownloadIdleTimeoutAndManualResume(t *testing.T) {
 				// The idle clock starts before curl connects, so leave room for a
 				// loaded CI host to start curl and finish the TLS handshake.
 				prelude := strings.Replace(ToolInstallPrelude(), "idle_timeout = 60", "idle_timeout = 2", 1)
-				cmd := exec.CommandContext(t.Context(), "bash", "-c", prelude+`cage_download_tool "$DOWNLOAD_URL" "$DOWNLOAD_HASH" "$HOME/package"`)
-				cmd.Env = append(os.Environ(), "CAGE_SETUP_PROGRESS=1", "HOME="+dir, "PATH="+dir+":"+os.Getenv("PATH"), "CURL_CA_BUNDLE="+ca, "DOWNLOAD_URL="+s.URL, fmt.Sprintf("DOWNLOAD_HASH=%x", hash), "NO_PROXY=127.0.0.1", "no_proxy=127.0.0.1")
+				cmd := guestTestCommand(t, prelude+`cage_download_tool "$DOWNLOAD_URL" "$DOWNLOAD_HASH" "$HOME/package"`, "")
+				cmd.Env = append(os.Environ(), "CAGE_SETUP_PROGRESS=1", "HOME="+dir, "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "CURL_CA_BUNDLE="+ca, "DOWNLOAD_URL="+s.URL, fmt.Sprintf("DOWNLOAD_HASH=%x", hash), "NO_PROXY=127.0.0.1", "no_proxy=127.0.0.1")
 				return cmd.CombinedOutput()
 			}
 			out, err := run()
@@ -319,7 +323,7 @@ func TestGeneratedGuestScriptsParseAsBash(t *testing.T) {
 
 func TestChromiumPrefetchFallsBackButPropagatesCancellation(t *testing.T) {
 	for _, status := range []int{1, 143} {
-		cmd := exec.Command("bash", "-c", fmt.Sprintf("set -e\nsudo() { cat >/dev/null; return %d; }\n", status)+ToolInstallPrelude()+"cage_cache_chromium --only-upgrade chromium\necho normal-apt")
+		cmd := guestTestCommand(t, fmt.Sprintf("set -e\nsudo() { cat >/dev/null; return %d; }\n", status)+ToolInstallPrelude()+"cage_cache_chromium --only-upgrade chromium\necho normal-apt", "")
 		out, err := cmd.CombinedOutput()
 		fellBack := err == nil && strings.Contains(string(out), "normal-apt")
 		if (status == 1 && !fellBack) || (status == 143 && (err == nil || cmd.ProcessState.ExitCode() != 143)) {
@@ -344,8 +348,8 @@ func TestPinnedToolInstallerRejectsWrongHashBeforeInstalling(t *testing.T) {
 		}
 	}
 	installed := filepath.Join(dir, "installed")
-	cmd := exec.Command("bash", "-c", ToolInstallPrelude()+"\ncage_install_tool code-server")
-	cmd.Env = append(os.Environ(), "HOME="+dir, "PATH="+dir+":"+os.Getenv("PATH"), "AUDIT_INSTALL="+installed)
+	cmd := guestTestCommand(t, ToolInstallPrelude()+"\ncage_install_tool code-server", dir)
+	cmd.Env = append(os.Environ(), "HOME="+dir, "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "AUDIT_INSTALL="+installed)
 	out, err := cmd.CombinedOutput()
 	if err == nil || !strings.Contains(string(out), "checksum mismatch") {
 		t.Fatalf("changed download accepted: %v %s", err, out)
@@ -369,8 +373,8 @@ func TestPinnedToolVersionIgnoresFirstRunNotices(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			cmd := exec.Command("bash", "-c", ToolInstallPrelude()+"\ncage_install_tool code-server")
-			cmd.Env = append(os.Environ(), "HOME="+dir, "PATH="+dir+":"+os.Getenv("PATH"), "EXPECTED_VERSION="+version)
+			cmd := guestTestCommand(t, ToolInstallPrelude()+"\ncage_install_tool code-server", dir)
+			cmd.Env = append(os.Environ(), "HOME="+dir, "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "EXPECTED_VERSION="+version)
 			out, err := cmd.CombinedOutput()
 			if err != nil || !strings.Contains(string(out), "already meets") {
 				t.Fatalf("%v: %s", err, out)
@@ -404,8 +408,8 @@ printf 206
 		}
 	}
 	run := func() ([]byte, error) {
-		cmd := exec.Command("bash", "-c", ToolInstallPrelude()+`cage_download_tool https://example.invalid/tool pinned "$HOME/package"`)
-		cmd.Env = append(os.Environ(), "HOME="+dir, "PATH="+dir+":"+os.Getenv("PATH"))
+		cmd := guestTestCommand(t, ToolInstallPrelude()+`cage_download_tool https://example.invalid/tool pinned "$HOME/package"`, dir)
+		cmd.Env = append(os.Environ(), "HOME="+dir, "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 		return cmd.CombinedOutput()
 	}
 	if out, err := run(); err == nil || !strings.Contains(string(out), "partial data is saved") {
@@ -446,7 +450,7 @@ func TestStartClearsInheritedAccountComment(t *testing.T) {
 			}
 		}
 		cmd := exec.Command("bash", "-c", "set -euo pipefail\n"+clearAccountComment+"printf continued")
-		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+		cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 		out, err := cmd.CombinedOutput()
 		if err != nil || string(out) != "continued" {
 			t.Fatalf("%q: %v %s", test.comment, err, out)
@@ -466,7 +470,7 @@ func TestGuestManifestInterruptedStartThenRetryPublishesManifest(t *testing.T) {
 		t.Skip("the start script runs in the Linux guest")
 	}
 	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("python3 unavailable")
+		t.Skip("guest Python interpreter unavailable")
 	}
 	dir := t.TempDir()
 	etcDir := filepath.Join(dir, "etc")
@@ -483,7 +487,7 @@ func TestGuestManifestInterruptedStartThenRetryPublishesManifest(t *testing.T) {
 	started := filepath.Join(dir, "body-started")
 	interrupted := strings.ReplaceAll(markGuestStart("touch \"$STARTED_FLAG\"; sleep 30"), "/etc/claude-cage/", etcDir+"/")
 	cmd := exec.Command("bash", "-c", interrupted)
-	cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "STARTED_FLAG="+started)
+	cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "STARTED_FLAG="+started)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -511,7 +515,7 @@ func TestGuestManifestInterruptedStartThenRetryPublishesManifest(t *testing.T) {
 	}
 	retry := strings.ReplaceAll(markGuestStart("printf recovered"), "/etc/claude-cage/", etcDir+"/")
 	retryCmd := exec.Command("bash", "-c", retry)
-	retryCmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+	retryCmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	if out, err := retryCmd.CombinedOutput(); err != nil {
 		t.Fatalf("retry after SIGKILL failed: %v %s", err, out)
 	}
@@ -532,9 +536,6 @@ func TestGuestManifestInterruptedStartThenRetryPublishesManifest(t *testing.T) {
 func TestGuestStartRecoversFromTruncatedGuestFiles(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the start script runs in the Linux guest")
-	}
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("python3 unavailable")
 	}
 	// 1. code-server.yaml and browser-password guard against empty/truncated files.
 	guardStart := strings.Index(guestStart, `mkdir -p "$HOME/.config/claude-cage"`)
@@ -625,7 +626,7 @@ func TestGuestStartRecoversFromTruncatedGuestFiles(t *testing.T) {
 			if err := os.WriteFile(ctrlPath, []byte(tc.existing), 0600); err != nil {
 				t.Fatal(err)
 			}
-			cmd := exec.Command("python3", "-c", ctrlScript)
+			cmd := exec.Command(testutil.Python3(t), "-c", ctrlScript)
 			cmd.Env = append(os.Environ(),
 				"CAGE_DISPLAY_SCALE=2",
 				"CAGE_WORKSPACE=/work",
@@ -692,7 +693,7 @@ func TestGuestStartRecoversFromTruncatedGuestFiles(t *testing.T) {
 			if err := os.WriteFile(prefs, []byte(corrupt), 0600); err != nil {
 				t.Fatal(err)
 			}
-			cmd := exec.Command("python3", "-c", prefScript)
+			cmd := exec.Command(testutil.Python3(t), "-c", prefScript)
 			cmd.Env = append(os.Environ(), "FIXTURE="+dir, "CAGE_LANGUAGE=en-US", "FSYNC_DIRS="+prof)
 			out, err := cmd.CombinedOutput()
 			if err != nil {

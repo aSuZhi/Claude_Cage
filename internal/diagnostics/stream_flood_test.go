@@ -75,6 +75,8 @@ func TestStreamCoalescingKeepsProgressAndDistinctSecrets(t *testing.T) {
 
 func TestStreamBatchRotationPreservesEvents(t *testing.T) {
 	s := New(t.TempDir())
+	fixed := time.Now()
+	s.now = func() time.Time { return fixed }
 	s.fileBytes = 1200
 	s.maxBytes = 100000
 	w := s.Stream("setup", "info")

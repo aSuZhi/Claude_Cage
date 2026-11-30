@@ -88,10 +88,8 @@ func TestGateWatcherDecidesEveryProxyStoreChangeWithinOneTick(t *testing.T) {
 
 	openFor()
 	before, _ := os.Stat(store)
-	changed := bytes.Replace(original, []byte(`"revision-a"`), []byte(`"revision-b"`), 1)
-	if bytes.Equal(changed, original) || len(changed) != len(original) {
-		t.Fatal("fixture revision not found")
-	}
+	changed := bytes.Clone(original)
+	changed[len(changed)-1] ^= 1 // Same-size ciphertext corruption must revoke the gate.
 	f, err := os.OpenFile(store, os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatal(err)

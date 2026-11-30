@@ -35,7 +35,7 @@ func parallelToolFixture(t *testing.T, server *httptest.Server) (string, []strin
 	if err := os.WriteFile(filepath.Join(dir, "sha256sum"), []byte("#!/bin/sh\nexec shasum -a 256 \"$@\"\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	return dir, append(os.Environ(), "HOME="+dir, "PATH="+dir+":"+os.Getenv("PATH"), "CURL_CA_BUNDLE="+ca, "NO_PROXY=127.0.0.1", "no_proxy=127.0.0.1", "CAGE_SETUP_PROGRESS=1")
+	return dir, append(os.Environ(), "HOME="+dir, "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "CURL_CA_BUNDLE="+ca, "NO_PROXY=127.0.0.1", "no_proxy=127.0.0.1", "CAGE_SETUP_PROGRESS=1")
 }
 
 func toolFixtureBytes() []byte {
@@ -254,14 +254,18 @@ while [ "$#" -gt 0 ]; do
 done
 exit 99
 `
-			for file, body := range map[string]string{"curl": curl, "sha256sum": "#!/bin/sh\nexec shasum -a 256 \"$@\"\n"} {
+			commands := map[string]string{"curl": curl}
+			if _, err := exec.LookPath("sha256sum"); err != nil {
+				commands["sha256sum"] = "#!/bin/sh\nexec shasum -a 256 \"$@\"\n"
+			}
+			for file, body := range commands {
 				if err := os.WriteFile(filepath.Join(dir, file), []byte(body), 0755); err != nil {
 					t.Fatal(err)
 				}
 			}
 			checksum := fmt.Sprintf("%x", sha256.Sum256([]byte("fixture")))
-			command := exec.CommandContext(t.Context(), "bash", "-c", "set -euo pipefail\n"+functions+`cage_download_tool https://example.invalid/archive "$CHECKSUM" "$HOME/package"`)
-			command.Env = append(os.Environ(), "HOME="+dir, "PATH="+dir+":"+os.Getenv("PATH"), "CHECKSUM="+checksum)
+			command := guestTestCommand(t, "set -euo pipefail\n"+functions+`cage_download_tool https://example.invalid/archive "$CHECKSUM" "$HOME/package"`, dir)
+			command.Env = append(os.Environ(), "HOME="+dir, "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "CHECKSUM="+checksum)
 			if out, err := command.CombinedOutput(); err != nil {
 				t.Fatalf("service download missing: %v %s", err, out)
 			}

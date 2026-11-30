@@ -318,12 +318,12 @@ func appliedProxyHealthServer(t *testing.T) (*Server, *cage.EgressGate) {
 		}},
 	}}
 	p.Selected = "node-1"
-	p.Revision = "rev-1"
-	if err := p.Save(s.profile); err != nil {
-		t.Fatal(err)
-	}
+	p.Revision = managedproxy.NewRuntimeRevision()
 	cfg, err := loadConfig(s.configPath)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Save(s.profile); err != nil {
 		t.Fatal(err)
 	}
 	cfg.ProxyURL = p.Endpoint()

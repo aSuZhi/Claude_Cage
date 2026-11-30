@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/testutil"
 )
 
 func intp(v int) *int { return &v }
@@ -59,10 +60,7 @@ func TestSafetyProbeEnvironmentStageReportsEffectiveTimezone(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Linux probe uses POSIX TZ semantics; native Windows settings are tested separately")
 	}
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 not installed")
-	}
+	python := testutil.Python3(t)
 	input, _ := json.Marshal(map[string]any{"stage": "environment", "timezone": "Asia/Shanghai"})
 	cmd := exec.Command(python, "-I", "-c", guestSafetyProbe, base64.StdEncoding.EncodeToString(input))
 	cmd.Env = append(os.Environ(), "TZ=Asia/Shanghai", "LANG=en_US.UTF-8", "LC_ALL=en_US.UTF-8")

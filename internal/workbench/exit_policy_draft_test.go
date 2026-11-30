@@ -25,11 +25,11 @@ func setupUnreachableManagedProxy(t *testing.T, s *Server) (cage.Config, string)
 		t.Fatal(err)
 	}
 	store.Port = port
-	if err := store.Save(s.profile); err != nil {
-		t.Fatal(err)
-	}
 	cfg, err := loadConfig(s.configPath)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Save(s.profile); err != nil {
 		t.Fatal(err)
 	}
 	cfg.ProxyURL = store.Endpoint()

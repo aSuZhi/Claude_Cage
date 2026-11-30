@@ -43,6 +43,8 @@ func settledTempDir(t *testing.T) string {
 	return dir
 }
 
+const testProxyRevision = "tls1-0123456789abcdef0123456789abcdef0123456789abcdef"
+
 func testServer(t *testing.T) *Server {
 	t.Helper()
 	profile := settledTempDir(t)
@@ -54,7 +56,7 @@ func testServer(t *testing.T) *Server {
 		t.Fatal(err)
 	}
 	p.Selected = p.Sources[0].Nodes[0].ID
-	p.Revision = "test-revision"
+	p.Revision = testProxyRevision
 	if err := p.Save(profile); err != nil {
 		t.Fatal(err)
 	}

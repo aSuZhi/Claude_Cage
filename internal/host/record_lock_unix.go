@@ -19,5 +19,3 @@ func checkSecretHandle(_ *os.File, info os.FileInfo) error {
 }
 
 func OpenSharedRead(path string) (*os.File, error) { return os.Open(path) }
-
-func publishPrivate(temp, path string) error { return os.Rename(temp, path) }

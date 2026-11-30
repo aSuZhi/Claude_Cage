@@ -467,3 +467,51 @@ func TestStoreConditionalSavesAndRollback(t *testing.T) {
 		t.Fatal("lost edits", err)
 	}
 }
+
+func TestRollbackRestoresExactEnvelope(t *testing.T) {
+	profile := t.TempDir()
+	previous, err := Load(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := previous
+	if err = current.Save(profile); err != nil {
+		t.Fatal(err)
+	}
+	if err = current.Restore(profile, previous); err != nil {
+		t.Fatal(err)
+	}
+	path := sourcesFile(profile).Path
+	if _, err = os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("missing baseline was not restored", err)
+	}
+	current = previous
+	if err = current.Save(profile); err != nil {
+		t.Fatal(err)
+	}
+	previous, err = Load(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current.Revision = NewRuntimeRevision()
+	if err = current.Save(profile); err != nil {
+		t.Fatal(err)
+	}
+	bad := previous
+	bad.wireEnvelope = bytes.Clone(previous.wireEnvelope)
+	bad.wireEnvelope[len(bad.wireEnvelope)-1] ^= 1
+	if err = current.Restore(profile, bad); err == nil {
+		t.Fatal("corrupt rollback envelope accepted")
+	}
+	if err = current.Restore(profile, previous); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatal("previous authenticated envelope changed", err)
+	}
+}

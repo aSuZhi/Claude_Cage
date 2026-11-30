@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Lee-xeo/Claude-Cage/internal/testutil"
 )
 
 const testSessionID = "de3ac0b3-1bad-43da-88ab-d86b7af32210"
@@ -183,13 +185,13 @@ func TestRealClaudeCodeWithLocalUpstream(t *testing.T) {
 		t.Fatal(err)
 	}
 	supervisor := os.Getenv("CAGE_TEST_CLI_SUPERVISOR")
+	var python string
+	if supervisor != "" {
+		python = testutil.Python3(t)
+	}
 	runner := Runner{SupervisedStdin: supervisor != "", Command: func(ctx context.Context, workspace string, args []string) (*exec.Cmd, error) {
 		command := append([]string{binary, "--bare"}, args...)
 		if supervisor != "" {
-			python, err := exec.LookPath("python3")
-			if err != nil {
-				return nil, err
-			}
 			command = append([]string{python, "-I", supervisor, workspace}, command...)
 		}
 		cmd := exec.CommandContext(ctx, command[0], command[1:]...)

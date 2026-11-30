@@ -66,7 +66,6 @@ func (r *StoreReader) Load(profile string) (Store, error) {
 	defer r.mu.Unlock()
 	record := sourcesFile(profile)
 	wire, err := record.ReadEnvelope()
-	defer clear(wire)
 	if err != nil {
 		r.path = ""
 		r.value = Store{}
@@ -77,19 +76,23 @@ func (r *StoreReader) Load(profile string) (Store, error) {
 	}
 	digest := sha256.Sum256(wire)
 	if r.path == record.Path && r.digest == digest {
+		clear(wire)
 		return r.value, nil
 	}
 	r.path = ""
 	r.value = Store{}
 	plain, err := record.Open(wire)
 	if err != nil {
+		clear(wire)
 		return Store{}, err
 	}
 	defer clear(plain)
 	s, err := parseStore(plain, false)
 	if err == nil {
-		s.wireDigest = digest
+		s.wireEnvelope = wire
 		r.path, r.digest, r.value = record.Path, digest, s
+	} else {
+		clear(wire)
 	}
 	return s, err
 }

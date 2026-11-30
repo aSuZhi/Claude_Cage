@@ -57,7 +57,8 @@ func WithPrivateLock(path string, fn func() error) error {
 	return fn()
 }
 
-var errPrivateFileReplaced = errors.New("private file changed during open")
+// ErrPrivateFileReplaced means the name changed while opening the private record.
+var ErrPrivateFileReplaced = errors.New("private file changed during open")
 
 func ReadPrivateBytes(path string, limit int) ([]byte, error) {
 	before, err := os.Lstat(path)
@@ -81,7 +82,7 @@ func ReadPrivateBytes(path string, limit int) ([]byte, error) {
 		return nil, err
 	}
 	if !os.SameFile(st, now) {
-		return nil, errPrivateFileReplaced
+		return nil, ErrPrivateFileReplaced
 	}
 	if !now.Mode().IsRegular() {
 		return nil, ErrSealedRecord
@@ -142,7 +143,7 @@ func ReplacePrivate(path string, data []byte, verify func([]byte) error) error {
 			return err
 		}
 	}
-	if err = publishPrivate(temp, path); err != nil {
+	if err = durable.ReplaceFile(temp, path); err != nil {
 		return err
 	}
 	return durable.SyncDir(dir)
@@ -251,19 +252,29 @@ var ErrStoreChanged = errors.New("私有记录已被其他进程更改，请重�
 
 // A failed decryption never becomes permission to overwrite or delete a record.
 func (s SecretFile) Save(plain []byte) error {
-	_, err := s.save(plain, nil)
+	wire, err := s.save(plain, nil)
+	clear(wire)
 	return err
 }
 
 // SaveIfCurrent compares the digest of the exact ciphertext under the publication lock.
 // A zero digest denotes a previously missing record.
 func (s SecretFile) SaveIfCurrent(plain []byte, expected [32]byte) ([32]byte, error) {
+	wire, err := s.SaveEnvelopeIfCurrent(plain, expected)
+	defer clear(wire)
+	if err != nil || wire == nil {
+		return [32]byte{}, err
+	}
+	return sha256.Sum256(wire), nil
+}
+
+// SaveEnvelopeIfCurrent returns the authenticated bytes actually published.
+func (s SecretFile) SaveEnvelopeIfCurrent(plain []byte, expected [32]byte) ([]byte, error) {
 	return s.save(plain, &expected)
 }
 
-func (s SecretFile) save(plain []byte, expected *[32]byte) ([32]byte, error) {
-	var next [32]byte
-	err := WithPrivateLock(s.Path+".lock", func() error {
+func (s SecretFile) withCurrent(expected *[32]byte, update func(exists bool) error) error {
+	return WithPrivateLock(s.Path+".lock", func() error {
 		b, err := s.raw()
 		if err != nil && !os.IsNotExist(err) {
 			return err
@@ -291,23 +302,49 @@ func (s SecretFile) save(plain []byte, expected *[32]byte) ([32]byte, error) {
 				return err
 			}
 		}
+		return update(err == nil)
+	})
+}
+
+func (s SecretFile) save(plain []byte, expected *[32]byte) ([]byte, error) {
+	var wire []byte
+	err := s.withCurrent(expected, func(exists bool) error {
 		if plain == nil {
-			if os.IsNotExist(err) {
+			if !exists {
 				return nil
 			}
-			if err = os.Remove(s.Path); err != nil {
+			if err := os.Remove(s.Path); err != nil {
 				return err
 			}
 			return durable.SyncDir(filepath.Dir(s.Path))
 		}
-		wire, err := s.sealAndReplace(plain)
-		if err == nil {
-			next = sha256.Sum256(wire)
-		}
-		clear(wire)
+		var err error
+		wire, err = s.sealAndReplace(plain)
 		return err
 	})
-	return next, err
+	return wire, err
+}
+
+// RestoreEnvelopeIfCurrent republishes a previously authenticated record exactly.
+// Both the current record and the staged replacement must still pass validation.
+func (s SecretFile) RestoreEnvelopeIfCurrent(wire []byte, expected [32]byte) error {
+	if wire == nil {
+		_, err := s.SaveIfCurrent(nil, expected)
+		return err
+	}
+	if len(wire) > s.Limit+(64<<10) {
+		return ErrSealedRecord
+	}
+	return s.withCurrent(&expected, func(bool) error {
+		return ReplacePrivate(s.Path, wire, func(staged []byte) error {
+			plain, err := s.Open(staged)
+			if err != nil {
+				return err
+			}
+			defer clear(plain)
+			return s.Validate(plain)
+		})
+	})
 }
 
 func (s SecretFile) Create(plain []byte) error {

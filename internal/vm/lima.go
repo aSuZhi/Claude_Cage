@@ -576,7 +576,7 @@ func (l *Lima) RotateIdentity(ctx context.Context, name string, next *guestident
 	if err = f.Close(); err != nil {
 		return nil, false, err
 	}
-	if err = os.Rename(tempPath, path); err != nil {
+	if err = durable.ReplaceFile(tempPath, path); err != nil {
 		return nil, false, err
 	}
 	cleanup = false
@@ -664,7 +664,7 @@ func (l *Lima) Edit(ctx context.Context, name string, s Settings) error {
 		err = os.Chmod(tmp, 0o644)
 	}
 	if err == nil {
-		err = os.Rename(tmp, path)
+		err = durable.ReplaceFile(tmp, path)
 	}
 	if err != nil {
 		os.Remove(tmp)

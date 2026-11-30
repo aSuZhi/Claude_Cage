@@ -31,7 +31,10 @@ func TestProjectPluginsStayBlockedAfterProjectSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	plugins, failures := hostbridge.LoadPlugins(t.Context(), root, hostbridge.LoadOptions{ProjectDir: root})
-	if len(plugins) != 0 || len(failures) != 1 || !errors.Is(failures[0], hostbridge.ErrHostPluginDisabled) {
+	if _, err := hostbridge.LoadInstalledManifest(dir); !errors.Is(err, hostbridge.ErrHostPluginDisabled) {
+		t.Fatal(err)
+	}
+	if len(plugins) != 0 || len(failures) != 0 {
 		t.Fatalf("project plugin dispatch: %v %v", plugins, failures)
 	}
 }

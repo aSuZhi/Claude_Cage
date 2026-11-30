@@ -5,11 +5,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/bashref"
 	"github.com/Lee-xeo/Claude-Cage/internal/state"
+	"github.com/Lee-xeo/Claude-Cage/internal/testutil"
 )
 
 // Each sequence of env and project-env commands gives the same output,
@@ -140,7 +142,12 @@ func TestProjectEnvSymlink(t *testing.T) {
 	proj := t.TempDir()
 	secret := filepath.Join(t.TempDir(), "secret")
 	os.WriteFile(secret, []byte("TOPSECRET=1\n"), 0o600)
-	os.Symlink(secret, filepath.Join(proj, ".agent-vm.env"))
+	if err := os.Symlink(secret, filepath.Join(proj, ".agent-vm.env")); err != nil {
+		if runtime.GOOS != "windows" {
+			t.Fatal(err)
+		}
+		testutil.LinkDirectory(t, filepath.Dir(secret), filepath.Join(proj, ".agent-vm.env"))
+	}
 	t.Chdir(proj)
 	t.Setenv("PWD", proj)
 	for _, args := range [][]string{{"project-env", "get", "TOPSECRET"}, {"project-env", "list"}, {"project-env", "set", "K", "v"}, {"project-env", "unset", "TOPSECRET"}} {

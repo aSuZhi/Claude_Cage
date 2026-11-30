@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/Lee-xeo/Claude-Cage/internal/testutil"
 )
 
 const tailscaleManifest = `{
@@ -179,11 +181,16 @@ func TestLoadPluginsLeavesOutWhatCannotRun(t *testing.T) {
 // A guest plugin runs through the command it is given a place for, and its
 // tools are offered like any other's.
 func TestLoadPluginsRunsGuestPluginsWhereTold(t *testing.T) {
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("python3 is not installed")
-	}
 	dir := t.TempDir()
-	if err := InstallFromCatalog("clock", dir); err != nil {
+	clockDir := filepath.Join(dir, "clock")
+	if err := os.MkdirAll(clockDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	program, err := catalogFiles.ReadFile("catalog/clock/server.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(clockDir, "server.py"), program, 0600); err != nil {
 		t.Fatal(err)
 	}
 	manifest := `{"name":"clock","version":"1","description":"Tells the time.","permissions":[],"engines":{"cage":">=0.1.0"},"kind":"guest",
@@ -198,7 +205,7 @@ func TestLoadPluginsRunsGuestPluginsWhereTold(t *testing.T) {
 	var asked Manifest
 	plugins, failures := LoadPlugins(ctx, dir, LoadOptions{Guest: func(_ context.Context, m Manifest, where string) (*exec.Cmd, error) {
 		asked = m
-		cmd := exec.Command(m.ServerCommand()[0], m.ServerCommand()[1:]...)
+		cmd := exec.Command(testutil.Python3(t), m.ServerCommand()[1:]...)
 		cmd.Dir = where
 		return cmd, nil
 	}})
@@ -213,11 +220,8 @@ func TestLoadPluginsRunsGuestPluginsWhereTold(t *testing.T) {
 
 // With only guest plugins wanted, those on this computer are left unstarted.
 func TestLoadPluginsCanLeaveHostPluginsOut(t *testing.T) {
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("python3 is not installed")
-	}
 	dir := t.TempDir()
-	if err := InstallFromCatalog("clock", dir); err != nil {
+	if _, err := InstallDefaultPlugin("use-cage", dir); err != nil {
 		t.Fatal(err)
 	}
 	started := false

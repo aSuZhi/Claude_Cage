@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Lee-xeo/Claude-Cage/internal/testutil"
 )
 
 func TestGitHubCLIInstallAndExistingVersion(t *testing.T) {
@@ -25,16 +27,14 @@ cage_download_tool() {
   if [ "$TEST_ARCH" = arm64 ]; then test "$2" = "$CAGE_GH_ARM64_SHA256"; else test "$2" = "$CAGE_GH_AMD64_SHA256"; fi
   printf package > "$3"
 }
-sudo() {
-  test "$1" = env
-  for arg in "$@"; do last=$arg; done
-  test -f "$last"
-  test "$(cat "$last")" = package
+cage_install_local_deb() {
+  test "$1" = gh.deb
+  test "$(cat)" = package
   printf installed > "$HOME/result"
 }
 cage_install_tool gh
 `
-				cmd := exec.Command("bash", "-c", script)
+				cmd := guestTestCommand(t, script, "")
 				cmd.Env = append(os.Environ(), "HOME="+dir, "TEST_ARCH="+arch, "TEST_INSTALLED="+map[bool]string{true: "true", false: "false"}[installed])
 				if out, err := cmd.CombinedOutput(); err != nil {
 					t.Fatalf("%v: %s", err, out)
@@ -67,8 +67,8 @@ func TestGeneratedVMPromptMigrationPreservesUserSettings(t *testing.T) {
 			t.Fatal(err)
 		}
 		for range 2 {
-			cmd := exec.Command("python3", "-c", script)
-			cmd.Env = append(os.Environ(), "HOME="+dir)
+			cmd := exec.Command(testutil.Python3(t), "-c", script)
+			cmd.Env = append(os.Environ(), "HOME="+dir, "USERPROFILE="+dir)
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("%v: %s", err, out)
 			}

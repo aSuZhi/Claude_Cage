@@ -6,10 +6,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/testutil"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -73,10 +75,7 @@ func TestDefaultPluginsBundledAndDigestMatchesDeployed(t *testing.T) {
 }
 
 func TestUseCageToolWordingIsNeutral(t *testing.T) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 unavailable")
-	}
+	python := testutil.Python3(t)
 	installRoot := t.TempDir()
 	if _, err := InstallDefaultPlugin("use-cage", installRoot); err != nil {
 		t.Fatal(err)
@@ -121,10 +120,7 @@ func TestUseCageToolWordingIsNeutral(t *testing.T) {
 }
 
 func TestCagePluginSearchAndCreateEndToEndAndNeutrality(t *testing.T) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 unavailable")
-	}
+	python := testutil.Python3(t)
 	installRoot := t.TempDir()
 	if _, err := InstallDefaultPlugin("cage-plugin", installRoot); err != nil {
 		t.Fatal(err)
@@ -249,6 +245,31 @@ func TestCagePluginSearchAndCreateEndToEndAndNeutrality(t *testing.T) {
 		t.Fatalf("plugin_scaffold error: %s", scaffoldOut)
 	}
 
+	// The scaffold targets a Debian guest. For the local Windows smoke test,
+	// bind the generated MCP command to the same verified interpreter as its parent.
+	if runtime.GOOS == "windows" {
+		path := filepath.Join(draftsDir, "demo-widget", DraftManifestFile)
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		draft, err := ParseDraftManifest(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := draft.Contributes.MCPServers[0].Command
+		if cmd[0] != "python3" {
+			t.Fatal(cmd)
+		}
+		cmd[0] = python
+		b, err = json.Marshal(draft)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// Validate the freshly scaffolded plugin (includes live MCP smoke test).
 	valOut, isErr := callText("plugin_validate", map[string]any{"name": "demo-widget"})
 	if isErr {
@@ -316,9 +337,7 @@ func TestCagePluginSearchAndCreateEndToEndAndNeutrality(t *testing.T) {
 	}
 
 	// Symlink inside draft directory must be rejected on host side.
-	if err := os.Symlink("/etc/hosts", filepath.Join(submittedFiles, "escape.txt")); err != nil {
-		t.Fatal(err)
-	}
+	testutil.LinkDirectory(t, t.TempDir(), filepath.Join(submittedFiles, "escape"))
 	if _, _, err := ValidateDraftDir(submittedFiles, "demo-widget", "", ""); err == nil {
 		t.Fatal("expected symlink rejection")
 	}

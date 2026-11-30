@@ -2,7 +2,7 @@ package guestprofile
 
 import (
 	"encoding/json"
-	"os"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -69,7 +69,7 @@ func TestLegacyProfileWithoutNewFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	if err = os.WriteFile(filepath.Join(dir, Filename), b, 0600); err != nil {
+	if err = host.ReplacePrivate(filepath.Join(dir, Filename), b, nil); err != nil {
 		t.Fatal(err)
 	}
 	loaded, err := Load(dir)

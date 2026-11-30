@@ -13,6 +13,7 @@ import (
 
 	"github.com/Lee-xeo/Claude-Cage/internal/desktop"
 	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
+	"github.com/Lee-xeo/Claude-Cage/internal/testutil"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -61,10 +62,7 @@ func TestHostApprovalsNeverAlwaysEnforcesPerCallConfirmation(t *testing.T) {
 }
 
 func TestWorkspaceControlBridgeSecurityAndEndToEndMCP(t *testing.T) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 unavailable")
-	}
+	python := testutil.Python3(t)
 
 	profile := t.TempDir()
 	s := &Server{

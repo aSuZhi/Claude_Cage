@@ -79,5 +79,14 @@ func InstallFromCatalog(name, dir string) error {
 	if err != nil {
 		return err
 	}
+	manifest, err := LoadManifest(staging)
+	if err != nil {
+		return err
+	}
+	if manifest.Kind == KindHost || name == "use-cage" {
+		if err := CheckBundledHostPlugin(manifest, staging); err != nil {
+			return err
+		}
+	}
 	return os.Rename(staging, target)
 }

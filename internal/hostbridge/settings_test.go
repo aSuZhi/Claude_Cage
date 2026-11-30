@@ -3,6 +3,7 @@ package hostbridge
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -73,12 +74,17 @@ func TestWithEnvReplacesByName(t *testing.T) {
 
 // A plugin whose settings are missing is not started and says which.
 func TestExternalWaitsForSettings(t *testing.T) {
-	m, err := parseManifest([]byte(settingsManifest))
+	root := t.TempDir()
+	if _, err := InstallDefaultPlugin("use-cage", root); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "use-cage")
+	m, err := LoadInstalledManifest(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	plugin := &External{Manifest: m, Dir: t.TempDir(), Env: func(context.Context) ([]string, error) {
-		return nil, &MissingSettingsError{Plugin: "notes", Settings: []string{"URL"}}
+	plugin := &External{Manifest: m, Dir: dir, Env: func(context.Context) ([]string, error) {
+		return nil, &MissingSettingsError{Plugin: m.Name, Settings: []string{"URL"}}
 	}}
 	err = plugin.Start(context.Background())
 	if missing, ok := errors.AsType[*MissingSettingsError](err); !ok || !slices.Equal(missing.Settings, []string{"URL"}) {

@@ -24,3 +24,6 @@ func syncDir(dir string) error {
 	}
 	return err
 }
+
+// ReplaceFile atomically publishes a staging file on the same volume.
+func ReplaceFile(temp, path string) error { return os.Rename(temp, path) }

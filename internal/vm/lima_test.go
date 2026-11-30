@@ -191,9 +191,9 @@ func TestLimaLifecycle(t *testing.T) {
 		t.Errorf("MaxName = %d: the test's Lima home is long, it should be less than 76", m)
 	}
 
-	proj := t.TempDir()
+	proj := paths.Host(t.TempDir())
 	off := false
-	mounts := []Mount{{Location: proj, MountPoint: proj, Writable: true,
+	mounts := []Mount{{Location: proj, MountPoint: paths.Guest(proj), Writable: true,
 		SSHFS: &SSHFS{SFTPDriver: "builtin", Cache: &off, ReadonlyNames: []string{".git", ".hg"}}}}
 	rev := ReverseSSHFS
 	port := 23456
@@ -210,9 +210,15 @@ func TestLimaLifecycle(t *testing.T) {
 
 	// A path Lima reads as written; those it would read as another (a Go
 	// template, what JSON escapes) refused, nothing written.
-	amp := filepath.Join(t.TempDir(), "R&D <x>")
-	os.MkdirAll(amp, 0o755)
-	withAmp := []Mount{{Location: amp, MountPoint: amp, Writable: true, SSHFS: &SSHFS{SFTPDriver: "builtin", ReadonlyNames: []string{".git", "a&b"}}}}
+	leaf := "R&D <x>"
+	if runtime.GOOS == "windows" {
+		leaf = "R&D [x]"
+	} // NTFS forbids angle brackets.
+	amp := paths.Host(filepath.Join(t.TempDir(), leaf))
+	if err := os.MkdirAll(amp, 0755); err != nil {
+		t.Fatal(err)
+	}
+	withAmp := []Mount{{Location: amp, MountPoint: paths.Guest(amp), Writable: true, SSHFS: &SSHFS{SFTPDriver: "builtin", ReadonlyNames: []string{".git", "a&b"}}}}
 	if err := l.Edit(ctx, "p-12345678", Settings{Mounts: &withAmp}); err != nil {
 		t.Fatal(err)
 	}
@@ -236,7 +242,7 @@ func TestLimaLifecycle(t *testing.T) {
 	// Lima refuses a name with a slash: nothing is written.
 	yaml := filepath.Join(p.Dir, "lima.yaml")
 	before, _ := os.ReadFile(yaml)
-	bad := []Mount{{Location: proj, Writable: true, SSHFS: &SSHFS{SFTPDriver: "builtin", ReadonlyNames: []string{"a/b"}}}}
+	bad := []Mount{{Location: proj, MountPoint: paths.Guest(proj), Writable: true, SSHFS: &SSHFS{SFTPDriver: "builtin", ReadonlyNames: []string{"a/b"}}}}
 	if err := l.Edit(ctx, "p-12345678", Settings{Mounts: &bad}); err == nil {
 		t.Error("a name with a slash was accepted")
 	}
@@ -271,8 +277,8 @@ func TestLimaLifecycle(t *testing.T) {
 	}
 
 	// Never started with a share not confined to its folder.
-	plain := []Mount{{Location: proj, Writable: true}}
-	builtin := []Mount{{Location: proj, Writable: true, SSHFS: &SSHFS{SFTPDriver: "builtin"}}}
+	plain := []Mount{{Location: proj, MountPoint: paths.Guest(proj), Writable: true}}
+	builtin := []Mount{{Location: proj, MountPoint: paths.Guest(proj), Writable: true, SSHFS: &SSHFS{SFTPDriver: "builtin"}}}
 	for _, set := range []Settings{{Mounts: &plain, MountType: &rev}, {Mounts: &builtin, MountType: &def}} {
 		if err := l.Edit(ctx, "p-12345678", set); err != nil {
 			t.Fatal(err)

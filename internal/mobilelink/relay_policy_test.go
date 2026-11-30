@@ -2,12 +2,44 @@ package mobilelink
 
 import (
 	"context"
+	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"testing"
+
+	"github.com/Lee-xeo/Claude-Cage/internal/remotelink"
+	"github.com/Lee-xeo/Claude-Cage/internal/testrelay"
 )
+
+func TestFixtureRootDoesNotAuthorizeOtherRelayCertificates(t *testing.T) {
+	trusted := testrelay.New(t, http.NotFoundHandler())
+	defer trusted.Close()
+	id, err := remotelink.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	untrusted := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("relay received a request before certificate verification")
+	}))
+	untrusted.TLS = &tls.Config{Certificates: []tls.Certificate{id.Certificate}}
+	untrusted.StartTLS()
+	defer untrusted.Close()
+	token := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	_, httpsErr := CreateRoom(t.Context(), untrusted.URL, token)
+	ws, wssErr := join(t.Context(), untrusted.URL, token, "client", token)
+	if ws != nil {
+		ws.Close()
+	}
+	for _, err := range []error{httpsErr, wssErr} {
+		if err == nil || err.Error() != "relay HTTPS certificate verification failed" || Retryable(err) {
+			t.Fatalf("untrusted relay did not fail closed: %v", err)
+		}
+	}
+}
 
 func TestRelayRequiresExplicitHTTPSAndProxy(t *testing.T) {
 	for _, origin := range []string{"", "http://127.0.0.1:8123", "http://relay.invalid", "https://user@relay.invalid", "https://relay.invalid/", "https://relay.invalid#"} {

@@ -32,14 +32,14 @@ func TestFailedSubscriptionRefreshKeepsWorkingNodesAndSecretsPrivate(t *testing.
 	p, _ := managedproxy.Load(s.profile)
 	p.Port = listener.Addr().(*net.TCPAddr).Port
 	cfg.ProxyURL = p.Endpoint()
-	if err = writePrivate(s.configPath, cfg); err != nil {
-		t.Fatal(err)
-	}
 	if err = p.Import("source", "https://example.com/sub?token=private-subscription", []byte(`proxies: [{name: qa, type: socks5, server: 192.0.2.1, port: 1080, password: private-node-password}]`), "source", 24, ""); err != nil {
 		t.Fatal(err)
 	}
 	p.Selected = p.Sources[0].Nodes[0].ID
 	if err = p.Save(s.profile); err != nil {
+		t.Fatal(err)
+	}
+	if err = writePrivate(s.configPath, cfg); err != nil {
 		t.Fatal(err)
 	}
 	before := p.Sources[0]

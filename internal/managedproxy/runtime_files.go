@@ -78,8 +78,7 @@ func WithRuntimeTransaction(profile string, run func(RuntimeTransaction) error) 
 
 func (tx RuntimeTransaction) Save(candidate *Store) error { return candidate.save(tx.profile) }
 func (tx RuntimeTransaction) Restore(candidate, previous Store) error {
-	previous.wireDigest = candidate.wireDigest
-	return tx.Save(&previous)
+	return sourcesFile(tx.profile).RestoreEnvelopeIfCurrent(previous.wireEnvelope, candidate.wireDigest())
 }
 
 func (tx RuntimeTransaction) Start(ctx context.Context, s Store) error {

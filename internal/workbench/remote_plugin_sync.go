@@ -146,6 +146,10 @@ func (s *Server) syncHostPlugin(w http.ResponseWriter, r *http.Request) {
 	defer os.RemoveAll(stageParent)
 
 	manifest, err := hostbridge.InstallArchive(data, name, stageParent, version.Version)
+	if errors.Is(err, hostbridge.ErrHostPluginDisabled) {
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
 	if err != nil {
 		http.Error(w, "插件包校验失败："+err.Error(), http.StatusBadRequest)
 		return

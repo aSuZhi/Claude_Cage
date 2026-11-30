@@ -204,26 +204,20 @@ func TestToolsAreOfferedOnlyToWhomTheyAreFor(t *testing.T) {
 }
 
 // writePlugin makes a plugin directory whose program is this test binary.
-func fixtureGuest(_ context.Context, _ Manifest, dir string) (*exec.Cmd, error) {
-	cmd := exec.Command(filepath.Join(dir, "run.sh"))
+func fixtureGuest(_ context.Context, m Manifest, dir string) (*exec.Cmd, error) {
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), "TEST_PLUGIN="+m.ServerCommand()[1])
 	cmd.Dir = dir
 	return cmd, nil
 }
 
 func writePlugin(t *testing.T, root, name, kind string) string {
 	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("the plugin program is a shell script")
-	}
 	dir := filepath.Join(root, name)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	script := "#!/bin/sh\nTEST_PLUGIN=" + kind + " exec " + os.Args[0] + "\n"
-	if err := os.WriteFile(filepath.Join(dir, "run.sh"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	manifest, _ := json.Marshal(map[string]any{"name": name, "version": "1.0.0", "description": "d", "permissions": []string{}, "kind": "guest", "engines": map[string]string{"cage": ">=0.1.0"}, "contributes": map[string]any{"mcpServers": []any{map[string]any{"id": "main", "command": []string{"run.sh"}}}}})
+	manifest, _ := json.Marshal(map[string]any{"name": name, "version": "1.0.0", "description": "d", "permissions": []string{}, "kind": "guest", "engines": map[string]string{"cage": ">=0.1.0"}, "contributes": map[string]any{"mcpServers": []any{map[string]any{"id": "main", "command": []string{"fixture-server", kind}}}}})
 	if err := os.WriteFile(filepath.Join(dir, ManifestFile), manifest, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -315,12 +309,15 @@ func TestPluginsThatBreakTheRulesAreLeftOut(t *testing.T) {
 	for _, failure := range failures {
 		text += failure.Error() + "\n"
 	}
-	for _, want := range []string{`mentions "vm"`, "run_command is already in use", "must be named after the plugin"} {
+	for _, want := range []string{`mentions "vm"`, "run_command is already in use"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("no failure says %q:\n%s", want, text)
 		}
 	}
-	if len(failures) != 3 {
+	if _, err := LoadInstalledManifest(filepath.Join(root, "other-name")); !errors.Is(err, ErrHostPluginDisabled) {
+		t.Fatal("misnamed plugin admitted", err)
+	}
+	if len(failures) != 2 {
 		t.Errorf("%d failures:\n%s", len(failures), text)
 	}
 }
@@ -375,11 +372,8 @@ func TestManifestMustBeComplete(t *testing.T) {
 	}
 }
 
-// The example in the plugin guide must load as written.
-func TestCatalogPluginInstallsAndLoads(t *testing.T) {
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("python3 is unavailable")
-	}
+// Old catalog entries receive the same host admission checks as other installations.
+func TestUnapprovedCatalogHostPluginIsRefused(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	dir := t.TempDir()
@@ -387,20 +381,17 @@ func TestCatalogPluginInstallsAndLoads(t *testing.T) {
 	if len(catalog) == 0 || catalog[0].Name != "clock" {
 		t.Fatalf("catalog %+v", catalog)
 	}
-	if err := InstallFromCatalog("clock", dir); err != nil {
+	if err := InstallFromCatalog("clock", dir); !errors.Is(err, ErrHostPluginDisabled) {
 		t.Fatal(err)
 	}
-	if err := InstallFromCatalog("clock", dir); err == nil {
-		t.Fatal("replaced an installed plugin")
+	if _, err := os.Lstat(filepath.Join(dir, "clock")); !os.IsNotExist(err) {
+		t.Fatal("unapproved catalog plugin published", err)
 	}
 	if err := InstallFromCatalog("missing", dir); err == nil {
-		t.Fatal("installed an unknown plugin")
-	}
-	if plugins, failures := LoadPlugins(ctx, dir, LoadOptions{Off: []string{"clock"}}); len(plugins) != 0 || len(failures) != 0 {
-		t.Fatalf("started a plugin that is turned off: %d %v", len(plugins), failures)
+		t.Fatal("accepted unknown plugin")
 	}
 	plugins, failures := LoadPlugins(ctx, dir, LoadOptions{})
-	if len(plugins) != 0 || len(failures) != 1 || !errors.Is(failures[0], ErrHostPluginDisabled) {
+	if len(plugins) != 0 || len(failures) != 0 {
 		t.Fatal(plugins, failures)
 	}
 }
@@ -448,11 +439,11 @@ func TestMissingProgramErrorAndMissingProjectDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	plugins, failures := LoadPlugins(context.Background(), dir, LoadOptions{})
-	if len(plugins) != 0 || len(failures) != 1 {
-		t.Fatalf("plugins %d failures %v", len(plugins), failures)
+	if len(plugins) != 0 || len(failures) != 0 {
+		t.Fatal(plugins, failures)
 	}
-	if !errors.Is(failures[0], ErrHostPluginDisabled) {
-		t.Fatal(failures)
+	if _, err := LoadInstalledManifest(pluginDir); !errors.Is(err, ErrHostPluginDisabled) {
+		t.Fatal(err)
 	}
 	for program, want := range map[string]string{
 		"uv":      "https://docs.astral.sh/uv/",
@@ -478,11 +469,11 @@ func TestMissingProgramErrorAndMissingProjectDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, failures = LoadPlugins(context.Background(), dir, LoadOptions{Off: []string{"missing-rt"}})
-	if len(failures) != 1 {
-		t.Fatalf("expected 1 failure, got %v", failures)
-	}
-	if !errors.Is(failures[0], ErrHostPluginDisabled) {
+	if len(failures) != 0 {
 		t.Fatal(failures)
+	}
+	if _, err := LoadInstalledManifest(projDir); !errors.Is(err, ErrHostPluginDisabled) {
+		t.Fatal(err)
 	}
 }
 
@@ -490,18 +481,11 @@ func TestMissingProgramErrorAndMissingProjectDir(t *testing.T) {
 // given for ${PROJECT_DIR}, and its process.
 func writeProjectPlugin(t *testing.T, root, name string, args ...string) string {
 	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("the plugin program is a shell script")
-	}
 	dir := filepath.Join(root, name)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	script := "#!/bin/sh\nTEST_PLUGIN=project exec " + os.Args[0] + " \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(dir, "run.sh"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	manifest, _ := json.Marshal(Manifest{Name: name, Version: "1.0.0", Description: "d", Permissions: []string{}, Command: append([]string{"run.sh"}, args...)})
+	manifest, _ := json.Marshal(Manifest{Name: name, Version: "1.0.0", Description: "d", Permissions: []string{}, Command: append([]string{"fixture-server"}, args...)})
 	if err := os.WriteFile(filepath.Join(dir, ManifestFile), manifest, 0o644); err != nil {
 		t.Fatal(err)
 	}

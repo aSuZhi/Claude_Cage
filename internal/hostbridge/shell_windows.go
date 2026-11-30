@@ -285,16 +285,14 @@ func findWindowsPathCandidates(dirs []string, filename string, wantWindowsApps b
 func runWindowsPythonProbe(ctx context.Context, program string, prefix []string, env []string, requirePython3 bool) bool {
 	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	snippet := "import sys; raise SystemExit(0 if sys.version_info[0] == 3 else 1)"
-	if !requirePython3 {
-		snippet = "import sys; raise SystemExit(0)"
-	}
-	args := append(append([]string(nil), prefix...), "-I", "-S", "-c", snippet)
+	args := append(append([]string(nil), prefix...), "-I", "-S", "-c", "import sys; print(sys.version_info[0])")
 	cmd := exec.CommandContext(probeCtx, program, args...)
 	cmd.Env = env
 	cmd.Dir = filepath.Dir(program)
 	hideWindow(cmd)
-	return cmd.Run() == nil
+	out, err := cmd.Output()
+	major := strings.TrimSpace(string(out))
+	return err == nil && (major == "3" || !requirePython3 && major == "2")
 }
 
 // hideWindow keeps a console program from opening a window of its own: the

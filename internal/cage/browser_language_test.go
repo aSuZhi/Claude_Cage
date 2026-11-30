@@ -5,8 +5,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/Lee-xeo/Claude-Cage/internal/testutil"
 )
 
 func TestBrowserLanguagePackageMigration(t *testing.T) {
@@ -73,7 +76,7 @@ esac
 			}
 			run := func() ([]byte, error) {
 				cmd := exec.Command("bash", "-c", script)
-				cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "FIXTURE="+dir, "MODE="+mode, "CAGE_APT_CONFIG="+filepath.Join(dir, "apt.conf"))
+				cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "FIXTURE="+filepath.ToSlash(dir), "MODE="+mode, "CAGE_APT_CONFIG="+filepath.ToSlash(filepath.Join(dir, "apt.conf")))
 				return cmd.CombinedOutput()
 			}
 			out, err := run()
@@ -102,15 +105,17 @@ esac
 }
 
 func TestBrowserLanguagePreferencesReplaceStaleSelection(t *testing.T) {
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("guest Python interpreter unavailable")
-	}
 	start := strings.Index(guestStart, "import json, os\nfrom pathlib import Path\np = Path.home()")
 	if start < 0 {
 		t.Fatal("browser preference writer not found")
 	}
 	end := strings.Index(guestStart[start:], "\nPYCODE")
 	script := strings.Replace(guestStart[start:start+end], "Path.home()", `Path(os.environ["FIXTURE"])`, 1)
+	// Windows cannot open a directory with os.open. Exercise the actual file
+	// fsync and replacement; the containing-directory fsync is Linux-specific.
+	if runtime.GOOS == "windows" {
+		script = strings.Replace(script, "directory = os.open(p.parent, os.O_RDONLY)", "directory = os.open(p, os.O_RDWR)", 1)
+	}
 	dir := t.TempDir()
 	profile := filepath.Join(dir, "profile", "Default")
 	if err := os.MkdirAll(profile, 0700); err != nil {
@@ -121,8 +126,8 @@ func TestBrowserLanguagePreferencesReplaceStaleSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, language := range []string{"zh-TW", "fr-FR", "en-US"} {
-		cmd := exec.Command("python3", "-c", script)
-		cmd.Env = append(os.Environ(), "FIXTURE="+dir, "CAGE_LANGUAGE="+language)
+		cmd := exec.Command(testutil.Python3(t), "-c", script)
+		cmd.Env = append(os.Environ(), "FIXTURE="+filepath.ToSlash(dir), "CAGE_LANGUAGE="+language)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("%v %s", err, out)
 		}

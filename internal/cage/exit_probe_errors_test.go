@@ -71,12 +71,12 @@ func TestExitProbeProxyFailureKeepsServiceAndHTTPStatusAfterRedaction(t *testing
 	if readErr != nil {
 		t.Fatal(readErr)
 	}
-	for _, marker := range []string{"service=icanhazip", "service=amazonaws", "service=akamai", "service=cftrace", "service=ipify", "service=geojs", "duration_ms=", "HTTP 407"} {
+	for _, marker := range []string{"service=icanhazip", "duration_ms=", "HTTP 407"} {
 		if !strings.Contains(string(log), marker) {
 			t.Fatalf("missing diagnostic %q: %s", marker, log)
 		}
 	}
-	for _, private := range []string{"private-response", "private-user", "private-password", proxy.URL} {
+	for _, private := range []string{"service=amazonaws", "service=akamai", "service=cftrace", "service=ipify", "service=geojs", "private-response", "private-user", "private-password", proxy.URL} {
 		if strings.Contains(err.Error(), private) || strings.Contains(string(log), private) {
 			t.Fatalf("private proxy data leaked: %v %s", err, log)
 		}

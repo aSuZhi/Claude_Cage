@@ -37,10 +37,12 @@ func LoadEnvironmentRecord(profile string) (EnvironmentRecord, error) {
 func DefaultEnvironmentDir(profile string) string {
 	path := filepath.Clean(profile) + "-downloads"
 	if home, err := os.UserHomeDir(); err == nil {
-		defaultProfile := DefaultProfile(home)
-		if !paths.Equal(profile, defaultProfile) && StorageContains(defaultProfile, profile) {
-			if relative, err := filepath.Rel(defaultProfile, profile); err == nil {
-				path = filepath.Join(defaultProfile+"-downloads", relative)
+		for _, defaultProfile := range []string{DefaultProfile(home), filepath.Join(home, ".claude-cage")} {
+			if !paths.Equal(profile, defaultProfile) && StorageContains(defaultProfile, profile) {
+				if relative, err := filepath.Rel(defaultProfile, profile); err == nil {
+					path = filepath.Join(defaultProfile+"-downloads", relative)
+					break
+				}
 			}
 		}
 	}

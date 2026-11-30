@@ -268,7 +268,7 @@ func TestDraftReviewInstallRevokesAlwaysGrantAndProtectsBuiltIn(t *testing.T) {
 
 	// Nothing installs without naming the copy that was reviewed.
 	rec = httptest.NewRecorder()
-	s.installHostPluginDraft(rec, trustedPluginRequest(s, http.MethodPost, "/api/host-tools/drafts/install", `{"id":"my-helper","kind":"host"}`))
+	s.installHostPluginDraft(rec, trustedPluginRequest(s, http.MethodPost, "/api/host-tools/drafts/install", `{"id":"my-helper","kind":"guest"}`))
 	if rec.Code == http.StatusOK {
 		t.Fatal("expected install without a reviewed digest to fail")
 	}
@@ -278,12 +278,17 @@ func TestDraftReviewInstallRevokesAlwaysGrantAndProtectsBuiltIn(t *testing.T) {
 	if digest == "" || len(list.Drafts[0].Files) == 0 {
 		t.Fatalf("review must carry a digest and the real file list: %+v", list.Drafts[0])
 	}
+	rec = httptest.NewRecorder()
+	s.installHostPluginDraft(rec, trustedPluginRequest(s, http.MethodPost, "/api/host-tools/drafts/install", `{"id":"my-helper","kind":"host","digest":"`+digest+`"}`))
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), hostbridge.ErrHostPluginDisabled.Error()) {
+		t.Fatal(rec.Code, rec.Body.String())
+	}
 	writeTestSubmission(t, store, "my-helper", "local", []string{"network"}, "print('swapped')\n")
 	if err := os.WriteFile(filepath.Join(store, "my-helper", "files", "hidden.py"), []byte("print('hidden')\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	rec = httptest.NewRecorder()
-	s.installHostPluginDraft(rec, trustedPluginRequest(s, http.MethodPost, "/api/host-tools/drafts/install", `{"id":"my-helper","kind":"host","digest":"`+digest+`"}`))
+	s.installHostPluginDraft(rec, trustedPluginRequest(s, http.MethodPost, "/api/host-tools/drafts/install", `{"id":"my-helper","kind":"guest","digest":"`+digest+`"}`))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("install draft status=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -297,8 +302,8 @@ func TestDraftReviewInstallRevokesAlwaysGrantAndProtectsBuiltIn(t *testing.T) {
 	if err != nil {
 		t.Fatalf("installed plugin.json invalid: %v", err)
 	}
-	if installedManifest.Kind != hostbridge.KindHost {
-		t.Fatalf("kind=%q want host", installedManifest.Kind)
+	if installedManifest.Kind != hostbridge.KindGuest {
+		t.Fatalf("kind=%q want guest", installedManifest.Kind)
 	}
 	if _, err := os.Lstat(filepath.Join(s.hostPluginDir(), "my-helper", hostbridge.DraftManifestFile)); !os.IsNotExist(err) {
 		t.Fatalf("expected extension.json removed after translation")
@@ -320,14 +325,14 @@ func TestDraftReviewInstallRevokesAlwaysGrantAndProtectsBuiltIn(t *testing.T) {
 	// Replacing without replace=true must fail.
 	rec = httptest.NewRecorder()
 	digest = reviewedDigest(t, s, "my-helper")
-	s.installHostPluginDraft(rec, trustedPluginRequest(s, http.MethodPost, "/api/host-tools/drafts/install", `{"id":"my-helper","kind":"host","digest":"`+digest+`"}`))
+	s.installHostPluginDraft(rec, trustedPluginRequest(s, http.MethodPost, "/api/host-tools/drafts/install", `{"id":"my-helper","kind":"guest","digest":"`+digest+`"}`))
 	if rec.Code == http.StatusOK {
 		t.Fatal("expected overwrite without replace=true to fail")
 	}
 
 	// Replacing with replace=true succeeds, sets old copy aside, AND revokes the always-allow grant!
 	rec = httptest.NewRecorder()
-	s.installHostPluginDraft(rec, trustedPluginRequest(s, http.MethodPost, "/api/host-tools/drafts/install", `{"id":"my-helper","kind":"host","replace":true,"digest":"`+digest+`"}`))
+	s.installHostPluginDraft(rec, trustedPluginRequest(s, http.MethodPost, "/api/host-tools/drafts/install", `{"id":"my-helper","kind":"guest","replace":true,"digest":"`+digest+`"}`))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("replace install failed: %d %s", rec.Code, rec.Body.String())
 	}

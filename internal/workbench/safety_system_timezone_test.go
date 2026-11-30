@@ -12,16 +12,14 @@ import (
 	"testing"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/testutil"
 )
 
 func TestLinuxTimezoneRejectsStaleSystemFile(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Linux probe uses POSIX TZ semantics; native Windows settings are tested separately")
 	}
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 not installed")
-	}
+	python := testutil.Python3(t)
 	directory := t.TempDir()
 	localtime := filepath.Join(directory, "localtime")
 	timezone := filepath.Join(directory, "timezone")

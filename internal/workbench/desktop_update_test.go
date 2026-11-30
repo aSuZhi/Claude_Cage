@@ -111,7 +111,7 @@ func TestUpdaterTrustedStop(t *testing.T) {
 		}, stopStatus: http.StatusLocked},
 		{name: "stale generation proof", configure: func(c *controllerClient, _ *Server) {
 			c.record.Token = randomToken()
-		}, wantProof: true, stopStatus: http.StatusLocked},
+		}}, // Private session authentication fails before the stop request.
 		{name: "gateway", configure: func(c *controllerClient, _ *Server) {
 			c.launch.DesktopGateway = true
 		}, stopStatus: http.StatusLocked},

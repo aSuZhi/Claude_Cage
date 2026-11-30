@@ -12,13 +12,12 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Lee-xeo/Claude-Cage/internal/testutil"
 )
 
 func TestGuestReadinessWaitsForAuthenticatedBrowser(t *testing.T) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("Python unavailable")
-	}
+	python := testutil.Python3(t)
 	var browserRequests, proxyRequests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/browser" {

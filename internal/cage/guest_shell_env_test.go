@@ -24,7 +24,7 @@ func TestGuestShellProfileExportsOnlyStandardSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	file := filepath.Join(dir, "profile.sh")
-	if err := os.WriteFile(file, []byte(strings.ReplaceAll(profile, "/etc/claude-cage/environment", environment)), 0600); err != nil {
+	if err := os.WriteFile(file, []byte(strings.ReplaceAll(profile, "/etc/claude-cage/environment", filepath.ToSlash(environment))), 0600); err != nil {
 		t.Fatal(err)
 	}
 	cases := []struct {

@@ -661,9 +661,13 @@ func (s *Server) installHostPluginDraft(w http.ResponseWriter, r *http.Request) 
 		requestError(w, errors.New("草稿在审核后发生了变化，请刷新待审核草稿并重新查看"))
 		return
 	}
-	_, manifestBytes, err := hostbridge.ValidateDraftDir(staging, body.ID, body.Kind, "")
+	manifest, manifestBytes, err := hostbridge.ValidateDraftDir(staging, body.ID, body.Kind, "")
 	if err != nil {
 		requestError(w, errors.New("草稿校验失败："+err.Error()))
+		return
+	}
+	if manifest.Kind != hostbridge.KindGuest || manifest.Name == workspaceControlPlugin {
+		http.Error(w, hostbridge.ErrHostPluginDisabled.Error(), http.StatusForbidden)
 		return
 	}
 	if err := os.WriteFile(filepath.Join(staging, hostbridge.ManifestFile), manifestBytes, 0o644); err != nil {

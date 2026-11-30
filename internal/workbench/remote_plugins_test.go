@@ -5,13 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/Lee-xeo/Claude-Cage/internal/loopback"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -21,7 +19,9 @@ import (
 
 	"github.com/Lee-xeo/Claude-Cage/internal/desktop"
 	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
+	"github.com/Lee-xeo/Claude-Cage/internal/loopback"
 	"github.com/Lee-xeo/Claude-Cage/internal/remotehost"
+	"github.com/Lee-xeo/Claude-Cage/internal/testutil"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -319,11 +319,38 @@ func TestRemotePluginAutoSyncIncrementalAndDataPreservation(t *testing.T) {
 	if len(st.Failed) != 0 {
 		t.Fatalf("unexpected sync failures: %+v", st.Failed)
 	}
-	if len(st.Synced) != 2 {
-		t.Fatalf("expected 2 synced plugins (guest-ok, host-cli), got %+v", st.Synced)
+	if len(st.Synced) != 1 || st.Synced[0].Name != "guest-ok" {
+		t.Fatal("unexpected synced plugins", st.Synced)
 	}
-	if len(st.Skipped) != 1 || st.Skipped[0].Name != "host-gui" {
-		t.Fatalf("expected host-gui skipped on headless remote, got %+v", st.Skipped)
+	for _, name := range []string{"host-cli", "host-gui"} {
+		if _, err := hostbridge.LoadInstalledManifest(filepath.Join(localPlugins, name)); !errors.Is(err, hostbridge.ErrHostPluginDisabled) {
+			t.Fatal(name, err)
+		}
+		if _, err := os.Stat(filepath.Join(remote.hostPluginDir(), name)); !os.IsNotExist(err) {
+			t.Fatal("unapproved plugin was copied", name, err)
+		}
+	}
+
+	// A client that posts an archive directly must pass the same admission check.
+	wire, _, err := hostbridge.ArchivePlugin(filepath.Join(localPlugins, "host-cli"), "host-cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, session.Origin+"/api/host-tools/sync?name=host-cli", bytes.NewReader(wire))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	res, err := session.Client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusForbidden {
+		t.Fatalf("unapproved remote install returned %d", res.StatusCode)
+	}
+	if _, err := os.Lstat(filepath.Join(remote.hostPluginDir(), "host-cli")); !os.IsNotExist(err) {
+		t.Fatal("rejected archive was installed", err)
 	}
 
 	// Verify remote-only plugin was preserved (incremental, non-destructive).
@@ -350,9 +377,7 @@ func TestRemotePluginAutoSyncIncrementalAndDataPreservation(t *testing.T) {
 }
 
 func TestRemoteClientPluginReverseBridgeEndToEnd(t *testing.T) {
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("python3 is unavailable")
-	}
+	testutil.Python3(t)
 	remote := testServer(t)
 	token, err := hostbridge.NewToken()
 	if err != nil {

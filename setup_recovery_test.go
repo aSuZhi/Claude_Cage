@@ -62,7 +62,7 @@ fi
 			cmd := exec.Command("bash", "-c", `source internal/cage/repository-key.sh
 cage_curl_download() { shift; curl "$@"; }
 `+setupFunction(t, "install_repository_key", ")")+`install_repository_key https://example.invalid/key "$KEY_TARGET" 6F71F525282841EEDAF851B42F59B5F99B1BE0B4 asc`)
-			cmd.Env = append(os.Environ(), "HOME="+dir, "PATH="+dir+":"+os.Getenv("PATH"), "KEY_MODE="+mode, "KEY_TARGET="+key)
+			cmd.Env = append(os.Environ(), "HOME="+dir, "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "KEY_MODE="+mode, "KEY_TARGET="+key)
 			out, err := cmd.CombinedOutput()
 			data, readErr := os.ReadFile(key)
 			if readErr != nil {
@@ -95,8 +95,9 @@ exit 99
 			t.Fatal(err)
 		}
 	}
-	cmd := exec.Command("bash", "-c", "set -euo pipefail\n"+setupFunction(t, "apt_get", "}")+"apt_get install package")
-	cmd.Env = append(os.Environ(), "HOME="+dir, "PATH="+dir+":"+os.Getenv("PATH"), "CLAUDE_CAGE=1")
+	cmd := exec.Command("bash", "-c", "set -euo pipefail\nexport PATH=\"$PWD:$PATH\"\n"+setupFunction(t, "apt_get", "}")+"apt_get install package")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "HOME="+dir, "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "CLAUDE_CAGE=1")
 	out, err := cmd.CombinedOutput()
 	if err == nil || cmd.ProcessState.ExitCode() != 137 || !strings.Contains(string(out), "oom_kill before=3") || !strings.Contains(string(out), "Killed process") {
 		t.Fatalf("lost failure evidence: %v %s", err, out)

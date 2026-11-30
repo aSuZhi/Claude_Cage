@@ -37,6 +37,10 @@ func TestManagedConfigReferenceMigrationAndInterruptedApply(t *testing.T) {
 	if err := SaveConfig(path, got); err != nil {
 		t.Fatal(err)
 	}
+	store, err = managedproxy.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	store.Revision = "fixture-new"
 	if err := store.Save(dir); err != nil {
 		t.Fatal(err)

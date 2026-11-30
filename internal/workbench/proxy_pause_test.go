@@ -132,7 +132,7 @@ func assertProxyStayedPaused(t *testing.T, s *Server, gate *cage.EgressGate) {
 		t.Fatal("proxy update revoked manual pause")
 	}
 	p, err := managedproxy.Load(s.profile)
-	if err != nil || p.Revision == "test-revision" {
+	if err != nil || p.Revision == testProxyRevision {
 		t.Fatal("proxy update did not persist a new revision", err)
 	}
 	cfg, err := loadConfig(s.configPath)
