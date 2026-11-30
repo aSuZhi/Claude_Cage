@@ -1,5 +1,7 @@
 # Claude Cage 0.2.2 第一阶段安全加固交付报告
 
+第二阶段的供应链锁定、TLS 与隐私加固另有交付报告。[第二阶段实施与离线验收](HARDENING-STAGE2-APPLIED.md)
+
 ## 交付与验收结论
 
 2026-11-30，分支 `security-hardening`。业务源码基线为 `d028d4b`，从已提交评估报告的干净提交 `3d9173dd` 建分支。实施提交为 `c48ca9185dcdbc20a0c86a93d51701a64fb0aef9`，共 164 个文件，新增 20 个、修改 143 个、删除 1 个。完整清单在末节。[设计依据](HARDENING-EVALUATION.md)
