@@ -1,5 +1,71 @@
 # Claude Cage 最终增量安全复审与编译放行报告
 
+## 最终签字复审 · 6f40c197 · 2026-12-01
+
+**[BLOCK] 暂缓源码放行。** Windows Go 和 C# 锁版本联编通过，UI 原样测试 317/317 通过。Go 全包首轮遇到一次 Windows 文件改名失败，按指定原命令完整复跑后为 0 失败。仍阻止签字的是 Guest 账号操作中可执行工作用户代码的路径，以及代理事务在部分写入失败后留下不一致状态。Windows 停用闸门的错误分类也有可重复的回归。
+
+被审分支为 `security-hardening`，目标为 `6f40c197751618fd0935364732399b874a3fae3e`。从 `94abe5a0` 到 `afccb611` 只归档了上轮报告，报告 blob 为 `bee0a75a4df17a2f740091c646c3b6c7ca02cd29`。本次核对 `afccb611..6f40c197` 的 60 个变更路径及相关生产调用方。构建和资产比对均在写报告前、跟踪工作树干净时执行。以下源码行号指本次目标提交。
+
+### 六项签字核对
+
+| 上轮发现 | 本轮结论 | 已核实的生产行为与证据 |
+| --- | --- | --- |
+| 1 · 宿主工具授权与恢复 | **已闭合** | 原生写入同时检查调用来源、转发标记及原生证明。网关在使用自身凭据前检查，工作负载在写入处再检查。Agent 的命名操作和原始 POST 均拒绝恢复设置与安装 Tailscale。普通读取可继续，但不会因此启动远端插件同步。恢复作业继承当时有效的全部六项敏感值，在事务写偏好前再执行 `checkAgentPreferences`。直接写入拒绝及排队后撤权回归通过。 `internal/workbench/trusted_login.go:60`、`internal/workbench/remote_gateway.go:251`、`internal/workbench/remote_gateway.go:322`、`internal/workbench/agent_transport.go:89`、`internal/workbench/agent_transport.go:190`、`internal/workbench/host_tools_api.go:439`、`internal/workbench/server.go:1036`、`internal/workbench/runtime.go:763`。 |
+| 2 · Linux Guest 控制启动链 | **部分闭合，仍有安全阻塞** | 共享探测、单次回退、通道安装和常规会话 PTY 已改用 `cage-control`。登录终端、默认账号检查和部分手机官方账号执行仍依赖工作用户启动文件或可写目录。详见下文。 `internal/workbench/guest_link.go:91`、`internal/workbench/guest_link.go:135`、`internal/workbench/cli_channel.go:118`、`internal/workbench/cli_channel.go:256`、`internal/workbench/terminal_service.go:494`。 |
+| 3 · UI 会话续期 | **已闭合** | 同源原生续期、并发合并、连续 401、带 fragment 的旧答复均有原样通过的断言。旧答复在兑换或重放前被拒绝。独立重建的 36 个资源与工作树嵌入清单及实际文件逐一匹配。 `ui/src/api.js:24`、`ui/src/api.test.mjs:68`、`ui/src/api.test.mjs:122`、`ui/src/api.test.mjs:141`。 |
+| 4 · 出口策略跨进程保存 | **旧写覆盖已修，发布后报错仍未闭合** | 生命周期锁内重读并比较完整预期配置，节点信封与主配置分别条件写入。主配置回滚比较本次发布的确切字节。过期进程和最后一步失败的既有用例均通过。来源库自身改名成功后报错，仍会跳过回滚。 `internal/workbench/proxy_exit_policy.go:43`、`internal/workbench/proxy_exit_policy.go:65`、`internal/cage/config_update.go:31`、`internal/cage/config_update.go:64`、`internal/workbench/proxy_policy_transaction_test.go:114`。 |
+| 5 · CLI 重绑定与旧核心清退 | **常规失败和旧代际清退已修，仍有两条错误路径** | 来源库保存成功后，CLI 对枚举、同步、启动失败统一关闸并条件恢复，核心成功启动才返回成功。工作台清退在事务内重验文件身份和退役原因后才关闸、停核心。既有跨进程和关闸用例通过。来源库部分写入和 Windows 离线端点分类见下文。 `cmd/cage/proxy.go:83`、`cmd/cage/proxy.go:93`、`cmd/cage/proxy.go:116`、`internal/workbench/proxy.go:1024`、`internal/managedproxy/runtime_files.go:131`、`internal/workbench/proxy_migration_test.go:134`。 |
+| 6 · Lima 首次密钥生成与核验 | **首次并发故障已闭合，损坏或锁定私钥的核验有保留** | 存在性检查、生成、公钥解析及配对比较均在目录锁内。8 个并发首次调用取得同一公钥，缺失、无效及取自另一密钥对的公钥均被拒绝，原私钥得以保留。在临时目录对上轮 vendored 文件逆应用旧 0061 再应用新 0061，得到的文件与 HEAD 逐字节相同。 `third_party/lima/pkg/sshutil/sshutil.go:304`、`third_party/lima/pkg/sshutil/sshutil.go:337`、`third_party/lima/pkg/sshutil/sshutil.go:357`、`internal/vm/control_identity_test.go:19`、`patches/lima/0061-keygen-in-config-directory.patch:76`。 |
+
+### 仍影响放行的代码路径
+
+**BLOCKER · 发现 2，受管登录和身份检查仍会执行工作用户选择的代码。**
+
+- 工作台发起官方账号登录时建立 `claude-login` 终端。该类型属于受管终端，但只有建立了会话记录的 `claude` 类型使用控制账号 PTY。登录分支仍以工作账号发起 SSH，固定路径的账号助手启动前，工作账号的 zsh 已读取用户启动文件。默认账号的快照和用量查询即使从控制账号进入，还会显式执行交互式登录 Bash。 `internal/workbench/code_terminal_login.go:38`、`internal/workbench/host_cli_login.go:120`、`internal/workbench/terminal_service.go:400`、`internal/workbench/terminal_service.go:481`、`internal/workbench/terminal_service.go:497`、`internal/workbench/terminal_service.go:709`、`agent-vm.setup.sh:217`。
+- 手机接续已使用固定 Python，但官方账号策略会再调用账号助手的普通 `run` 分支。该助手优先搜索工作用户的程序目录，只有带冻结交互标记的分支才强制选择系统 CLI。选择了账号专属节点时，中继的 SSH 启动也仍使用工作账号，其中 Windows 分支通过同一连接交付本地中继的认证令牌。这些路径使控制账号本身的目录保护无法覆盖整次操作。影响以客机工作用户能改动自己的文件为前提，本次没有使用真实账号或观察到凭据泄露。 `internal/workbench/mobile_cli_adopt.go:48`、`internal/workbench/mobile_cli_identity.py:434`、`internal/cage/claude-account.py:85`、`internal/cage/claude-account.py:2634`、`internal/cage/claude-account.py:2691`、`internal/workbench/account_network.go:298`、`internal/workbench/account_network.go:332`。
+- 修复应按“是否处理受管账号或凭据”选择控制入口，覆盖登录、身份查询和接续。账号助手应按可信安装位置解析 CLI，所需用户配置作为受校验的数据读取。需转发的账号中继应有独立限权通道，并保留 Lima 控制密钥的转发限制。普通用户终端可继续加载自己的启动文件。
+
+**MAJOR · 发现 4、5，来源库改名成功、目录同步失败时，两份记录会分裂。** `ReplacePrivate` 先原子替换，再同步父目录。若同步返回错误，密封层清除候选信封并返回错误，调用方尚未取得可用于条件恢复的候选版本。主配置的回滚对象已考虑这种“文件已发布但持久化未确认”的情况，来源库尚未作同等处理。 `internal/host/secret_file.go:146`、`internal/host/secret_file.go:200`、`internal/managedproxy/store.go:262`、`internal/cage/config_update.go:52`、`internal/workbench/proxy_exit_policy.go:65`、`cmd/cage/proxy.go:83`。
+
+在临时 Profile 上用 Go overlay 仅令来源库的目录同步返回一次错误，实际保留了文件改名。**工作台**返回失败，来源库已经记录候选出口策略，主配置仍为旧策略。**CLI** 返回失败，核心未启动，来源库代际已变，主配置原字节未变，随后普通 `cage.Load` 失败。该注入覆盖 Unix 上可能发生的 I/O 错误，Windows 的 `SyncDir` 为无操作。应从存储层返回“是否已替换”和确切候选信封，持生命周期锁按候选摘要条件恢复，并区分回滚成功与持久化仍未确认。 `internal/durable/durable_unix.go:11`、`internal/durable/durable_windows.go:11`、`internal/workbench/proxy_exit_policy.go:82`、`cmd/cage/proxy.go:87`。
+
+**MAJOR · 发现 5，Windows 误判已停止的闸门，使代理无法重绑定。** 在本机通过生产 `GateClient.Status` 分别访问从未创建的 Unix socket 路径，以及监听器关闭后保留名称的路径。两次底层均返回 Winsock **10061**，两次均未被识别为 `ErrGateOffline`。保留有效闸门记录的旧实例因此会被计作关闸失败，妨碍启动，也会影响对回滚结果的报告。应在 Windows 实现中识别拨号阶段的 `WSAECONNREFUSED`，保留对访问拒绝、鉴权失败和活动闸门异常的严格处理。 `internal/cage/gate_control.go:308`、`cmd/cage/proxy.go:104`、`cmd/cage/proxy.go:148`。
+
+**MINOR · 发现 6，公钥字段一致不足以证明私钥可用。** 正常未加密密钥有配对检查。对于需要口令的 OpenSSH 私钥，代码取 `PassphraseMissingError.PublicKey`，这是未解锁容器的公开字段。本机以一对合法的临时加密密钥验证，底层解析报告需要口令，Lima 仍返回一条已接受的公钥。另经核对，本次锁定的 `x/crypto v0.58.0` 在解析 Ed25519 私钥时复制已有私钥表示，Go 1.27.4 的 `PrivateKey.Public()` 读取其中存储的公钥部分。现有比较不能排除种子损坏而公钥部分未变。该结论关乎密钥完整性与无人值守 SSH 可用性，没有观察到未授权登录。建议对可用 signer 执行一次本地签名验签，或对 Ed25519 从种子重新推导。需要解锁时应保留原文件并报告状态。锁内读取新引入的私钥文件也应限定普通文件及大小，避免特殊文件长时间占用目录锁。 `third_party/lima/pkg/sshutil/sshutil.go:341`、`third_party/lima/pkg/sshutil/sshutil.go:346`、`third_party/lima/pkg/sshutil/sshutil.go:353`、`internal/workbench/guest_link.go:78`、`go.mod:130`。
+
+### 离线联编与资产来源
+
+| 验收项 | 独立实测结果 |
+| --- | --- |
+| Go 主模块 | Go 1.27.4，Windows/amd64。`go build -mod=readonly . ./cmd/... ./internal/...` 退出 0。临时 `cage.exe` 的两项 `verify-vm-assets`、`verify-web-assets` 均退出 0，控制器构建信息含完整 HEAD 和 `vcs.modified=false`。主模块、tailnet、mobile/bindings 的原锁文件离线 `go mod verify` 均通过。 |
+| Go 全包回归 | 首轮使用 `-json` 保留用例结果，48 个包通过、1 个包失败、8 个包无测试文件。`TestCacheConcurrentPublishCannotRecreateAReleasedReceipt` 的 Publish 分支在 Windows 改名时报 `Access is denied`。同一用例随即 10/10 通过。再按指定原命令 `go test -mod=readonly -count=1 . ./cmd/... ./internal/... ./www/support` 完整复跑，退出 0，**49 个包通过，8 个无测试文件，0 失败**。夹具和生产写入所在包相对上轮无改动，首次失败的占用者未确定。可复用仓内有界替换逻辑跟进，现有证据不能判定发生回执复活或永久句柄泄漏。 `internal/clipboardfiles/ownership_test.go:138`、`internal/clipboardfiles/ownership.go:186`、`internal/durable/durable_windows.go:16`。 |
+| UI | Node 24.13.0，原样 `npm --prefix ui test` **317 通过、0 失败、0 跳过**。在临时副本以 `npm ci --offline` 按锁安装 103 个包。本机 PATH 缺少 uv，直接以本机 Python 运行仓库同一 noVNC 补丁，再执行 xterm 准备、Vite 8.3.5 和仓库完整性检查。两边 36 个实际文件逐一计算 SHA-256，文件名及摘要全部一致。 |
+| C# 原生壳 | `dotnet build desktop/windows/Cage.Windows.csproj -c Release -r win-x64 --no-restore -p:EnableWindowsTargeting=true -t:Rebuild` 退出 0，**0 警告、0 错误**。SDK 10.0.404。NuGet 读取器核对了锁文件、编译资产图和缓存包内容，WebView2 1.0.4314.35、ILLink 10.0.15 均匹配。 |
+
+三份 gzip 的原始字节均在此次生成的 `cage.exe` 中找到。下表为解压后二进制的 SHA-256。三项均按 Windows 构建脚本的参数，从干净的目标 HEAD 独立重建并逐字节匹配。 `scripts/build-windows.ps1:87`、`scripts/build-windows.ps1:107`。
+
+| 嵌入程序 | SHA-256 | 嵌入程序自身的 `go version -m` |
+| --- | --- | --- |
+| Lima guestagent · linux/amd64 | `3432b29b173cbb81507ff15a0681ed5ededc540c6c42b438b64acb60b2a80992` | 显示 `github.com/lima-vm/lima/v2 v2.0.0 => ./third_party/lima`。按正式命令从主模块构建被替换的依赖命令，产物没有 `vcs.revision` 或 `vcs.modified` 字段。可签认其与干净 HEAD 的重建一致，不能签认该文件自带这两个字段。 |
+| tailnet · linux/amd64 | `b91408911e347cb3c51ee3833d25b04fa84bb59f8dae0e7135c9937a8760cd16` | `vcs.revision=6f40c197751618fd0935364732399b874a3fae3e`，`vcs.modified=false`。 |
+| tailnet · linux/arm64 | `ce92ac3a9ec3ba7bda78d49362b37b5878628b617b115bee7bbe6c99816f0d3a` | 同一完整提交，`vcs.modified=false`。 |
+
+### 新代码的权限、锁序与验收边界
+
+- **Guest 和云镜像。** 安装脚本逐级检查控制目录为 root 所有、组与其他用户不可写，在私有暂存目录发布登录器和 worker。系统账号的直接 sudo 规则只允许以选定工作用户运行固定 worker，规则经 `visudo` 校验。worker 使用清空的环境与不读取启动文件的 Bash。此授权仍继承工作 UID 自身的权限，云镜像给工作用户配置了 Guest 内的免密 sudo。Lima 注入从验证结果取算法与公钥数据，使用 shell 引用和 yq 字符串引用，附加 `restrict,pty`。真实 yq 回归验证了重复升级仅保留一个控制 provision，并保留其他 provision。 `internal/cage/guest-control.sh:14`、`internal/cage/guest-control.sh:38`、`internal/cage/guest-control.sh:46`、`internal/cage/guest-control.sh:58`、`internal/vm/lima.go:309`、`internal/vm/lima.go:757`、`internal/vm/control_identity_test.go:79`、`deploy/cloud/Dockerfile.guest:22`。
+- **镜像一致性证据。** 控制器内嵌脚本与目标 Git blob 字节一致。Dockerfile、云镜像上下文和现场生成的部署包均引用同一脚本。容器运行时由引擎以 UID 0 配置两账号，向 root 管理的共用 SSH 文件写入宿主提供的公钥。容器用例实际检查了规则与密钥替换，sshd 重载和 host key 生成使用替身。独立控制通道用例运行了登录器和 worker，UID 切换与远端探测使用夹具；本机未在真实 Debian 镜像中验证 PAM、sudoers 或 sshd。显式选择的外部 `CAGE_CLOUD_KIT` 只核其随附摘要，未在此处绑定本次提交或脚本内容，预制包需另核来源。 `internal/containerenv/access.go:79`、`internal/containerenv/access.go:133`、`internal/workbench/guest_control_login_test.go:101`、`deploy/cloud/Dockerfile.guest:42`、`deploy/cloud/build-guest.sh:92`、`deploy/cloud/build-guest.sh:150`、`scripts/bundle-cloud-kit.mjs:23`、`scripts/bundle-cloud-kit.mjs:49`。
+- **锁与生产开关。** 代理写入按生命周期锁、记录锁顺序执行，主配置回滚在同一配置锁下比较原字节及候选字节。本次检查的安全检查路径在保存出口策略前已释放 `safetyOp`，没有确认新增锁序反转。新增测试替身位于测试文件，代理核心和网卡选择函数在生产入口指向正式实现。增量中未发现供运行时启用的测试授权、TLS 跳过开关或新增公网联络目标。 `internal/cage/config_update.go:64`、`internal/workbench/safety.go:718`、`internal/workbench/safety.go:763`、`internal/workbench/proxy.go:1025`、`cmd/cage/proxy.go:19`。
+
+### 源码修复后单列的真机打包清单
+
+- [ ] 在最终干净提交重跑上述锁版本验收。用真实 Debian Guest 覆盖新装和既有 Lima/容器冷启动、受管登录、手机继承账号、专属节点中继以及密钥轮换，核对实际部署包与脚本来源。
+- [ ] 在构建副本物化并自检 26 个 Git 链接，准备 MSYS2 UCRT64、7-Zip、NSIS、WebView2 Runtime 和已核验的第三方离线工件。
+- [ ] 在交互式 Windows x64 桌面运行 `scripts/build-windows.ps1`、`scripts/package-windows.ps1` 和 `scripts/test-windows-install.ps1`，分别验 QEMU 与固件、工作台窗口启动和退出、加固版并存安装及卸载。本次签字裁决独立于这些尚未执行的打包步骤。 `scripts/build-windows.ps1:227`、`scripts/package-windows.ps1:63`、`scripts/test-windows-install.ps1:78`。
+
+本次未发起公网请求，业务源码未改动，未创建 Git 提交。以下保留 `afccb611` 中的上轮报告原文及其历史章节。
+
+---
+
 ## 最终增量复审 · 94abe5a0 · 2026-12-01
 
 **[BLOCK] 源码暂缓放行。** 锁版本 Windows Go 联编、两项嵌入资产校验、Go 全包回归和 C# Release 重建均通过。独立重建的 36 个 UI 资源也逐一匹配。阻断来自宿主工具授权、Guest 探测启动链、代理跨进程一致性，以及仓库中仍然失败的两项 UI 会话续期回归。MSYS2 和 7-Zip 属于后续封装阶段，未计入本裁决。
