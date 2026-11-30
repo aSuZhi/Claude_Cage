@@ -19,23 +19,30 @@ func Applied(profile, endpoint, revision string) (Store, error) {
 // selected environment route is valid. Revocation also covers that interval.
 // This decision depends on the current runtime file and host addresses.
 func retiredRouteCheck(profile string) error {
-	if _, err := BoundInterface(filepath.Join(Dir(profile), "config.yaml")); errors.Is(err, ErrLocalProxyNode) {
+	if _, err := BoundInterface(filepath.Join(Dir(profile), "config.yaml")); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	return nil
 }
 
 func (p Store) checkApplied(profile, endpoint, revision string) error {
+	if err := retiredRouteCheck(profile); err != nil {
+		return err
+	}
+	blocked := p.BlockedNodes()
+	if blocked[p.Selected] == ErrNodeTLS.Error() {
+		return ErrNodeTLS
+	}
 	if _, ok := p.Find(p.Selected); !ok {
 		return errors.New("尚未选择代理节点，请在网络与代理中添加来源并选择节点")
 	}
-	if _, err := p.Route(); err != nil {
+	if _, err := p.route(blocked); err != nil {
 		return err
 	}
 	if revision == "" || p.Revision == "" || revision != p.Revision || endpoint != p.Endpoint() {
 		return errors.New("代理节点尚未应用或配置不一致，请重新应用节点；外网保持关闭")
 	}
-	return retiredRouteCheck(profile)
+	return nil
 }
 
 // StoreReader answers Load and Applied for callers that repeat them every few

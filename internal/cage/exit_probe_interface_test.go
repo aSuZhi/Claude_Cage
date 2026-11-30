@@ -40,19 +40,19 @@ func closingTLSListener(t *testing.T, onAccept func()) string {
 func TestExitProbeReportsCoreInterfaceDialRefusal(t *testing.T) {
 	store := useDiagnosticStore(t)
 	addr := closingTLSListener(t, func() { _ = store.Record("warn", "proxy", coreInterfaceRefusal) })
-	services := []exitProbeService{{id: "a", name: "主检测服务", endpoint: "https://" + addr}, {id: "b", name: "备用检测服务", endpoint: "https://" + addr}}
+	services := []exitProbeService{{id: "a", name: "主检测服务", endpoint: "https://" + addr}}
 	var checks atomic.Int32
 	reachable := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		checks.Add(1)
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer reachable.Close()
-	ip, err := probeExitIPServices(context.Background(), &http.Client{Timeout: 2 * time.Second}, services, time.Minute, reachable.URL)
+	ip, err := probeExitIPService(context.Background(), &http.Client{Timeout: 2 * time.Second}, services[0])
 	if ip != "" || !errors.Is(err, ErrInterfaceDialRefused) || errors.Is(err, ErrTLSHandshakeFailed) || errors.Is(err, ErrProxyConnectFailed) {
 		t.Fatalf("expected ErrInterfaceDialRefused only, got ip=%q err=%v", ip, err)
 	}
 	message := err.Error()
-	for _, want := range []string{"本机网卡连接代理节点失败", "Winsock 错误 10049", "0.0.0.0", "加密 DNS 端点", "不会有帮助", "重启 Cage 核心", "外网保持关闭", "备用检测服务"} {
+	for _, want := range []string{"本机网卡连接代理节点失败", "Winsock 错误 10049", "0.0.0.0", "加密 DNS 端点", "不会有帮助", "重启 Cage 核心", "外网保持关闭", "主检测服务"} {
 		if !strings.Contains(message, want) {
 			t.Fatalf("missing %q: %s", want, message)
 		}
@@ -78,7 +78,7 @@ func TestExitProbeIgnoresInterfaceRefusalOutsideTheProbe(t *testing.T) {
 		_ = store.Record("warn", "exit-probe", "error="+coreInterfaceRefusal)
 	})
 	services := []exitProbeService{{id: "a", name: "主检测服务", endpoint: "https://" + addr}}
-	ip, err := probeExitIPServices(context.Background(), &http.Client{Timeout: 2 * time.Second}, services, time.Minute, "")
+	ip, err := probeExitIPService(context.Background(), &http.Client{Timeout: 2 * time.Second}, services[0])
 	if ip != "" || errors.Is(err, ErrInterfaceDialRefused) || !errors.Is(err, ErrTLSHandshakeFailed) {
 		t.Fatalf("an earlier or non-core refusal must not change the classification: ip=%q err=%v", ip, err)
 	}
@@ -175,7 +175,7 @@ func TestExitProbeKeepsTimeoutsAndAnswersDespiteACoreRefusal(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			services := []exitProbeService{{id: "a", name: "主检测服务", endpoint: tc.endpoint}}
-			ip, err := probeExitIPServices(context.Background(), &http.Client{Timeout: tc.timeout}, services, time.Minute, "")
+			ip, err := probeExitIPService(context.Background(), &http.Client{Timeout: tc.timeout}, services[0])
 			if ip != "" || errors.Is(err, ErrInterfaceDialRefused) || !errors.Is(err, tc.want) {
 				t.Fatalf("expected %v without ErrInterfaceDialRefused, got ip=%q err=%v", tc.want, ip, err)
 			}
@@ -191,7 +191,7 @@ func TestExitProbePreservesHTTPResponseDespiteConcurrentCoreRefusal(t *testing.T
 	}))
 	defer service.Close()
 	services := []exitProbeService{{id: "limited", name: "主检测服务", endpoint: service.URL}}
-	_, err := probeExitIPServices(t.Context(), service.Client(), services, time.Minute, "")
+	_, err := probeExitIPService(t.Context(), service.Client(), services[0])
 	if err == nil || errors.Is(err, ErrInterfaceDialRefused) || !strings.Contains(err.Error(), "HTTP 429") {
 		t.Fatalf("expected the received HTTP response, got %v", err)
 	}

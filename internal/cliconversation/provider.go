@@ -9,9 +9,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/url"
 	"os/exec"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -45,8 +47,9 @@ type Result struct {
 }
 
 var (
-	sessionIDPattern = regexp.MustCompile("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
-	toolNamePattern  = regexp.MustCompile("^[a-zA-Z0-9_.:-]{1,128}$")
+	ErrTransportDenied = errors.New("提供商传输未获准：需要验证证书的 HTTPS 端点")
+	sessionIDPattern   = regexp.MustCompile("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+	toolNamePattern    = regexp.MustCompile("^[a-zA-Z0-9_.:-]{1,128}$")
 )
 
 const (
@@ -97,6 +100,9 @@ func (r Runner) Run(ctx context.Context, turn Turn, onText func(string)) (Result
 	}
 	if cmd == nil {
 		return Result{}, errors.New("无法准备 Claude Code 客机命令")
+	}
+	if err := validateProviderTransport(cmd.Environ()); err != nil {
+		return Result{}, err
 	}
 	var input io.WriteCloser
 	if r.SupervisedStdin || r.Approve != nil {
@@ -169,6 +175,9 @@ func (r Runner) Run(ctx context.Context, turn Turn, onText func(string)) (Result
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
+	if errors.Is(err, ErrTransportDenied) {
+		return result, err
+	}
 	if approvals != nil {
 		if transportErr := approvals.failure(); transportErr != nil {
 			return result, transportErr
@@ -181,6 +190,37 @@ func (r Runner) Run(ctx context.Context, turn Turn, onText func(string)) (Result
 		return result, errors.New("Claude Code 进程退出异常，请检查客机连接、CLI 版本和登录状态")
 	}
 	return result, nil
+}
+
+// Check the effective child environment before starting even an auth probe.
+func validateProviderTransport(env []string) error {
+	for _, item := range env {
+		key, value, _ := strings.Cut(item, "=")
+		switch strings.ToUpper(key) {
+		case "NODE_TLS_REJECT_UNAUTHORIZED":
+			if strings.TrimSpace(value) == "0" {
+				return ErrTransportDenied
+			}
+		case "ANTHROPIC_BASE_URL":
+			if value == "" {
+				continue
+			}
+			if strings.IndexFunc(value, func(r rune) bool { return r <= 32 || r == 127 }) >= 0 {
+				return ErrTransportDenied
+			}
+			u, err := url.Parse(value)
+			if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || strings.ContainsAny(value, "?#\\") || strings.HasSuffix(u.Host, ":") {
+				return ErrTransportDenied
+			}
+			if port := u.Port(); port != "" {
+				n, e := strconv.Atoi(port)
+				if e != nil || n < 1 || n > 65535 {
+					return ErrTransportDenied
+				}
+			}
+		}
+	}
+	return nil
 }
 
 type cliEvent struct {
@@ -241,6 +281,9 @@ func readResult(reader io.Reader, sessionID string, onText func(string), approva
 		}
 		if e.ParentToolUseID != nil {
 			continue
+		}
+		if e.Type == "system" && e.Subtype == "cage_transport_denied" {
+			return result, ErrTransportDenied
 		}
 		if e.Type == "system" && e.Subtype == "cage_identity_changed" {
 			return result, errors.New("会话使用的账号、凭据或上游已变化，请恢复原配置或新建会话")

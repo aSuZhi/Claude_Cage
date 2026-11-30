@@ -90,11 +90,11 @@ func TestCoreLogNamesTheStepADialStoppedAt(t *testing.T) {
 		name, node   string
 		stage, cause string
 	}{
-		{"refused", fmt.Sprintf("{type: trojan, server: %s, port: %d, password: x, skip-cert-verify: true}", protocolHost, freeLocalPort(t, false)), DialStageConnect, "refused"},
+		{"refused", fmt.Sprintf("{type: trojan, server: %s, port: %d, password: x, skip-cert-verify: false}", protocolHost, freeLocalPort(t, false)), DialStageConnect, "refused"},
 		{"certificate", fmt.Sprintf("{type: trojan, server: %s, port: %d, password: x, sni: %s}", protocolHost, port(secure.Listener.Addr()), protocolHost), DialStageHandshake, "certificate"},
-		{"not-tls", fmt.Sprintf("{type: trojan, server: %s, port: %d, password: x, skip-cert-verify: true}", protocolHost, port(web.Listener.Addr())), DialStageHandshake, "not-tls"},
-		{"silent", fmt.Sprintf("{type: trojan, server: %s, port: %d, password: x, skip-cert-verify: true}", protocolHost, port(silent.Addr())), DialStageHandshake, "timeout"},
-		{"rejected", fmt.Sprintf("{type: hysteria2, server: %s, port: %d, password: wrong, sni: %s, skip-cert-verify: true}", protocolHost, hysteria, protocolHost), DialStageHandshake, "rejected"},
+		{"not-tls", fmt.Sprintf("{type: trojan, server: %s, port: %d, password: x, skip-cert-verify: false}", protocolHost, port(web.Listener.Addr())), DialStageHandshake, "not-tls"},
+		{"silent", fmt.Sprintf("{type: trojan, server: %s, port: %d, password: x, skip-cert-verify: false}", protocolHost, port(silent.Addr())), DialStageHandshake, "timeout"},
+		{"rejected", fmt.Sprintf("{type: hysteria2, server: %s, port: %d, password: wrong, sni: %s, skip-cert-verify: false}", protocolHost, hysteria, protocolHost), DialStageHandshake, "rejected"},
 		{"not-found", fmt.Sprintf("{type: trojan, server: %s, port: 443, password: x}", missing), DialStageResolve, "not-found"},
 		{"unanswered", fmt.Sprintf("{type: trojan, server: %s, port: 443, password: x}", unanswered), DialStageResolve, "unavailable"},
 	}
@@ -123,6 +123,11 @@ func TestCoreLogNamesTheStepADialStoppedAt(t *testing.T) {
 	if err := yaml.Unmarshal(raw, &config); err != nil {
 		t.Fatal(err)
 	}
+	cert, err := os.ReadFile(filepath.Join(serverDir, "cert.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	config["tls"] = map[string]any{"custom-certificates": []string{string(cert)}}
 	for _, item := range config["proxies"].([]any) {
 		if proxy := item.(map[string]any); proxy["server"] == protocolHost {
 			proxy["server"] = "127.0.0.1"

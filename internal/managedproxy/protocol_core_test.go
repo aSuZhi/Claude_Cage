@@ -64,7 +64,7 @@ users: [{username: u, uuid: ` + protocolUUID + `}]
 ws-path: /tunnel
 certificate: ./cert.pem
 private-key: ./key.pem`,
-		node: "vless://" + protocolUUID + "@" + protocolHost + ":PORT?type=ws&path=%2Ftunnel&security=tls&allowInsecure=1&sni=" + protocolHost + "#vless-ws-tls",
+		node: "vless://" + protocolUUID + "@" + protocolHost + ":PORT?type=ws&path=%2Ftunnel&security=tls&allowInsecure=0&sni=" + protocolHost + "#vless-ws-tls",
 	},
 	{
 		// No client-fingerprint: the shape of issue 770.
@@ -75,7 +75,7 @@ grpc-service-name: GunService
 certificate: ./cert.pem
 private-key: ./key.pem`,
 		node: `proxies:
-  - {name: vmess-grpc-tls, type: vmess, server: ` + protocolHost + `, port: PORT, uuid: ` + protocolUUID + `, alterId: 0, cipher: auto, network: grpc, tls: true, servername: ` + protocolHost + `, skip-cert-verify: true, grpc-opts: {grpc-service-name: GunService}}`,
+  - {name: vmess-grpc-tls, type: vmess, server: ` + protocolHost + `, port: PORT, uuid: ` + protocolUUID + `, alterId: 0, cipher: auto, network: grpc, tls: true, servername: ` + protocolHost + `, skip-cert-verify: false, grpc-opts: {grpc-service-name: GunService}}`,
 	},
 	{
 		name: "vmess-ws",
@@ -91,7 +91,7 @@ ws-path: /tunnel`,
 users: [{username: u, password: ` + protocolPassword + `}]
 certificate: ./cert.pem
 private-key: ./key.pem`,
-		node: "trojan://" + protocolPassword + "@" + protocolHost + ":PORT?allowInsecure=1&sni=" + protocolHost + "#trojan",
+		node: "trojan://" + protocolPassword + "@" + protocolHost + ":PORT?allowInsecure=0&sni=" + protocolHost + "#trojan",
 	},
 	{
 		name: "hysteria2",
@@ -100,7 +100,7 @@ private-key: ./key.pem`,
 users: {u: ` + protocolPassword + `}
 certificate: ./cert.pem
 private-key: ./key.pem`,
-		node: "hysteria2://" + protocolPassword + "@" + protocolHost + ":PORT?insecure=1&sni=" + protocolHost + "#hysteria2",
+		node: "hysteria2://" + protocolPassword + "@" + protocolHost + ":PORT?insecure=0&sni=" + protocolHost + "#hysteria2",
 	},
 	{
 		name: "tuic",
@@ -111,7 +111,7 @@ certificate: ./cert.pem
 private-key: ./key.pem
 congestion-controller: bbr
 alpn: [h3]`,
-		node: "tuic://" + protocolUUID + ":" + protocolPassword + "@" + protocolHost + ":PORT?congestion_control=bbr&alpn=h3&allow_insecure=1&sni=" + protocolHost + "#tuic",
+		node: "tuic://" + protocolUUID + ":" + protocolPassword + "@" + protocolHost + ":PORT?congestion_control=bbr&alpn=h3&allow_insecure=0&sni=" + protocolHost + "#tuic",
 	},
 	{
 		name: "shadowsocks",
@@ -198,6 +198,11 @@ func TestCoreCarriesEveryProtocol(t *testing.T) {
 	if err := yaml.Unmarshal(raw, &config); err != nil {
 		t.Fatal(err)
 	}
+	cert, err := os.ReadFile(filepath.Join(serverDir, "cert.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	config["tls"] = map[string]any{"custom-certificates": []string{string(cert)}}
 	for _, proxy := range config["proxies"].([]any) {
 		proxy.(map[string]any)["server"] = "127.0.0.1"
 	}
@@ -294,13 +299,14 @@ func writeProtocolCertificate(t *testing.T, dir string) {
 		t.Fatal(err)
 	}
 	template := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: protocolHost},
-		DNSNames:     []string{protocolHost},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: protocolHost},
+		DNSNames:              []string{protocolHost},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		BasicConstraintsValid: true, IsCA: true,
+		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 	certificate, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
 	if err != nil {

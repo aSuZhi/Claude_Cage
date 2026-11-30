@@ -16,69 +16,42 @@ import (
 	_ "time/tzdata"
 )
 
-// LookupOptions holds the user's explicit location-lookup choices. The zero
-// value is the default: only the five built-in providers are queried.
-type LookupOptions struct {
-	// IPInfoFallback, off by default, lets ipinfo.io receive the measured
-	// exit IP after the five built-in providers have all failed. Its answer is
-	// used only at country level: region and city are left empty, so it can
-	// never bind or fail a state, province or city rule.
-	IPInfoFallback bool
-}
+// IPInfoFallback is the persisted opt-in to sending the measured IP to ipinfo.io.
+type LookupOptions struct{ IPInfoFallback bool }
 
-// IPInfoFallbackHost is the third party contacted when the opt-in fallback is on.
 const IPInfoFallbackHost = "ipinfo.io"
 
-// Lookup queries the default providers as needed for the measured address.
-// The caller supplies the shared proxy-only client, including for fallback.
 func Lookup(ctx context.Context, client *http.Client, address net.IP) (Location, error) {
 	return LookupWithOptions(ctx, client, address, LookupOptions{})
 }
 
-// LookupWithOptions is Lookup with the user's opt-in fallbacks.
 func LookupWithOptions(ctx context.Context, client *http.Client, address net.IP, options LookupOptions) (Location, error) {
-	type provider struct {
-		name             string
-		url              string
-		requireSuccess   bool
-		countryFieldCode bool
-		countryOnly      bool
-	}
-	providers := []provider{
-		{"ipwho.is", "https://ipwho.is/" + address.String() + "?fields=success,ip,country,country_code,region,region_code,city,timezone.id", true, false, false},
-		{"IP.SB", "https://api.ip.sb/geoip/" + address.String(), false, false, false},
-		{"ipwhois.app", "https://ipwhois.app/json/" + address.String(), true, false, false},
-		{"GeoJS", "https://get.geojs.io/v1/ip/geo/" + address.String() + ".json", false, false, false},
-		{"ipapi.co", "https://ipapi.co/" + address.String() + "/json/", false, false, false},
-	}
-	if options.IPInfoFallback {
-		providers = append(providers, provider{IPInfoFallbackHost, "https://" + IPInfoFallbackHost + "/" + address.String() + "/json", false, true, true})
-	}
-	failures := make([]string, 0, len(providers))
-	for _, provider := range providers {
-		if err := ctx.Err(); err != nil {
-			return Location{}, err
-		}
-		loc, err := queryLocation(ctx, client, provider.url, provider.requireSuccess, provider.countryFieldCode, address)
-		if err == nil {
-			if provider.countryOnly {
-				// Region and city spellings differ between providers; a
-				// country-level fallback must not bind or fail finer rules.
-				loc.Region, loc.RegionCode, loc.City = "", "", ""
-			}
-			return loc, nil
-		}
-		// Only our own summaries reach the UI; transport errors may contain
-		// local network details and provider bodies are untrusted text.
-		failures = append(failures, provider.name+"："+err.Error())
-	}
 	if err := ctx.Err(); err != nil {
 		return Location{}, err
 	}
-	return Location{}, fmt.Errorf("已测得出口 IP，但位置查询均失败（%s）；请重试或切换节点。未使用直连回退", strings.Join(failures, "；"))
+	// Matching local evidence or a broken prefix table must never trigger a lookup.
+	if address.To4() == nil || !address.IsGlobalUnicast() || address.IsPrivate() || mainlandListError != nil {
+		return Location{}, errors.New("无法在本机核验出口地址，外网保持关闭")
+	}
+	if state, message := CheckExitCountry(address.String(), nil); state == Failed {
+		return Location{}, errors.New(message)
+	}
+	if !options.IPInfoFallback {
+		return Location{}, errors.New("缺少获准的出口定位服务，无法确认出口国家或地区，外网保持关闭")
+	}
+	isolated := *client
+	isolated.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	loc, err := queryLocation(ctx, &isolated, address)
+	if ctx.Err() != nil {
+		return Location{}, ctx.Err()
+	}
+	if err != nil {
+		return Location{}, fmt.Errorf("出口定位服务 %s 查询失败，外网保持关闭：%w", IPInfoFallbackHost, err)
+	}
+	return loc, nil
 }
 
-func queryLocation(ctx context.Context, client *http.Client, endpoint string, requireSuccess, countryFieldCode bool, address net.IP) (Location, error) {
+func queryLocation(ctx context.Context, client *http.Client, address net.IP) (Location, error) {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	var (
@@ -99,7 +72,7 @@ func queryLocation(ctx context.Context, client *http.Client, endpoint string, re
 			}
 		},
 	}
-	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodGet, endpoint, nil)
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodGet, "https://"+IPInfoFallbackHost+"/"+address.String()+"/json", nil)
 	if err != nil {
 		return Location{}, errors.New("查询地址无效")
 	}
@@ -125,54 +98,26 @@ func queryLocation(ctx context.Context, client *http.Client, endpoint string, re
 		return Location{}, fmt.Errorf("HTTP %d", r.StatusCode)
 	}
 	var v struct {
-		Success     *bool           `json:"success"`
-		Error       *bool           `json:"error"`
-		Bogon       *bool           `json:"bogon"`
-		IP          string          `json:"ip"`
-		Country     string          `json:"country"`
-		CountryName string          `json:"country_name"`
-		CountryCode string          `json:"country_code"`
-		Region      string          `json:"region"`
-		RegionCode  string          `json:"region_code"`
-		City        string          `json:"city"`
-		Timezone    json.RawMessage `json:"timezone"`
+		Error    bool   `json:"error"`
+		Bogon    bool   `json:"bogon"`
+		IP       string `json:"ip"`
+		Country  string `json:"country"`
+		Timezone string `json:"timezone"`
 	}
-	if json.NewDecoder(io.LimitReader(r.Body, 128<<10)).Decode(&v) != nil ||
-		(v.Error != nil && *v.Error) ||
-		(v.Bogon != nil && *v.Bogon) ||
-		(requireSuccess && (v.Success == nil || !*v.Success)) ||
-		net.ParseIP(v.IP) == nil || !net.ParseIP(v.IP).Equal(address) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, (128<<10)+1))
+	if err != nil || len(body) > 128<<10 || json.Unmarshal(body, &v) != nil || v.Error || v.Bogon || !net.ParseIP(v.IP).Equal(address) {
 		return Location{}, errors.New("响应无效或 IP 不匹配")
 	}
-	countryCode := v.CountryCode
-	if countryFieldCode {
-		countryCode = v.Country
-	}
-	country := strings.ToUpper(strings.TrimSpace(countryCode))
+	country := strings.ToUpper(strings.TrimSpace(v.Country))
 	if len(country) != 2 || country[0] < 'A' || country[0] > 'Z' || country[1] < 'A' || country[1] > 'Z' {
 		return Location{}, errors.New("缺少有效国家或地区")
 	}
-	// 同时兼容字符串时区（如 IP.SB/ipwhois.app/GeoJS/ipapi.co/ipinfo.io）与对象格式（ipwho.is 的 timezone.id）
-	var timezone string
-	if json.Unmarshal(v.Timezone, &timezone) != nil {
-		var zone struct {
-			ID string `json:"id"`
-		}
-		if json.Unmarshal(v.Timezone, &zone) == nil {
-			timezone = zone.ID
-		}
-	}
+	timezone := v.Timezone
 	if timezone == "" || timezone == "Local" {
 		return Location{}, errors.New("缺少有效时区")
 	}
 	if _, err = time.LoadLocation(timezone); err != nil {
 		return Location{}, errors.New("缺少有效时区")
 	}
-	// ipapi.co 的 country 字段为两位代码，完整国家名位于 country_name；
-	// ipinfo.io 仅返回两位国家代码，显示时回退为代码。
-	countryName := v.CountryName
-	if countryName == "" {
-		countryName = v.Country
-	}
-	return Location{IP: address.String(), Country: countryName, CountryCode: country, Region: v.Region, RegionCode: v.RegionCode, City: v.City, Timezone: timezone, CheckedAt: time.Now()}, nil
+	return Location{IP: address.String(), Country: country, CountryCode: country, Timezone: timezone, CheckedAt: time.Now()}, nil
 }

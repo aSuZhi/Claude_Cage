@@ -203,7 +203,7 @@ func saveNodeLocation(policyFile string, loc exitpolicy.Location) {
 }
 
 func verifyNodeExit(ctx context.Context, raw *Egress, cfg Config, file string, options exitpolicy.LookupOptions) error {
-	ip, err := probeExitIP(ctx, raw, exitProbeReachabilityURL)
+	ip, err := probeExitIP(ctx, raw)
 	if err != nil {
 		return err
 	}

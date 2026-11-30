@@ -6,7 +6,12 @@ if ! locale -a | tr '[:upper:]' '[:lower:]' | grep -qx "${CAGE_LOCALE,,}" && ! l
   printf '%s UTF-8\n' "$CAGE_LOCALE" | sudo tee -a /etc/locale.gen >/dev/null
   sudo locale-gen >/dev/null
 fi
-printf 'TZ=%s\nLANG=%s\nLC_ALL=%s\nCAGE_LANGUAGE=%s\nBROWSER=/usr/local/bin/xdg-open\nPULSE_SERVER=unix:/run/cage-audio/native\n' "$CAGE_TZ" "$CAGE_LOCALE" "$CAGE_LOCALE" "$CAGE_LANGUAGE" | sudo tee /etc/claude-cage/environment >/dev/null
+printf 'DISABLE_AUTOUPDATER=1\nTZ=%s\nLANG=%s\nLC_ALL=%s\nCAGE_LANGUAGE=%s\nBROWSER=/usr/local/bin/xdg-open\nPULSE_SERVER=unix:/run/cage-audio/native\n' "$CAGE_TZ" "$CAGE_LOCALE" "$CAGE_LOCALE" "$CAGE_LANGUAGE" | sudo tee /etc/claude-cage/environment >/dev/null
+sudo touch /etc/environment
+if ! grep -qx 'DISABLE_AUTOUPDATER=1' /etc/environment || grep -E '^DISABLE_AUTOUPDATER=' /etc/environment | grep -qvx 'DISABLE_AUTOUPDATER=1'; then
+  sudo sed -i '/^DISABLE_AUTOUPDATER=/d' /etc/environment
+  printf '%s\n' 'DISABLE_AUTOUPDATER=1' | sudo tee -a /etc/environment >/dev/null
+fi
 sudo update-locale "LANG=$CAGE_LOCALE" "LC_ALL=$CAGE_LOCALE"
 set -a
 . /etc/claude-cage/environment

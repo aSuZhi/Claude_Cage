@@ -214,9 +214,11 @@ func TestGuestPermissionAndWorkspacePluginContracts(t *testing.T) {
 	if err != nil {
 		t.Skip("Python 3 unavailable")
 	}
-	cmd := exec.Command(python, "-I", "-B", "permission_hardening_test.py")
-	if output, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("offline guest fixture: %v\n%s", err, output)
+	for _, script := range []string{"permission_hardening_test.py", "provider_transport_test.py"} {
+		cmd := exec.Command(python, "-I", "-B", script)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v\n%s", script, err, output)
+		}
 	}
 }
 

@@ -100,25 +100,33 @@ cage_download_tool() (
   return "$status"
 )
 
-# npm caches verified tarballs by their integrity. Populate it as the same
-# guest user that installs Claude, so a setup retry does not fetch its large
-# optional native package again. npm remains responsible for dependency setup.
-cage_cache_claude() (
+cage_claude_lock() {
+  [[ ${CAGE_CLAUDE_VERSION:-} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ &&
+     ${CAGE_CLAUDE_MAIN_SHA512:-} =~ ^[0-9a-f]{128}$ &&
+     ${CAGE_CLAUDE_AMD64_SHA512:-} =~ ^[0-9a-f]{128}$ &&
+     ${CAGE_CLAUDE_ARM64_SHA512:-} =~ ^[0-9a-f]{128}$ ]] || {
+    echo 'Claude Code 缺少有效的版本或 SHA-512 锁。请先运行 node scripts/pin-claude-version.mjs <精确版本>，并重新构建。' >&2
+    return 1
+  }
+}
+
+cage_install_pinned_claude() (
   set -euo pipefail
-  local arch="$1" wanted="$2" package metadata integrity checksum url cache
-  case "$arch" in arm64) package=claude-code-linux-arm64 ;; amd64) package=claude-code-linux-x64 ;; esac
-  metadata="$(npm view --registry=https://registry.npmjs.org "@anthropic-ai/$package@$wanted" dist --json </dev/null)"
-  integrity="$(printf '%s' "$metadata" | jq -er '.integrity | select(startswith("sha512-"))')"
-  checksum="$(printf '%s' "${integrity#sha512-}" | base64 -d | od -An -v -tx1 | tr -d ' \n')"
-  [[ "$checksum" =~ ^[0-9a-f]{128}$ ]]
-  url="$(printf '%s' "$metadata" | jq -er '.tarball | select(startswith("https://registry.npmjs.org/"))')"
-  cache="$HOME/.cache/cage/downloads/$checksum"
-  mkdir -p "$cache"
-  exec 9>"$cache/lock"
-  flock -w 60 9
-  local mirror="https://cdn.npmmirror.com/packages/%40anthropic-ai/$package/$wanted/$package-$wanted.tgz"
-  cage_download_tool "$url" "$checksum" "$cache/$package.tgz" sha512sum "$mirror"
-  npm cache add --offline --ignore-scripts "$cache/$package.tgz" </dev/null
+  cage_claude_lock || return 1
+  local arch=$1 wanted=$CAGE_CLAUDE_VERSION native=x64 sum=$CAGE_CLAUDE_AMD64_SHA512
+  case "$arch" in arm64|amd64) ;; *) echo "Unsupported Claude architecture." >&2; return 1;; esac
+  if [[ $arch == arm64 ]]; then native=arm64; sum=$CAGE_CLAUDE_ARM64_SHA512; fi
+  local cache="$HOME/.cache/cage/downloads" main=claude-code package=claude-code-linux-$native
+  local main_dir="$cache/$CAGE_CLAUDE_MAIN_SHA512" native_dir="$cache/$sum" registry=https://registry.npmjs.org/@anthropic-ai
+  mkdir -p "$main_dir" "$native_dir"
+  exec 9>"$cache/claude-install.lock"
+  flock -w 120 9 || return 1
+  cage_download_tool "$registry/$main/-/$main-$wanted.tgz" "$CAGE_CLAUDE_MAIN_SHA512" "$main_dir/$main.tgz" sha512sum || return 1
+  cage_download_tool "$registry/$package/-/$package-$wanted.tgz" "$sum" "$native_dir/$package.tgz" sha512sum || return 1
+  cage_publish_claude "$wanted" "$native" "$main_dir/$main.tgz" "$CAGE_CLAUDE_MAIN_SHA512" "$native_dir/$package.tgz" "$sum" || return 1
+  # Migrate the old user npm launcher only after publishing a verified release.
+  mkdir -p "$HOME/.local/bin"
+  ln -sfnT /usr/local/bin/claude "$HOME/.local/bin/claude"
 )
 
 # Both archives contain the same release executable, but npm and GitHub
@@ -158,15 +166,6 @@ cage_install_mise() (
   mv -f "$stage" "$HOME/.local/bin/mise"
 )
 
-cage_configure_claude_npm_prefix() {
-  local prefix="$HOME/.local" current_prefix
-  # Claude's updater starts a new npm process without the install command's --prefix.
-  current_prefix="$(npm prefix --global </dev/null)" || return
-  if [ "$current_prefix" != "$prefix" ]; then
-    npm config set --location=user "prefix=$prefix" </dev/null
-  fi
-}
-
 cage_install_tool() (
   set -euo pipefail
   local tool="$1" arch current='' wanted url checksum artifact mirror=''
@@ -200,30 +199,13 @@ cage_install_tool() (
         echo 'Claude Code 需要 SSE4.2 指令。当前 x86_64 客机未提供该指令，请检查宿主 CPU、虚拟化平台和虚拟 CPU 配置后重启环境。' >&2
         exit 1
       fi
-      # Resolve at installation/update time, then keep that exact version for
-      # both the integrity-checked native cache and the npm installation.
-      export npm_config_fetch_retries=3 npm_config_fetch_timeout=120000
-      wanted="$(npm view --registry=https://registry.npmjs.org @anthropic-ai/claude-code@latest version --json </dev/null | jq -er 'select(type == "string") | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))')"
-      if command -v claude >/dev/null; then current="$(DISABLE_AUTOUPDATER=1 claude --version | cage_tool_version)" || current=''; fi
+      cage_install_pinned_claude "$arch"
+      exit $?
       ;;
     *) echo 'Unknown Cage tool.' >&2; exit 2 ;;
   esac
   if [ -n "$current" ] && dpkg --compare-versions "${current#v}" ge "$wanted"; then
-    # Repair existing Cage npm installs even when no package upgrade is needed.
-    local claude_package="$HOME/.local/lib/node_modules/@anthropic-ai/claude-code"
-    if [ "$tool" = claude ] && [ -d "$claude_package" ] &&
-      [[ "$(readlink -f -- "$(command -v claude)")" == "$(cd "$claude_package" && pwd -P)/"* ]]; then
-      cage_configure_claude_npm_prefix
-    fi
     printf '%s already meets required version %s.\n' "$tool" "$wanted"
-    exit 0
-  fi
-  if [ "$tool" = claude ]; then
-    export npm_config_fetch_retries=3 npm_config_fetch_timeout=120000
-    cage_cache_claude "$arch" "$wanted"
-    if [ "${CAGE_SETUP_PROGRESS:-}" = 1 ]; then echo "Installing Claude Code..."; fi
-    npm install --registry=https://registry.npmjs.org --prefix "$HOME/.local" --global "@anthropic-ai/claude-code@$wanted" </dev/null
-    cage_configure_claude_npm_prefix
     exit 0
   fi
   local cache="$HOME/.cache/cage/downloads/$checksum"

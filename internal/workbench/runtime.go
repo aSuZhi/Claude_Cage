@@ -773,12 +773,22 @@ func (s *Server) applyWithOptions(v savedProfile, validate, saveStaticDraft bool
 	}
 	loginPrefsCommitted = true
 	s.preferences = v.Preferences
+	locationWithdrawn := oldPrefs.LocationIPInfoFallback && !v.Preferences.LocationIPInfoFallback
+	if locationWithdrawn {
+		s.location = nil
+		clear(s.locations)
+	}
 	token, ready := s.credentials.Token, s.ready
 	if oldPrefs.MobileRelay != v.Preferences.MobileRelay {
 		s.changePhoneRelay(v.Preferences.MobileRelay)
 	}
 	s.mu.Unlock()
 	s.jobs.execution().settingsSaved()
+	if locationWithdrawn {
+		if err := s.closeProxyGate("已撤回出口定位授权，外网保持关闭"); err != nil {
+			return err
+		}
+	}
 	if !changed && ready && browserHomeURL(oldPrefs) != browserHomeURL(v.Preferences) {
 		ctx, cancel := s.controlContext()
 		defer cancel()

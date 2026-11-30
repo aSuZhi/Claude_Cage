@@ -1,7 +1,12 @@
 // Package agentvm holds the files of this repository the binary embeds.
 package agentvm
 
-import _ "embed"
+import (
+	_ "embed"
+	"fmt"
+	"slices"
+	"strings"
+)
 
 // CageVersion is the default version for source builds without linker flags.
 // Release builds may override internal/version.Version explicitly.
@@ -25,3 +30,20 @@ var (
 	//go:embed THIRD_PARTY_LICENSES
 	ThirdPartyLicenses string
 )
+
+func ApprovedPreinstall() []string {
+	return []string{"python", "node", "chromium", "gh", "claude", "code-server"}
+}
+
+func ValidatePreinstall(list string) error {
+	for _, name := range strings.Split(list, ",") {
+		switch name = strings.TrimSpace(name); name {
+		case "", "default", "all", "none":
+			continue
+		}
+		if !slices.Contains(ApprovedPreinstall(), name) {
+			return fmt.Errorf("未核准的预装组件或软件源：%s", name)
+		}
+	}
+	return nil
+}

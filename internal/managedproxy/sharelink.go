@@ -114,6 +114,29 @@ var errShareLinkUnsupported = errors.New("分享链接的协议暂不支持；�
 var errShareLinkMASQUE = errors.New("MASQUE 分享链接暂不支持：随附 Mihomo 核心的 masque 节点需要 ECDSA 客户端私钥和服务器公钥，这类链接只提供用户认证和 HTTP/3 传输参数，无法转换。Cage 目前也不能导入 MASQUE 节点，请向服务商获取其他协议的节点")
 
 func parseShareLink(line string) (map[string]any, error) {
+	// Inspect all occurrences before protocol-specific conversion discards aliases.
+	body, _, _ := strings.Cut(line, "#")
+	_, raw, _ := strings.Cut(body, "?")
+	flags := map[string]any{}
+	for _, item := range strings.Split(raw, "&") {
+		name, value, _ := strings.Cut(item, "=")
+		key, err := url.QueryUnescape(name)
+		if err != nil {
+			return nil, errShareLinkInvalid
+		}
+		if flag, _ := TLSVerificationFlag(key); flag != "" {
+			if _, exists := flags[key]; exists {
+				return nil, ErrNodeTLS
+			}
+			flags[key], err = url.QueryUnescape(value)
+			if err != nil {
+				return nil, ErrNodeTLS
+			}
+		}
+	}
+	if nodeTLSIssue(flags) != "" {
+		return nil, ErrNodeTLS
+	}
 	switch shareLinkScheme(line) {
 	case "trojan":
 		return parseTrojanLink(line)
@@ -231,9 +254,6 @@ func parseTrojanLink(line string) (map[string]any, error) {
 		sni = q.Get("peer")
 	}
 	setString(p, "sni", sni)
-	if truthy(q.Get("allowInsecure")) || truthy(q.Get("insecure")) {
-		p["skip-cert-verify"] = true
-	}
 	if alpn := commaList(q.Get("alpn")); len(alpn) > 0 {
 		p["alpn"] = alpn
 	}
@@ -292,9 +312,6 @@ func parseVLESSLink(line string) (map[string]any, error) {
 	if alpn := commaList(q.Get("alpn")); len(alpn) > 0 {
 		p["alpn"] = alpn
 	}
-	if truthy(q.Get("allowInsecure")) || truthy(q.Get("insecure")) {
-		p["skip-cert-verify"] = true
-	}
 	if err := applyTransport(p, q.Get("type"), q.Get("path"), q.Get("host"), q.Get("serviceName"), q.Get("headerType")); err != nil {
 		return nil, err
 	}
@@ -324,6 +341,10 @@ func parseVMessLink(line string) (map[string]any, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	if decoder.Decode(&v) != nil {
 		return parseShadowrocketVMess(line)
+	}
+	var options map[string]any
+	if json.Unmarshal(raw, &options) != nil || nodeTLSIssue(options) != "" {
+		return nil, ErrNodeTLS
 	}
 	port, portErr := jsonInt(v.Port)
 	aid, aidErr := jsonInt(v.AID)
@@ -462,9 +483,6 @@ func (l *shadowrocketLink) apply(allowHTTP bool) error {
 	if flags["tls"] {
 		p["tls"] = true
 		setString(p, "servername", q.Get("peer"))
-		if flags["allowInsecure"] {
-			p["skip-cert-verify"] = true
-		}
 		if alpn := commaList(q.Get("alpn")); len(alpn) > 0 {
 			p["alpn"] = alpn
 		}
@@ -617,6 +635,9 @@ func parseShadowsocksLink(line string) (map[string]any, error) {
 		opts := map[string]string{}
 		for _, field := range fields[1:] {
 			k, v, _ := strings.Cut(field, "=")
+			if flag, _ := TLSVerificationFlag(k); flag != "" && nodeTLSIssue(map[string]any{k: v}) != "" {
+				return nil, ErrNodeTLS
+			}
 			opts[k] = v
 		}
 		switch fields[0] {
@@ -688,9 +709,6 @@ func parseHysteria2Link(line string) (map[string]any, error) {
 	q := u.Query()
 	p["password"] = password
 	setString(p, "sni", q.Get("sni"))
-	if truthy(q.Get("insecure")) {
-		p["skip-cert-verify"] = true
-	}
 	switch obfs := q.Get("obfs"); obfs {
 	case "":
 	case "salamander":
@@ -766,9 +784,6 @@ func parseTUICLink(line string) (map[string]any, error) {
 	if alpn := commaList(q.Get("alpn")); len(alpn) > 0 {
 		p["alpn"] = alpn
 	}
-	if truthy(q.Get("allow_insecure")) || truthy(q.Get("insecure")) {
-		p["skip-cert-verify"] = true
-	}
 	return p, nil
 }
 
@@ -787,9 +802,6 @@ func parseAnyTLSLink(line string) (map[string]any, error) {
 	setString(p, "client-fingerprint", q.Get("fp"))
 	if alpn := commaList(q.Get("alpn")); len(alpn) > 0 {
 		p["alpn"] = alpn
-	}
-	if truthy(q.Get("insecure")) || truthy(q.Get("allowInsecure")) {
-		p["skip-cert-verify"] = true
 	}
 	return p, nil
 }

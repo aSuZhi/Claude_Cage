@@ -217,6 +217,9 @@ func runningStageError(err error) string {
 		}
 		return core.stage
 	}
+	if errors.Is(err, ErrNodeTLS) {
+		return "route.tls"
+	}
 	if errors.Is(err, ErrLocalProxyNode) {
 		return "route.local_node"
 	}

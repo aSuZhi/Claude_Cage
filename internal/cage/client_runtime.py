@@ -187,6 +187,7 @@ def command_text(script, args=()):
 
 def environment(values):
     clean = {key: value for key, value in values.items() if not key.upper().startswith("CAGE_")}
+    clean["DISABLE_AUTOUPDATER"] = "1"
     if "PATH" in clean:
         clean["PATH"] = os.pathsep.join(path(entry) if entry else entry for entry in clean["PATH"].split(os.pathsep))
     for key in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_GIT_BASH_PATH", "XDG_RUNTIME_DIR", "XAUTHORITY"):

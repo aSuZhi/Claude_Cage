@@ -22,8 +22,8 @@ func TestShareLinkProtocols(t *testing.T) {
 		name, link string
 		want       map[string]any
 	}{
-		{"trojan", "trojan://pass%40word@trojan.example.com:443?sni=cdn.example.com&allowInsecure=1&type=ws&path=%2Fws&host=cdn.example.com#%F0%9F%87%AD%F0%9F%87%B0%20HK", map[string]any{
-			"name": "🇭🇰 HK", "type": "trojan", "server": "trojan.example.com", "port": 443, "password": "pass@word", "sni": "cdn.example.com", "skip-cert-verify": true,
+		{"trojan", "trojan://pass%40word@trojan.example.com:443?sni=cdn.example.com&allowInsecure=0&type=ws&path=%2Fws&host=cdn.example.com#%F0%9F%87%AD%F0%9F%87%B0%20HK", map[string]any{
+			"name": "🇭🇰 HK", "type": "trojan", "server": "trojan.example.com", "port": 443, "password": "pass@word", "sni": "cdn.example.com",
 			"network": "ws", "ws-opts": map[string]any{"path": "/ws", "headers": map[string]any{"Host": "cdn.example.com"}}}},
 		{"trojan-peer", "trojan://secret@198.51.100.7:8443?peer=sni.example.com#JP", map[string]any{
 			"name": "JP", "type": "trojan", "server": "198.51.100.7", "port": 8443, "password": "secret", "sni": "sni.example.com"}},
@@ -58,8 +58,8 @@ func TestShareLinkProtocols(t *testing.T) {
 			"name": "Plain", "type": "ss", "server": "ss.example.com", "port": 8388, "cipher": "aes-128-gcm", "password": "p"}},
 		{"ss-legacy-obfs-raw-semicolons", "ss://" + base64.StdEncoding.EncodeToString([]byte("aes-128-gcm:p@legacy.example.com:80")) + "?plugin=obfs-local;obfs=http;obfs-host=cdn.example.com#Legacy", map[string]any{
 			"name": "Legacy", "type": "ss", "server": "legacy.example.com", "port": 80, "cipher": "aes-128-gcm", "password": "p", "plugin": "obfs", "plugin-opts": map[string]any{"mode": "http", "host": "cdn.example.com"}}},
-		{"hysteria2", "hysteria2://auth-pass@hy.example.com:443/?sni=hy.example.com&insecure=1&obfs=salamander&obfs-password=ob&mport=20000-30000#HY2", map[string]any{
-			"name": "HY2", "type": "hysteria2", "server": "hy.example.com", "port": 443, "password": "auth-pass", "sni": "hy.example.com", "skip-cert-verify": true,
+		{"hysteria2", "hysteria2://auth-pass@hy.example.com:443/?sni=hy.example.com&insecure=0&obfs=salamander&obfs-password=ob&mport=20000-30000#HY2", map[string]any{
+			"name": "HY2", "type": "hysteria2", "server": "hy.example.com", "port": 443, "password": "auth-pass", "sni": "hy.example.com",
 			"obfs": "salamander", "obfs-password": "ob", "mport": "20000-30000"}},
 		{"hy2-alias", "hy2://pw@198.51.100.20:8443#Alias", map[string]any{
 			"name": "Alias", "type": "hysteria2", "server": "198.51.100.20", "port": 8443, "password": "pw"}},
@@ -255,9 +255,9 @@ func TestShareLinkShadowrocketForms(t *testing.T) {
 		{"vless-grpc-tls", srLink("vless", base64.StdEncoding, "auto:"+srUUID+"@192.0.2.10:443", "remarks=SR%20VLESS&obfs=grpc&tls=1&peer=sni.example.com&path=svc"), map[string]any{
 			"name": "SR VLESS", "type": "vless", "server": "192.0.2.10", "port": 443, "uuid": srUUID, "tls": true, "servername": "sni.example.com",
 			"network": "grpc", "grpc-opts": map[string]any{"grpc-service-name": "svc"}}},
-		{"vless-ws-url-safe-unpadded", srLink("vless", base64.RawURLEncoding, "none:"+srUUID+"@vless.example.com:8443", "remarks=WS&obfs=websocket&obfsParam=cdn.example.com&path=%2Fws&tls=1&peer=cdn.example.com&allowInsecure=1&udp=1&tfo=1&alpn=h2,http/1.1&fp=chrome&mux=0&xtls=0"), map[string]any{
+		{"vless-ws-url-safe-unpadded", srLink("vless", base64.RawURLEncoding, "none:"+srUUID+"@vless.example.com:8443", "remarks=WS&obfs=websocket&obfsParam=cdn.example.com&path=%2Fws&tls=1&peer=cdn.example.com&allowInsecure=0&udp=1&tfo=1&alpn=h2,http/1.1&fp=chrome&mux=0&xtls=0"), map[string]any{
 			"name": "WS", "type": "vless", "server": "vless.example.com", "port": 8443, "uuid": srUUID, "tls": true, "servername": "cdn.example.com",
-			"skip-cert-verify": true, "alpn": []string{"h2", "http/1.1"}, "client-fingerprint": "chrome", "tfo": true,
+			"alpn": []string{"h2", "http/1.1"}, "client-fingerprint": "chrome", "tfo": true,
 			"network": "ws", "ws-opts": map[string]any{"path": "/ws", "headers": map[string]any{"Host": "cdn.example.com"}}}},
 		{"vless-fragment-name-plain-tcp", srLink("vless", base64.StdEncoding, "auto:"+srUUID+"@192.0.2.10:443", "obfs=none&tls=0&peer=ignored.example.com") + "#Frag", map[string]any{
 			"name": "Frag", "type": "vless", "server": "192.0.2.10", "port": 443, "uuid": srUUID}},

@@ -41,7 +41,7 @@ func stallingTLSServices(t *testing.T, onAccept func()) []exitProbeService {
 			}(c)
 		}
 	}()
-	return []exitProbeService{{id: "a", name: "主检测服务", endpoint: "https://" + ln.Addr().String()}, {id: "b", name: "备用检测服务", endpoint: "https://" + ln.Addr().String()}}
+	return []exitProbeService{{id: "a", name: "主检测服务", endpoint: "https://" + ln.Addr().String()}}
 }
 
 func useDiagnosticStore(t *testing.T) *diagnostics.Store {
@@ -94,12 +94,12 @@ func TestExitProbeReportsCoreRealityAuthFailure(t *testing.T) {
 			if tc.selected {
 				ctx = context.WithValue(ctx, selectedRouteProbe{}, true)
 			}
-			ip, err := probeExitIPServices(ctx, &http.Client{Timeout: 150 * time.Millisecond}, services, time.Minute, reachable.URL)
+			ip, err := probeExitIPService(ctx, &http.Client{Timeout: 150 * time.Millisecond}, services[0])
 			if ip != "" || !errors.Is(err, ErrRealityAuthFailed) || errors.Is(err, ErrTLSHandshakeFailed) || errors.Is(err, ErrProxyConnectFailed) {
 				t.Fatalf("expected ErrRealityAuthFailed only, got ip=%q err=%v", ip, err)
 			}
 			message := err.Error()
-			for _, want := range []string{"代理节点 REALITY 认证失败", tc.want, "public-key", "short-id", "servername", "不是目标网站的 TLS 问题", "不会有帮助", "外网保持关闭", "备用检测服务", "（代码 node.handshake.reality）"} {
+			for _, want := range []string{"代理节点 REALITY 认证失败", tc.want, "public-key", "short-id", "servername", "不是目标网站的 TLS 问题", "不会有帮助", "外网保持关闭", "主检测服务", "（代码 node.handshake.reality）"} {
 				if !strings.Contains(message, want) {
 					t.Fatalf("missing %q: %s", want, message)
 				}
@@ -166,7 +166,7 @@ func TestExitProbeReportsTheStepTheCoreStoppedAt(t *testing.T) {
 			}))
 			defer reachable.Close()
 			ctx := context.WithValue(context.Background(), selectedRouteProbe{}, true)
-			ip, err := probeExitIPServices(ctx, &http.Client{Timeout: 150 * time.Millisecond}, services, time.Minute, reachable.URL)
+			ip, err := probeExitIPService(ctx, &http.Client{Timeout: 150 * time.Millisecond}, services[0])
 			if ip != "" || !errors.Is(err, tc.is) || errors.Is(err, ErrTLSHandshakeFailed) || errors.Is(err, ErrExitProbeTimeout) || errors.Is(err, ErrRealityAuthFailed) {
 				t.Fatalf("got ip=%q err=%v", ip, err)
 			}
@@ -175,7 +175,7 @@ func TestExitProbeReportsTheStepTheCoreStoppedAt(t *testing.T) {
 				t.Fatalf("code = %q, want %q", usererror.Code(err), code)
 			}
 			message := err.Error()
-			for _, want := range append([]string{"外网保持关闭。（代码 " + code + "）", "备用检测服务"}, tc.wanted...) {
+			for _, want := range append([]string{"外网保持关闭。（代码 " + code + "）", "主检测服务"}, tc.wanted...) {
 				if !strings.Contains(message, want) {
 					t.Fatalf("missing %q: %s", want, message)
 				}
@@ -223,7 +223,7 @@ func TestExitProbeKeepsAnAnswerDespiteALoggedDialFailure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			services := []exitProbeService{{id: "a", name: "主检测服务", endpoint: tc.endpoint}}
 			ctx := context.WithValue(context.Background(), selectedRouteProbe{}, true)
-			_, err := probeExitIPServices(ctx, &http.Client{Timeout: 2 * time.Second}, services, time.Minute, "")
+			_, err := probeExitIPService(ctx, &http.Client{Timeout: 2 * time.Second}, services[0])
 			if !errors.Is(err, tc.want) || errors.Is(err, ErrProxyConnectFailed) || usererror.Code(err) != "" {
 				t.Fatalf("got %v (code %q)", err, usererror.Code(err))
 			}
@@ -247,7 +247,7 @@ func TestExitProbeReportsTheMostFrequentDialFailure(t *testing.T) {
 			}
 		})
 	})
-	_, err := probeExitIPServices(context.WithValue(context.Background(), selectedRouteProbe{}, true), &http.Client{Timeout: 150 * time.Millisecond}, services, time.Minute, "")
+	_, err := probeExitIPService(context.WithValue(context.Background(), selectedRouteProbe{}, true), &http.Client{Timeout: 150 * time.Millisecond}, services[0])
 	if !errors.Is(err, ErrProxyConnectFailed) || !strings.Contains(err.Error(), "代理链中的中转节点拒绝了连接") {
 		t.Fatalf("got %v", err)
 	}
@@ -262,7 +262,7 @@ func TestExitProbeIgnoresDialFailureBeforeTheProbe(t *testing.T) {
 	services := stallingTLSServices(t, func() {
 		_ = store.Record("warn", "exit-probe", "error="+dialFailureRecord(managedproxy.DialStageHandshake, "reality", ""))
 	})
-	ip, err := probeExitIPServices(context.WithValue(context.Background(), selectedRouteProbe{}, true), &http.Client{Timeout: 150 * time.Millisecond}, services, time.Minute, "")
+	ip, err := probeExitIPService(context.WithValue(context.Background(), selectedRouteProbe{}, true), &http.Client{Timeout: 150 * time.Millisecond}, services[0])
 	if ip != "" || errors.Is(err, ErrRealityAuthFailed) || !errors.Is(err, ErrTLSHandshakeFailed) || !strings.Contains(err.Error(), "TLS 握手超时") || usererror.Code(err) != "" {
 		t.Fatalf("an earlier or non-core record must not change the classification: ip=%q err=%v", ip, err)
 	}
@@ -290,26 +290,10 @@ func closingServices(t *testing.T) ([]exitProbeService, string) {
 	return []exitProbeService{{id: "a", name: "主检测服务", endpoint: "https://" + address}}, "http://" + address
 }
 
-// The core logs every node it cannot reach. With nothing logged and nothing
-// carried, not even to the plain connectivity address, the node itself is the
-// one that dropped the stream.
-func TestExitProbeReadsACoreSilentAboutAClosedStream(t *testing.T) {
-	services, reachability := closingServices(t)
-	_, err := probeExitIPServices(context.Background(), &http.Client{Timeout: 2 * time.Second}, services, time.Minute, reachability)
-	if !errors.Is(err, ErrProxyConnectFailed) || usererror.Code(err) != "" || !strings.Contains(err.Error(), "代理节点无法连通") {
-		t.Fatalf("without the core's log the probe must not read its silence: %v", err)
-	}
-	useDiagnosticStore(t)
-	_, err = probeExitIPServices(context.Background(), &http.Client{Timeout: 2 * time.Second}, services, time.Minute, reachability)
-	if !errors.Is(err, ErrProxyConnectFailed) || usererror.Code(err) != "node.forward.closed" {
-		t.Fatalf("got %v", err)
-	}
-	for _, want := range []string{"经代理节点转发请求失败", "没有记录到连接节点失败", "密码、UUID", "公网 IPv4", "外网保持关闭。（代码 node.forward.closed）"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Fatalf("missing %q: %v", want, err)
-		}
-	}
-	if strings.Contains(err.Error(), "client-fingerprint") || strings.Contains(err.Error(), "分段传输") {
-		t.Fatalf("advice for another failure: %v", err)
+func TestClosedStreamHasOnlyObservedTLSEvidence(t *testing.T) {
+	services, _ := closingServices(t)
+	_, err := probeExitIPService(t.Context(), &http.Client{Timeout: 2 * time.Second}, services[0])
+	if !errors.Is(err, ErrTLSHandshakeFailed) || errors.Is(err, ErrProxyConnectFailed) {
+		t.Fatal(err)
 	}
 }

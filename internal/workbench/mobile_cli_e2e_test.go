@@ -176,6 +176,17 @@ func mobileTestSSHRewrite(t *testing.T, s *Server, home string, env []string, re
 	}()
 }
 
+func mobileTestTLS(t *testing.T, plain *httptest.Server) (*httptest.Server, string) {
+	t.Helper()
+	tlsServer := httptest.NewTLSServer(plain.Config.Handler)
+	t.Cleanup(tlsServer.Close)
+	ca := filepath.Join(t.TempDir(), "fixture-ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tlsServer.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return tlsServer, ca
+}
+
 func mobileTestModel(t *testing.T, resumed *atomic.Bool) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -283,7 +294,8 @@ func newMobileCLIWorkbench(t *testing.T) (*Server, *mobilelink.Workbench, string
 	var resumed atomic.Bool
 	model := mobileTestModel(t, &resumed)
 	t.Cleanup(model.Close)
-	mobileTestSSH(t, s, home, []string{"HOME=" + home, "PATH=" + bin + ":/usr/bin:/bin", "CLAUDE_CONFIG_DIR=" + filepath.Join(home, "config"),
+	model, caFile := mobileTestTLS(t, model)
+	mobileTestSSH(t, s, home, []string{"HOME=" + home, "NODE_EXTRA_CA_CERTS=" + caFile, "SSL_CERT_FILE=" + caFile, "PATH=" + bin + ":/usr/bin:/bin", "CLAUDE_CONFIG_DIR=" + filepath.Join(home, "config"),
 		"ANTHROPIC_API_KEY=sk-ant-local-fixture", "ANTHROPIC_BASE_URL=" + model.URL, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "DISABLE_AUTOUPDATER=1",
 		"HTTPS_PROXY=http://127.0.0.1:1", "HTTP_PROXY=http://127.0.0.1:1", "NO_PROXY=127.0.0.1,localhost", "LANG=en_US.UTF-8"})
 	server := httptest.NewServer(s.handler())

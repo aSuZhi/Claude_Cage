@@ -163,7 +163,7 @@ func (s *Server) proxyStatus(w http.ResponseWriter, r *http.Request) {
 	routeError := ""
 	if routeErr != nil && selected {
 		routeError = routeErr.Error()
-		if errors.Is(routeErr, managedproxy.ErrLocalProxyNode) {
+		if managedproxy.IsRetiredRoute(routeErr) {
 			state, label = "migration_required", "需要迁移代理节点"
 		}
 	}
@@ -411,7 +411,7 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 		return s.applyProxy(p, cfg, resumeVersion, action != "restart")
 	}
 	_, oldRouteErr := p.Route()
-	migrating := errors.Is(oldRouteErr, managedproxy.ErrLocalProxyNode)
+	migrating := managedproxy.IsRetiredRoute(oldRouteErr)
 	index := -1
 	for i, src := range p.Sources {
 		if src.ID == in.ID {
@@ -544,6 +544,10 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 				return err
 			}
 		}
+		var previousSource managedproxy.Source
+		if index >= 0 {
+			previousSource = p.Sources[index]
+		}
 		importSource := p.ImportWithPruned
 		if action == "refresh" && in.ConfirmRefresh != "" {
 			// The subscription is already downloaded through the current route;
@@ -561,6 +565,11 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 			}
 			s.proxySourceFailure(in.ID, err)
 			return err
+		}
+		if index >= 0 && p.Sources[index].RevokesTLS(previousSource) {
+			// Persist revocation even if retiring the old core or gate reports an error.
+			s.setMessage(managedproxy.ErrNodeTLS.Error())
+			return errors.Join(p.Save(s.profile), s.closeProxyGate(managedproxy.ErrNodeTLS.Error()), managedproxy.Stop(s.profile))
 		}
 		candidate := p
 		if _, ok := candidate.Find(candidate.Selected); !ok || migrating {
@@ -679,7 +688,7 @@ func (s *Server) applyProxy(p managedproxy.Store, old cage.Config, resumeVersion
 			returned = fmt.Errorf("代理节点已保存，外网尚未恢复；请重新检查联网条件：%w", usererror.Display("恢复联网", returned, "请重新检测；仍失败时导出诊断包。"))
 		}
 	}()
-	p.Revision = managedproxy.Token()
+	p.Revision = managedproxy.NewRuntimeRevision()
 	cfg := old
 	cfg.ExitPolicy = selectProxyExitPolicy(&p, previous, old.ExitPolicy, selectExit)
 	if err := p.Save(s.profile); err != nil {
@@ -736,13 +745,7 @@ func (s *Server) applyProxy(p managedproxy.Store, old cage.Config, resumeVersion
 
 var nodeHostname = regexp.MustCompile(`^(?i:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.(?i:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?))*$`)
 
-// Delay targets. A single target can time out through a working node (for
-// example when the exit's route to one CDN is degraded), so a timeout on the
-// primary target is retried once on the fallback before blaming the node.
-const (
-	proxyDelayPrimaryURL  = "https://www.gstatic.com/generate_204"
-	proxyDelayFallbackURL = "https://cp.cloudflare.com/generate_204"
-)
+const proxyDelayPrimaryURL = managedproxy.ExitProbeURL
 
 // coreDelay asks the running core to time one node against one target.
 func coreDelay(ctx context.Context, profile, nodeID, target string) (int, error) {
@@ -753,26 +756,13 @@ func coreDelay(ctx context.Context, profile, nodeID, target string) (int, error)
 	return v.Delay, err
 }
 
-// measureProxyDelay times one node and returns the target that answered.
-// Only a timeout falls back: an unloaded node or an upstream connection error
-// would fail the same way on any target. Tests replace it.
+// Node latency uses the same approved origin as exit measurement.
 var measureProxyDelay = func(ctx context.Context, profile, nodeID string) (int, string, error) {
 	delay, err := coreDelay(ctx, profile, nodeID, proxyDelayPrimaryURL)
-	if err == nil {
-		return delay, proxyDelayPrimaryURL, nil
-	}
-	if !managedproxy.DelayTimedOut(err) || ctx.Err() != nil {
+	if err != nil {
 		return 0, "", managedproxy.DelayError(err)
 	}
-	delay, fallbackErr := coreDelay(ctx, profile, nodeID, proxyDelayFallbackURL)
-	if fallbackErr == nil {
-		return delay, proxyDelayFallbackURL, nil
-	}
-	if managedproxy.DelayTimedOut(fallbackErr) {
-		// Both targets timed out: report the timeout, not the fallback's state.
-		return 0, "", managedproxy.DelayError(err)
-	}
-	return 0, "", managedproxy.DelayError(fallbackErr)
+	return delay, proxyDelayPrimaryURL, nil
 }
 
 // delayTarget names the measured target in replies only when it differs from
@@ -983,7 +973,7 @@ func (s *Server) refreshProxySubscriptions() {
 	}
 	for _, src := range p.Sources {
 		if src.URL != "" && src.Interval > 0 && time.Since(src.Updated) >= time.Duration(src.Interval)*time.Hour && time.Since(src.Attempted) > 15*time.Minute {
-			if _, err := p.Route(); errors.Is(err, managedproxy.ErrLocalProxyNode) {
+			if _, err := p.Route(); managedproxy.IsRetiredRoute(err) {
 				return
 			}
 			// Automatic refresh never opts into a host-network fallback.
@@ -1002,7 +992,7 @@ func (s *Server) retireLocalProxyCore() error {
 		return nil
 	}
 	_, err := managedproxy.BoundInterface(path)
-	if !errors.Is(err, managedproxy.ErrLocalProxyNode) {
+	if !managedproxy.IsRetiredRoute(err) {
 		return nil
 	}
 	_ = s.closeProxyGate(err.Error())
@@ -1054,9 +1044,12 @@ func (s *Server) checkProxyHealthWith(runningStage func(context.Context, string,
 	stage := ""
 	if err != nil {
 		stage = "store.load"
-	} else if _, routeErr := p.Route(); errors.Is(routeErr, managedproxy.ErrLocalProxyNode) {
+	} else if _, routeErr := p.Route(); managedproxy.IsRetiredRoute(routeErr) {
 		reason = routeErr.Error()
 		stage = "route.local_node"
+		if errors.Is(routeErr, managedproxy.ErrNodeTLS) {
+			stage = "route.tls"
+		}
 	} else if s.proxyStore.Applied(s.profile, cfg.ProxyURL, cfg.ProxyRevision) != nil {
 		stage = "store.unapplied"
 	} else if stage = runningStage(ctx, s.profile, p); stage == "" {

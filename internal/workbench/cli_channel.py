@@ -736,7 +736,7 @@ def active_sessions(session_id, config=""):
 
 
 def running_sessions(config=""):
-    env = dict(os.environ)
+    env = dict(os.environ, DISABLE_AUTOUPDATER="1")
     if config:
         env["CLAUDE_CONFIG_DIR"] = config
     listing = subprocess.run(["claude", "agents", "--json"], env=env, capture_output=True, text=True, timeout=10)
@@ -864,7 +864,7 @@ def prepare_account_switch(request):
             save(ROOT / connection / "state.json", state)
     # Any other live worker in this account can represent a background
     # child of the source. The registry does not expose a complete ancestry.
-    listing = subprocess.run(["claude", "agents", "--json"], env={**os.environ, "CLAUDE_CONFIG_DIR": str(config)}, capture_output=True, text=True, timeout=10)
+    listing = subprocess.run(["claude", "agents", "--json"], env={**os.environ, "CLAUDE_CONFIG_DIR": str(config), "DISABLE_AUTOUPDATER": "1"}, capture_output=True, text=True, timeout=10)
     if listing.returncode != 0:
         raise ValueError("无法确认后台任务，未切换账号")
     agents = json.loads(listing.stdout)
@@ -1055,6 +1055,7 @@ def interactive_permission_args(selected, handoff):
 
 
 def launch(request):
+    os.environ["DISABLE_AUTOUPDATER"] = "1"
     _runtime = client_runtime()
     if os.name == "nt" and request.get("ccs_profile"):
         return _platform["launch_ccs_parent"](request, globals())
@@ -1155,7 +1156,7 @@ def launch(request):
     # Managed account wrappers need their private launch state until they reach
     # the official executable; the ordinary direct launch crosses that boundary here.
     managed = len(request["prefix"]) == 5 and request["prefix"][3] == "run"
-    os.execvpe(args[0], args, os.environ if managed else _runtime["environment"](os.environ))
+    os.execvpe(args[0], args, dict(os.environ, DISABLE_AUTOUPDATER="1") if managed else _runtime["environment"](os.environ))
 
 
 def rpc(request):
@@ -1317,6 +1318,7 @@ def serve(connection):
 
 
 def main():
+    os.environ["DISABLE_AUTOUPDATER"] = "1"
     shell_umask = os.umask(0o077)
     mode, argument = sys.argv[1:3]
     if mode == "ccs-live" and os.name == "nt":

@@ -55,9 +55,7 @@ type Preferences struct {
 	// full TLS 1.3 / post-quantum handshakes intact for proxy chains that drop
 	// large initial writes with EOF. Off by default.
 	TLSClientHelloSplit bool `json:"tls_client_hello_split,omitempty"`
-	// LocationIPInfoFallback lets ipinfo.io receive the measured exit IP
-	// after the five default location providers all fail. Off by default; its
-	// answer counts at country level only.
+	// Explicit opt-in to the sole online country lookup. The persisted key is shared with older profiles.
 	LocationIPInfoFallback bool `json:"location_ipinfo_fallback,omitempty"`
 }
 
@@ -169,6 +167,7 @@ type Settings struct {
 	ExitPolicy        cage.ExitPolicy `json:"exit_policy"`
 }
 type Location struct {
+	routeFingerprint         string
 	IP                       string    `json:"ip"`
 	Country                  string    `json:"country"`
 	CountryCode              string    `json:"country_code"`
@@ -380,5 +379,9 @@ func probeLocationForIP(ctx context.Context, c cage.Config, ip string, options e
 	transport := &http.Transport{Proxy: nil, DialContext: e.DialContext, ForceAttemptHTTP2: true}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect refused") }}
-	return lookupLocation(ctx, client, address, options)
+	loc, err := lookupLocation(ctx, client, address, options)
+	if err == nil {
+		loc.routeFingerprint = c.Fingerprint()
+	}
+	return loc, err
 }

@@ -13,7 +13,6 @@ const codes = [...menu.matchAll(/\]\(README(?:\.([\w-]+))?\.md\)/g)].map(m => m[
 assert.equal(codes[0], 'zh');
 assert.ok(!codes.includes('en'));
 const dist = path.join(root,'www/dist');
-const measurementId = process.env.PUBLIC_GA_MEASUREMENT_ID?.trim();
 const htmlFiles = fs.readdirSync(dist, { recursive: true }).filter(file => file.endsWith('.html'));
 for (const file of htmlFiles) {
   const html = fs.readFileSync(path.join(dist, file), 'utf8');
@@ -26,12 +25,7 @@ for (const file of htmlFiles) {
   if (file !== path.join('privacy', 'index.html')) {
     assert.ok(html.includes('href="/privacy/"'), `${file}: analytics disclosure link is missing`);
   }
-  const tags = [...html.matchAll(/<script\b[^>]*src="https:\/\/www\.googletagmanager\.com\/gtag\/js\?id=([^"]+)"[^>]*>/g)];
-  assert.equal(tags.length, measurementId ? 1 : 0, `${file}: expected one analytics tag only when configured`);
-  if (measurementId) {
-    assert.equal(tags[0][1], measurementId, `${file}: incorrect analytics destination`);
-    assert.ok(/\sasync(?:\s|>)/.test(tags[0][0]), `${file}: analytics must not block page rendering`);
-  }
+  assert.doesNotMatch(html, /googletagmanager\.com|google-analytics\.com|window\.gtag/);
 }
 const published = JSON.parse(fs.readFileSync(path.join(root, 'www/src/data/release.json'), 'utf8'));
 const downloads = published.platforms;
@@ -134,6 +128,11 @@ assert.equal(agentGuide, fs.readFileSync(path.join(dist, 'llms-full.txt'), 'utf8
 assert.ok(agentGuide.includes('agent capabilities') && agentGuide.includes('job_not_found'), 'Agent guide lacks discovery or recovery contract');
 assert.ok(!agentGuide.includes('title: 让 Agent'), 'Agent Markdown must omit frontmatter');
 for (const name of ['llms.txt', 'agent-bootstrap.mjs', 'cage-install.sh']) assert.ok(fs.existsSync(path.join(dist, name)), `Missing Agent entry ${name}`);
+for (const name of ['install.sh','cage-install.sh']) {
+  const script = fs.readFileSync(path.join(dist, name),'utf8');
+  assert.match(script,/verify_local_asset/);
+  assert.doesNotMatch(script,/^\s*(?:curl|wget|node|sh|bash|exec|eval)\b/m);
+}
 for (const name of ['agent.md', 'llms.txt', 'agent-bootstrap.mjs', 'cage-install.sh']) {
   const text = fs.readFileSync(path.join(dist, name), 'utf8');
   assert.ok(text.includes('https://claude-cage.com/'), `${name}: new website URL missing`);

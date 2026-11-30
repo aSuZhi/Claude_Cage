@@ -2,7 +2,9 @@ package managedproxy
 
 import (
 	"context"
+	"encoding/pem"
 	"fmt"
+	"go.yaml.in/yaml/v3"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -61,7 +63,7 @@ func TestCoreWebSocketAliasesReachHandshake(t *testing.T) {
 				if pathField == "ws-opts.path" {
 					pathOptions = `ws-opts: {path: "/legacy?source=cage", headers: {X-Modern: retained}}`
 				}
-				data := fmt.Sprintf(`proxies: [{name: local, type: %s, server: upstream.example.test, port: %s, uuid: 00000000-0000-4000-8000-000000000000, password: local-test-password, alterId: 0, cipher: auto, tls: true, skip-cert-verify: true, network: ws, WS_HEADERS: {host: edge.example, X-Legacy: local-token, X_Underscore: preserved}, %s}]`, protocol, port, pathOptions)
+				data := fmt.Sprintf(`proxies: [{name: local, type: %s, server: upstream.example.test, port: %s, uuid: 00000000-0000-4000-8000-000000000000, password: local-test-password, alterId: 0, cipher: auto, tls: true, skip-cert-verify: false, servername: example.com, sni: example.com, network: ws, WS_HEADERS: {host: edge.example, X-Legacy: local-token, X_Underscore: preserved}, %s}]`, protocol, port, pathOptions)
 				if err := store.Import("local", "", []byte(data), "local", 0, ""); err != nil {
 					t.Fatal(err)
 				}
@@ -94,6 +96,16 @@ func TestCoreWebSocketAliasesReachHandshake(t *testing.T) {
 					}
 				}
 				runtime, err = BindInterface(runtime, loopback)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cert := upstream.Certificate()
+				var conf map[string]any
+				if err := yaml.Unmarshal(runtime, &conf); err != nil {
+					t.Fatal(err)
+				}
+				conf["tls"] = map[string]any{"custom-certificates": []string{string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}))}}
+				runtime, err = yaml.Marshal(conf)
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -1,7 +1,7 @@
 ---
 import '@fontsource-variable/inter';
 import {Image} from 'astro:assets';
-import {Archive, ArrowUp, ArrowUpRight, BookOpen, ChevronRight, CircleDot, Globe, ImagePlus, MessageSquare, PanelLeft, Pencil, Plus, SquarePen, Trash, X} from '@lucide/astro';
+import {ArrowUp, ArrowUpRight, BookOpen, ChevronRight, CircleDot, Globe, MessageSquare, PanelLeft, Pencil, Plus, SquarePen, Trash, X} from '@lucide/astro';
 import GoogleAnalytics from '../components/GoogleAnalytics.astro';
 import {guidePages,guideURL} from '../lib/guide';
 import portrait from '../assets/fufu-avatar.webp';
@@ -30,24 +30,17 @@ const guides=guidePages.map(p=>({path:guideURL(p.slug),title:p.title,sections:p.
       <div class="welcome" id="welcome">
         <div class="portrait"><Image src={portrait} width={122} height={122} format="webp" alt="芙芙头像" loading="eager"/></div>
         <h1>有什么想问 <em>Cage</em> 的？</h1>
-        <p>查使用手册、看报错截图和诊断日志，把问题反馈给开发者。</p>
+        <p>用文字描述你遇到的问题，或查阅使用手册。</p>
       </div>
       <div class="messages" id="thread" role="log" aria-label="对话消息" aria-live="polite" aria-relevant="additions"></div>
       <div class="dock" id="dock">
         <form id="ask" autocomplete="off">
-          <div id="attachment" class="attachment" hidden><img id="photo-preview" alt="待发送图片"/><span id="photo-name"></span><button class="icon" type="button" id="remove-photo" aria-label="移除图片" data-tip="移除图片"><X size={15}/></button></div>
-          <div id="log-attachment" class="log-attachment" hidden>
-            <div><Archive size={16}/><span id="log-name"></span><button class="icon" type="button" id="remove-log" aria-label="移除日志包" data-tip="移除日志包"><X size={15}/></button></div>
-            <details id="log-details"><summary>检查并编辑将发送的日志节选</summary><p id="log-report"></p><label class="sr" for="log-excerpt">发送给助手的日志节选</label><textarea id="log-excerpt" maxlength="12000" rows="5"></textarea></details>
-          </div>
           <label class="sr" for="question">发送给 Cage 助手的消息</label>
-          <textarea id="question" rows="2" maxlength="1400" placeholder="问问 Cage，或粘贴一张截图…"></textarea>
-          <div class="toolbar"><div><button type="button" id="attach" class="tool"><ImagePlus size={17}/> 图片</button><button type="button" id="attach-log" class="tool"><Archive size={16}/> 日志 ZIP</button><button type="button" id="web" class="tool" aria-pressed="false"><Globe size={16}/> 联网</button></div><button id="send" class="send" aria-label="发送消息" data-tip="发送消息" disabled><ArrowUp size={20}/></button></div>
-          <input type="file" id="log-file" hidden accept=".zip,application/zip"/><input type="file" id="file" hidden accept="image/png,image/jpeg,image/webp"/>
+          <textarea id="question" rows="2" maxlength="1400" placeholder="输入本轮问题…"></textarea>
+          <div class="toolbar"><div><button type="button" id="web" class="tool" aria-pressed="false"><Globe size={16}/> 联网</button></div><button id="send" class="send" aria-label="发送消息" data-tip="发送消息" disabled><ArrowUp size={20}/></button></div>
         </form>
         <div class="shortcuts" id="shortcuts">
           <button id="find-doc"><BookOpen size={16}/> 查找项目文档</button>
-          <button id="diagnose"><ImagePlus size={16}/> 帮我看截图</button>
           <button id="report"><CircleDot size={16}/> 反馈一个问题</button>
         </div>
         <p id="status" role="status"></p><p id="storage-warning" role="status"></p>

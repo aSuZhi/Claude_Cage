@@ -1,6 +1,8 @@
 package proxyimport
 
 import (
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
+
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -76,7 +78,7 @@ Select = select, Trojan, SS
 			}
 		}
 	}
-	check("Trojan", map[string]any{"type": "trojan", "password": "a,b", "sni": "t.example", "skip-cert-verify": true, "network": "ws",
+	check("Trojan", map[string]any{"type": "trojan", "password": "a,b", "sni": "t.example", "skip-cert-verify": "true", "network": "ws",
 		"ws-opts": map[string]any{"path": "/ws", "headers": map[string]any{"Host": "cdn.example"}}})
 	check("SS", map[string]any{"type": "ss", "cipher": "aes-128-gcm", "plugin": "obfs", "plugin-opts": map[string]any{"mode": "http", "host": "o.example"}, "udp": true})
 	check("SS-TLS", map[string]any{"plugin": "shadow-tls", "plugin-opts": map[string]any{"host": "s.example", "password": "stpw", "version": 3}})
@@ -269,5 +271,22 @@ func TestSurgeLocationsOnlyOnMac(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("macOS does not list Surge")
+	}
+}
+
+func TestSurgeTLSFlagsSurviveConversionBeforeFiltering(t *testing.T) {
+	for _, flags := range []string{"skip-cert-verify=true", "skip-cert-verify=false, skip-cert-verify=true", "allowInsecure=1", "tls-verification=false", "skip-cert-verify=unknown"} {
+		name, pos, params, _ := surgeLine("bad = https, proxy.invalid, 443, " + flags)
+		node, reason, _ := surgeNode(name, pos, params)
+		if reason != "" {
+			t.Fatal(reason)
+		}
+		raw, err := json.Marshal(map[string]any{"proxies": []any{node}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := managedproxy.Parse(raw, "test"); err == nil || !strings.Contains(err.Error(), "证书") {
+			t.Fatal(flags, err)
+		}
 	}
 }

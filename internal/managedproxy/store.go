@@ -46,6 +46,24 @@ type Source struct {
 	Skipped   []NodeIssue `json:"skipped,omitempty"`
 	NodeDNS   []string    `json:"node_dns,omitempty"`
 }
+
+// A refresh that withdraws certificate verification must revoke old per-node
+// credentials even if the affected hop is used only by an account.
+func (src Source) RevokesTLS(previous Source) bool {
+	names := map[string]bool{}
+	for _, issue := range src.Skipped {
+		if issue.Reason == ErrNodeTLS.Error() {
+			names[issue.Name] = true
+		}
+	}
+	for _, node := range previous.Nodes {
+		if names[node.Name] {
+			return true
+		}
+	}
+	return false
+}
+
 type Store struct {
 	Version      int                          `json:"version"`
 	Port         int                          `json:"port"`
@@ -167,8 +185,22 @@ func parseStore(b []byte, missing bool) (Store, error) {
 	if len(b) > maxStoreSize || json.Unmarshal(b, &s) != nil || s.Version != 1 || s.Port < 1024 || s.Port > 65535 || len(s.Auth) != 48 {
 		return s, errors.New("Cage 代理配置无效，请恢复私有配置备份")
 	}
+	if !strings.HasPrefix(s.Revision, "tls1-") {
+		for _, src := range s.Sources {
+			for _, n := range src.Nodes {
+				if nodeTLSIssue(n.Config) != "" {
+					s.Revision = ""
+					return s, nil
+				}
+			}
+		}
+	}
 	return s, nil
 }
+
+// Each post-policy activation gets a new generation after rendering verified nodes.
+func NewRuntimeRevision() string { return "tls1-" + Token() }
+
 func Write(path string, data []byte) error {
 	if err := host.EnsurePrivateDir(filepath.Dir(path)); err != nil {
 		return err
@@ -261,17 +293,30 @@ func (s *Store) importSource(name, rawURL string, data []byte, id string, interv
 	if id == "" {
 		id = Token()[:16]
 	}
-	nodes, skipped, err := parseNodes(data, id)
-	if err != nil {
-		return 0, err
+	nodes, skipped, parseErr := parseNodes(data, id)
+	src := Source{ID: id, Skipped: skipped}
+	revoked := false
+	for _, previous := range s.Sources {
+		if previous.ID == id {
+			revoked = src.RevokesTLS(previous)
+			break
+		}
+	}
+	if parseErr != nil && !revoked {
+		return 0, parseErr
 	}
 	nodeDNS, err := subscriptionNodeDNS(data)
 	if err != nil {
 		return 0, err
 	}
-	src := Source{ID: id, Name: name, URL: rawURL, Interval: interval, Updated: time.Now(), Attempted: time.Now(), Nodes: nodes, Usage: usage, Skipped: skipped, NodeDNS: nodeDNS}
+	src = Source{ID: id, Name: name, URL: rawURL, Interval: interval, Updated: time.Now(), Attempted: time.Now(), Nodes: nodes, Usage: usage, Skipped: skipped, NodeDNS: nodeDNS}
 	for i := range s.Sources {
 		if s.Sources[i].ID == id {
+			if revoked {
+				s.Sources[i] = src
+				s.Revision = ""
+				return 0, nil
+			}
 			if len(s.RouteHops) > 0 {
 				nextHops, pruned, err := s.refreshRouteHopsForSource(i, src)
 				var removed *RouteRemovedError
@@ -290,7 +335,7 @@ func (s *Store) importSource(name, rawURL string, data []byte, id string, interv
 			// Refresh must retain every hop of the saved route, including legacy
 			// node-level dialers. A partial import cannot shorten a working chain.
 			route, routeErr := s.Route()
-			if s.Selected != "" && routeErr != nil && !errors.Is(routeErr, ErrLocalProxyNode) {
+			if s.Selected != "" && routeErr != nil && !IsRetiredRoute(routeErr) {
 				return 0, routeErr
 			}
 			available := make(map[string]bool, len(nodes))
@@ -371,6 +416,9 @@ func (s Store) Route() ([]string, error) {
 }
 
 func (s Store) route(blocked map[string]string) ([]string, error) {
+	if reason := blocked[s.Selected]; reason == ErrNodeTLS.Error() {
+		return nil, ErrNodeTLS
+	}
 	if len(s.RouteHops) > 0 {
 		hops, err := s.resolveRoute(blocked, 1)
 		if err != nil {

@@ -31,7 +31,7 @@ apt_get() {
     retries=1
     timeout=15
   fi
-  if sudo env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries="$retries" -o Acquire::http::Timeout="$timeout" -o Acquire::https::Timeout="$timeout" "$@" </dev/null; then
+  if sudo env DEBIAN_FRONTEND=noninteractive APT_CONFIG="${CAGE_APT_CONFIG:-/dev/null}" apt-get -o Acquire::Retries="$retries" -o Acquire::http::Timeout="$timeout" -o Acquire::https::Timeout="$timeout" "$@" </dev/null; then
     return 0
   else
     status=$?
@@ -50,80 +50,63 @@ apt_get() {
   return "$status"
 }
 
-# Download completely before replacing a repository key. A failed request must
-# leave the previously trusted key usable on the next setup attempt.
+# Standalone runs read the same reviewed helpers that the Go launchers embed.
+# A streamed script must arrive with that trusted prelude already defined.
+if ! declare -F cage_install_tool >/dev/null; then
+  [[ -n ${BASH_SOURCE[0]:-} ]] || { echo "Verified setup prelude required." >&2; exit 2; }
+  here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-}")" && pwd)/internal/cage
+  [[ -r "$here/tool-versions.env" && -r "$here/publish_claude.py" ]] || {
+    echo 'Run the installer from the verified Cage checkout or use cage setup.' >&2; exit 2;
+  }
+  source "$here/tool-versions.env"
+  source "$here/repository-key.sh"
+  source "$here/guest-tools.sh"
+  cage_curl_download() { shift; curl "$@"; }
+  cage_apt_keyrings() { /usr/bin/python3 -I "$here/apt_source_policy.py"; }
+  cage_publish_claude() { sudo /usr/bin/python3 -I "$here/publish_claude.py" "$@"; }
+fi
+
 install_repository_key() (
   set -euo pipefail
-  local url="$1" target="$2" stage replacement='' attempt status=1
-  stage="$(mktemp)"
-  trap 'rm -f "$stage"; if [ -n "$replacement" ]; then sudo rm -f "$replacement"; fi' EXIT
-  if [[ "${CLAUDE_CAGE:-}" == 1 ]]; then
-    for attempt in 1 2 3 4; do
-      if cage_curl_download "$stage" --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --location --show-error --silent \
-        --connect-timeout 15 "$url" -o "$stage" </dev/null; then
-        status=0
-        break
-      else
-        status=$?
-      fi
-      if [ "$attempt" != 4 ]; then sleep "$attempt"; fi
-    done
-    [ "$status" = 0 ] || return "$status"
-  else
-    curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --location --show-error --silent \
-      --retry 3 --retry-all-errors --retry-max-time 120 --connect-timeout 15 --max-time 30 "$url" -o "$stage" </dev/null
-  fi
-  test -s "$stage"
-  if [[ "$target" == *.asc ]]; then
-    grep -q '^-----BEGIN PGP PUBLIC KEY BLOCK-----' "$stage"
-    grep -q '^-----END PGP PUBLIC KEY BLOCK-----' "$stage"
-  fi
-  replacement="$(sudo mktemp "${target}.XXXXXX")"
-  sudo install -m 0644 -o root -g root "$stage" "$replacement"
-  sudo mv -f "$replacement" "$target"
+  local url=$1 target=$2 pin=${3:-} format=${4:-} temporary replacement=''
+  [[ $pin =~ ^[0-9A-F]{40}$ && $target == *."$format" && $format =~ ^(asc|gpg)$ ]] || {
+    echo 'Repository requires an approved full primary fingerprint and keyring format.' >&2; return 1;
+  }
+  temporary=$(mktemp -d)
+  trap 'rm -rf -- "$temporary"; if [[ -n $replacement ]]; then sudo rm -f -- "$replacement"; fi' EXIT
+  cage_curl_download "$temporary/raw" --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --location --retry 3 "$url" -o "$temporary/raw" || return 1
+  verify_repository_key "$temporary/raw" "$pin" "$temporary/verified" "$format" || {
+    echo 'APT keyring is not the single approved primary key.' >&2; return 1;
+  }
+  replacement=$(sudo mktemp "$target.XXXXXXXX") || return 1
+  sudo install -m 0644 -o root -g root "$temporary/verified" "$replacement" || return 1
+  sudo mv -fT -- "$replacement" "$target" || return 1
   replacement=''
 )
 
-# Component toggles. The host wizard prepends `export` lines for these before
-# piping the script in. Members of the default install set (everything except
-# Ruby/Rust/Go/Pi/Playwright MCP/code-server and its extensions) default to 1 so running this
-# script standalone (without the wizard) produces the same install you'd get from
-# `agent-vm setup --preinstall=default`.
-INSTALL_PYTHON="${AGENT_VM_INSTALL_PYTHON:-1}"
-INSTALL_NODE="${AGENT_VM_INSTALL_NODE:-1}"
-INSTALL_RUBY="${AGENT_VM_INSTALL_RUBY:-0}"
-INSTALL_RUST="${AGENT_VM_INSTALL_RUST:-0}"
-INSTALL_GOLANG="${AGENT_VM_INSTALL_GOLANG:-0}"
-INSTALL_DOCKER="${AGENT_VM_INSTALL_DOCKER:-1}"
-INSTALL_CHROMIUM="${AGENT_VM_INSTALL_CHROMIUM:-1}"
-INSTALL_GH="${AGENT_VM_INSTALL_GH:-1}"
-INSTALL_CLAUDE="${AGENT_VM_INSTALL_CLAUDE:-1}"
-INSTALL_OPENCODE="${AGENT_VM_INSTALL_OPENCODE:-1}"
-INSTALL_CODEX="${AGENT_VM_INSTALL_CODEX:-1}"
-INSTALL_VIBE="${AGENT_VM_INSTALL_VIBE:-1}"
-INSTALL_PI="${AGENT_VM_INSTALL_PI:-0}"
-INSTALL_CODE_SERVER="${AGENT_VM_INSTALL_CODE_SERVER:-0}"
-# Each agent's code-server extension, which brings its own copy of the agent.
-INSTALL_CODE_CLAUDE="${AGENT_VM_INSTALL_CODE_CLAUDE:-0}"
-INSTALL_CODE_OPENCODE="${AGENT_VM_INSTALL_CODE_OPENCODE:-0}"
-INSTALL_CODE_CODEX="${AGENT_VM_INSTALL_CODE_CODEX:-0}"
-INSTALL_CODE_VIBE="${AGENT_VM_INSTALL_CODE_VIBE:-0}"
-# An extension needs the editor: `agent-vm setup` says so already, a run of
-# this script on its own may not.
-if [[ "$INSTALL_CODE_CLAUDE$INSTALL_CODE_OPENCODE$INSTALL_CODE_CODEX$INSTALL_CODE_VIBE" == *1* ]]; then
-  INSTALL_CODE_SERVER=1
-fi
-# MCP servers wired into every installed agent's config (see `agent-vm setup --help`).
-INSTALL_MCP_CHROME="${AGENT_VM_INSTALL_MCP_CHROME:-1}"
-INSTALL_MCP_PLAYWRIGHT="${AGENT_VM_INSTALL_MCP_PLAYWRIGHT:-0}"
+for key in ${!AGENT_VM_INSTALL_@}; do
+  case "${!key}" in 0) continue;; 1) ;; *) echo "Invalid preinstall flag: $key" >&2; exit 2;; esac
+  case "$key" in
+    AGENT_VM_INSTALL_PYTHON|AGENT_VM_INSTALL_NODE|AGENT_VM_INSTALL_CHROMIUM|AGENT_VM_INSTALL_GH|AGENT_VM_INSTALL_CLAUDE|AGENT_VM_INSTALL_CODE_SERVER) ;;
+    *) echo "Unapproved preinstall option or unpinned repository: $key" >&2; exit 2;;
+  esac
+done
+INSTALL_PYTHON=${AGENT_VM_INSTALL_PYTHON:-1}
+INSTALL_NODE=${AGENT_VM_INSTALL_NODE:-1}
+INSTALL_CHROMIUM=${AGENT_VM_INSTALL_CHROMIUM:-1}
+INSTALL_GH=${AGENT_VM_INSTALL_GH:-1}
+INSTALL_CLAUDE=${AGENT_VM_INSTALL_CLAUDE:-1}
+INSTALL_CODE_SERVER=${AGENT_VM_INSTALL_CODE_SERVER:-1}
+export DISABLE_AUTOUPDATER=1
+if [[ $INSTALL_CLAUDE == 1 ]]; then cage_claude_lock || exit 1; fi
 
-# An agent there in either form: its command line and its extension read the
-# same config, which is written for both.
-HAS_CLAUDE=0 HAS_OPENCODE=0 HAS_CODEX=0 HAS_VIBE=0
-[[ "$INSTALL_CLAUDE$INSTALL_CODE_CLAUDE" == *1* ]] && HAS_CLAUDE=1
-[[ "$INSTALL_OPENCODE$INSTALL_CODE_OPENCODE" == *1* ]] && HAS_OPENCODE=1
-[[ "$INSTALL_CODEX$INSTALL_CODE_CODEX" == *1* ]] && HAS_CODEX=1
-[[ "$INSTALL_VIBE$INSTALL_CODE_VIBE" == *1* ]] && HAS_VIBE=1
+cage_check_apt_sources || exit 1
+if declare -F cage_prepare_base >/dev/null; then cage_prepare_base; fi
+
+nodesource_key() {
+  sudo install -d -m 0755 /etc/apt/keyrings
+  install_repository_key https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key /etc/apt/keyrings/nodesource.asc 6F71F525282841EEDAF851B42F59B5F99B1BE0B4 asc
+}
 
 # For this session too: installers (Claude Code, Vibe) warn when ~/.local/bin
 # is not on PATH, which ~/.zshenv only sets for the next ones.
@@ -169,7 +152,7 @@ if [[ "${CLAUDE_CAGE:-}" == 1 ]]; then
 fi
 apt_get update
 apt_get install -y --no-install-recommends \
-  git curl jq zsh \
+  git curl jq zsh gnupg \
   wget build-essential pkgconf patch \
   ripgrep fd-find htop \
   unzip zip \
@@ -204,24 +187,6 @@ if [[ "$INSTALL_PYTHON" == "1" ]]; then
   apt_get install -y --no-install-recommends python3 python3-pip python3-venv python3-dev
 fi
 
-if [[ "$INSTALL_RUBY" == "1" ]]; then
-  echo "Installing Ruby..."
-  apt_get install -y --no-install-recommends ruby-full
-fi
-
-if [[ "$INSTALL_GOLANG" == "1" ]]; then
-  echo "Installing Go..."
-  apt_get install -y --no-install-recommends golang-go
-fi
-
-if [[ "$INSTALL_RUST" == "1" ]]; then
-  # Rustup is the canonical Rust installer. --no-modify-path keeps it from
-  # editing ~/.profile/~/.bashrc: ~/.cargo/bin goes on zsh's PATH below.
-  echo "Installing Rust..."
-  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain stable
-  echo 'export PATH=$HOME/.cargo/bin:$PATH' >> ~/.zshenv
-fi
-
 # Set zsh as default shell
 sudo chsh -s /usr/bin/zsh "$(whoami)"
 
@@ -253,30 +218,9 @@ echo '[ -f "$HOME/.agent-vm.env" ] && { set -a; . "$HOME/.agent-vm.env"; set +a;
 # Always installed so users can `mise install ruby@latest`, etc., even when
 # they've opted out of preinstalled Node.
 echo "Installing mise..."
-if [[ "${CLAUDE_CAGE:-}" == "1" ]]; then
-  cage_install_tool mise
-else
-  curl -fsSL https://mise.run | sh
-fi
+cage_install_tool mise
 echo 'eval "$(~/.local/bin/mise activate zsh)"' >> ~/.zshenv
-
-if [[ "$INSTALL_DOCKER" == "1" ]]; then
-  # Install Docker from official repo (includes docker compose)
-  echo "Installing Docker..."
-  sudo install -m 0755 -d /etc/apt/keyrings
-  docker_distribution=$(. /etc/os-release && printf '%s' "$ID")
-  case "$docker_distribution" in debian|ubuntu) ;; *) echo "Unsupported Docker distribution: $docker_distribution" >&2; exit 1;; esac
-  install_repository_key "https://download.docker.com/linux/$docker_distribution/gpg" /etc/apt/keyrings/docker.asc
-  sudo chmod a+r /etc/apt/keyrings/docker.asc
-  echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/$docker_distribution $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
-  apt_get update
-  # buildx and pigz are Recommends: `docker build` needs buildx, pigz speeds
-  # up layer decompression. docker-ce-rootless-extras is left out: the user is
-  # in the docker group of the rootful daemon.
-  apt_get install -y --no-install-recommends docker-ce docker-ce-cli containerd.io \
-    docker-compose-plugin docker-buildx-plugin pigz
-  sudo usermod -aG docker "$(whoami)"
-fi
+echo 'export DISABLE_AUTOUPDATER=1' >> ~/.zshenv
 
 if [[ "$INSTALL_NODE" == "1" ]]; then
   # Install Node.js 24 LTS (needed for MCP servers and Codex CLI)
@@ -285,9 +229,7 @@ if [[ "$INSTALL_NODE" == "1" ]]; then
   # just to dearmor the key, while apt reads an armored .asc key as is. The pin
   # keeps apt on NodeSource's nodejs over Debian's older one.
   echo "Installing Node.js 24..."
-  sudo install -m 0755 -d /etc/apt/keyrings
-  install_repository_key https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key /etc/apt/keyrings/nodesource.asc
-  sudo chmod a+r /etc/apt/keyrings/nodesource.asc
+  nodesource_key
   echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/nodesource.asc] https://deb.nodesource.com/node_24.x nodistro main" | sudo tee /etc/apt/sources.list.d/nodesource.list > /dev/null
   printf 'Package: nodejs\nPin: origin deb.nodesource.com\nPin-Priority: 600\n' | sudo tee /etc/apt/preferences.d/nodejs > /dev/null
   apt_get update
@@ -320,32 +262,12 @@ if [[ "$INSTALL_GH" == "1" ]]; then
   # Announce the stage before downloading so a download failure is not
   # attributed to the previous component.
   echo "Installing GitHub CLI..."
-  if [[ "${CLAUDE_CAGE:-}" == 1 ]]; then
-    cage_install_tool gh
-  else
-    # Install GitHub CLI from official repo
-    sudo mkdir -p -m 755 /etc/apt/keyrings
-    install_repository_key https://cli.github.com/packages/githubcli-archive-keyring.gpg /etc/apt/keyrings/githubcli-archive-keyring.gpg
-    sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
-    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
-    apt_get update
-    apt_get install -y --no-install-recommends gh
-  fi
+  cage_install_tool gh
 fi
 
 if [[ "$INSTALL_CLAUDE" == "1" ]]; then
   echo "Installing Claude Code..."
-  if [[ "${CLAUDE_CAGE:-}" == "1" ]]; then
-    # Resolve the official npm latest version when the guest installs it.
-    # npm retries interrupted package transfers and verifies registry integrity.
-    cage_install_tool claude
-  else
-    curl -fsSL https://claude.ai/install.sh | bash
-  fi
-  echo 'export PATH=$HOME/.claude/local/bin:$PATH' >> ~/.zshenv
-fi
-
-if [[ "$HAS_CLAUDE" == "1" ]]; then
+  cage_install_tool claude
   sudo mkdir -p /etc/claude-code
   policy=/etc/claude-code/managed-settings.json
   if [[ ! -e "$policy" ]] || jq -e '
@@ -358,51 +280,6 @@ if [[ "$HAS_CLAUDE" == "1" ]]; then
 JSON
     sudo chmod 0644 "$stage"
     sudo mv -fT -- "$stage" "$policy"
-  fi
-fi
-
-if [[ "$INSTALL_OPENCODE" == "1" || "$INSTALL_CODE_OPENCODE" == "1" ]]; then
-  echo "Installing OpenCode..."
-  curl -fsSL https://opencode.ai/install | bash
-  echo 'export PATH=$HOME/.opencode/bin:$PATH' >> ~/.zshenv
-fi
-
-if [[ "$INSTALL_CODEX" == "1" ]]; then
-  if [[ "$INSTALL_NODE" != "1" ]]; then
-    echo "Skipping Codex CLI: requires Node.js (re-run setup with Node.js enabled)." >&2
-  else
-    echo "Installing Codex CLI..."
-    sudo npm i -g @openai/codex </dev/null
-  fi
-fi
-
-if [[ "$INSTALL_VIBE" == "1" ]]; then
-  # Vibe installs `uv` and the `vibe`/`vibe-acp` commands into ~/.local/bin.
-  # PATH was already exported at the top of this script so the installer
-  # doesn't abort on its own PATH check.
-  echo "Installing Mistral Vibe..."
-  curl -LsSf https://mistral.ai/vibe/install.sh | bash
-fi
-
-if [[ "$INSTALL_PI" == "1" ]]; then
-  if [[ "$INSTALL_NODE" != "1" ]]; then
-    echo "Skipping Pi: requires Node.js (re-run setup with Node.js enabled)." >&2
-  else
-    # @earendil-works is the maintained scope; @mariozechner/pi-coding-agent is
-    # deprecated and misses security fixes. --ignore-scripts as Pi's docs say.
-    echo "Installing Pi..."
-    sudo npm i -g --ignore-scripts @earendil-works/pi-coding-agent </dev/null
-    # Pi never asks before running tools. Its one gate is trust for a project's
-    # .pi/ extensions and skills, which the VM makes moot and which `pi -p`
-    # silently skips. Telemetry covers the install ping and the attribution
-    # headers Pi adds to some providers' requests.
-    mkdir -p "$HOME/.pi/agent"
-    cat > "$HOME/.pi/agent/settings.json" << 'JSON'
-{
-  "defaultProjectTrust": "always",
-  "enableInstallTelemetry": false
-}
-JSON
   fi
 fi
 
@@ -505,20 +382,7 @@ if [[ "$INSTALL_CODE_SERVER" == "1" ]]; then
   # The editor of `agent-vm code` (internal/cli/code.go). No password here: every VM
   # is a copy of this disk, so each one makes its own on first use.
   echo "Installing code-server..."
-  if [[ "${CLAUDE_CAGE:-}" == "1" ]]; then
-    cage_install_tool code-server
-  else
-    curl -fsSL https://code-server.dev/install.sh | sh
-  fi
-  extensions=()
-  [[ "$INSTALL_CODE_CLAUDE" == "1" ]] && extensions+=(--install-extension anthropic.claude-code)
-  [[ "$INSTALL_CODE_OPENCODE" == "1" ]] && extensions+=(--install-extension sst-dev.opencode)
-  [[ "$INSTALL_CODE_CODEX" == "1" ]] && extensions+=(--install-extension openai.chatgpt)
-  [[ "$INSTALL_CODE_VIBE" == "1" ]] && extensions+=(--install-extension mistralai.mistral-vibe-code)
-  if [[ ${#extensions[@]} -gt 0 ]]; then
-    echo "Installing the agents' extensions..."
-    code-server "${extensions[@]}" </dev/null
-  fi
+  cage_install_tool code-server
   # chat.disableAIFeatures turns off the GitHub Copilot chat and completions
   # that code-server ships (code.go also disables the extension), and
   # chat.mcp.gallery.enabled its MCP gallery. telemetry.*: code-server's
@@ -530,7 +394,7 @@ if [[ "$INSTALL_CODE_SERVER" == "1" ]]; then
   # side bar), the welcome page, tips, recommendations, experiments, online
   # settings search, and Claude's onboarding checklist.
   mkdir -p "$HOME/.local/share/code-server/User"
-  jq -n --arg claude "$INSTALL_CODE_CLAUDE" '
+  jq -n --arg claude "$INSTALL_CLAUDE" '
     {
       "workbench.colorTheme": "Dark 2026",
       "chat.disableAIFeatures": true,
@@ -562,7 +426,7 @@ if [[ "$INSTALL_CODE_SERVER" == "1" ]]; then
   cs_machine="$HOME/.local/share/code-server/Machine/settings.json"
   code_server_schemas "$cs_root/lib/vscode/extensions" "$cs_machine"
   # Users may choose bypass for a session; new editor sessions start with approval.
-  if [[ "$INSTALL_CODE_CLAUDE" == "1" ]]; then
+  if [[ "$INSTALL_CLAUDE" == "1" ]]; then
     jq -c '. + {
       "claudeCode.allowDangerouslySkipPermissions": true,
       "claudeCode.initialPermissionMode": "default"
@@ -571,126 +435,6 @@ if [[ "$INSTALL_CODE_SERVER" == "1" ]]; then
   fi
   # Written by code-server on its first run, with a password of its own.
   rm -rf "$HOME/.config/code-server"
-fi
-
-# Wire one stdio MCP server into every installed agent's config. Each agent
-# stores MCP servers in its own format, so that mapping is written once here
-# instead of being copy-pasted per server.
-#
-# Usage: configure_mcp <server-name> <command> [arg...]
-#   configure_mcp chrome-devtools npx -y chrome-devtools-mcp@latest --headless=true
-#
-# Passing a command (rather than assuming npx) is what lets a server be
-# launched through `env VAR=value npx ...`: every one of the four formats below
-# runs a command with arguments, but only some support a separate env block.
-#
-# The args are rendered once as a JSON array; a JSON array of strings is also a
-# valid TOML array, so the same value serves all four formats.
-configure_mcp() {
-  # Not named `command`: that is a shell builtin, and shadowing its name in a
-  # file that uses `command -v` elsewhere invites a double-take.
-  local name="$1" cmd="$2"
-  shift 2
-  # One arg per line into jq -R, so an argument containing a newline would be
-  # split. None of the callers pass one.
-  local args_json
-  args_json="$(printf '%s\n' "$@" | jq -R . | jq -sc .)"
-
-  if [[ "$HAS_CLAUDE" == "1" ]]; then
-    echo "Configuring $name MCP server for Claude..."
-    local config="$HOME/.claude.json"
-    [ -f "$config" ] || echo '{}' > "$config"
-    # Guarded: `a && b` is exempt from `set -e`, and this is not the last
-    # statement of the function, so a jq failure (invalid JSON in an existing
-    # config, full disk) would otherwise leave a stray .tmp behind and let setup
-    # finish "successfully" without the MCP server.
-    if ! { jq --arg n "$name" --arg c "$cmd" --argjson a "$args_json" \
-             '.mcpServers[$n] = {"command": $c, "args": $a}' \
-             "$config" > "$config.tmp" && mv "$config.tmp" "$config"; }; then
-      rm -f "$config.tmp"
-      echo "Error: failed to write '$name' into $config" >&2
-      return 1
-    fi
-  fi
-
-  if [[ "$HAS_OPENCODE" == "1" ]]; then
-    echo "Configuring $name MCP server for OpenCode..."
-    mkdir -p "$HOME/.config/opencode"
-    local config="$HOME/.config/opencode/opencode.json"
-    [ -f "$config" ] || echo '{"$schema": "https://opencode.ai/config.json"}' > "$config"
-    if ! { jq --arg n "$name" --arg c "$cmd" --argjson a "$args_json" \
-             '.mcp[$n] = {"type": "local", "command": ([$c] + $a), "enabled": true}' \
-             "$config" > "$config.tmp" && mv "$config.tmp" "$config"; }; then
-      rm -f "$config.tmp"
-      echo "Error: failed to write '$name' into $config" >&2
-      return 1
-    fi
-  fi
-
-  if [[ "$HAS_VIBE" == "1" ]]; then
-    # Vibe uses TOML; append an array-of-tables entry (valid even if the wizard
-    # later writes to the same file). Guard against duplicates on repeated runs.
-    echo "Configuring $name MCP server for Vibe..."
-    mkdir -p "$HOME/.vibe"
-    local config="$HOME/.vibe/config.toml"
-    if ! grep -qF "name = \"$name\"" "$config" 2>/dev/null; then
-      {
-        printf '\n[[mcp_servers]]\n'
-        printf 'name = "%s"\n' "$name"
-        printf 'transport = "stdio"\n'
-        printf 'command = "%s"\n' "$cmd"
-        printf 'args = %s\n' "$args_json"
-      } >> "$config"
-    fi
-  fi
-
-  if [[ "$HAS_CODEX" == "1" ]]; then
-    # Codex CLI uses TOML at ~/.codex/config.toml with [mcp_servers.NAME]
-    # tables. Guard against duplicates on repeated setup runs.
-    echo "Configuring $name MCP server for Codex..."
-    mkdir -p "$HOME/.codex"
-    local config="$HOME/.codex/config.toml"
-    if ! grep -qF "[mcp_servers.$name]" "$config" 2>/dev/null; then
-      {
-        printf '\n[mcp_servers.%s]\n' "$name"
-        printf 'command = "%s"\n' "$cmd"
-        printf 'args = %s\n' "$args_json"
-      } >> "$config"
-    fi
-  fi
-}
-
-# True when at least one agent is installed: nothing to configure otherwise,
-# and no reason to print a "skipping" notice either.
-any_agent_installed() {
-  [[ "$HAS_CLAUDE" == "1" || "$HAS_OPENCODE" == "1" \
-     || "$HAS_CODEX" == "1" || "$HAS_VIBE" == "1" ]]
-}
-
-# Chrome DevTools MCP runs via `npx` and drives the Chromium installed above,
-# so it needs both dependencies plus at least one target agent.
-if [[ "$INSTALL_MCP_CHROME" == "1" ]] && any_agent_installed; then
-  if [[ "$INSTALL_NODE" == "1" && "$INSTALL_CHROMIUM" == "1" ]]; then
-    configure_mcp chrome-devtools npx -y chrome-devtools-mcp@latest --headless=true --isolated=true
-  else
-    echo "Skipping Chrome MCP config: requires Node.js and Chromium." >&2
-  fi
-fi
-
-# Playwright MCP drives the Chromium installed above (--executable-path), not
-# a browser of its own: PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD, on this command only,
-# skips the several hundred MB of browsers the `playwright` package downloads
-# on install, while a project's own `npx playwright test` still gets them. A
-# distro Chromium can drift from what playwright-core expects:
-# `npx playwright install chromium` here if that ever bites.
-if [[ "$INSTALL_MCP_PLAYWRIGHT" == "1" ]] && any_agent_installed; then
-  if [[ "$INSTALL_NODE" == "1" && "$INSTALL_CHROMIUM" == "1" ]]; then
-    configure_mcp playwright env PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
-      npx -y @playwright/mcp@latest --headless --isolated \
-      --executable-path "$chromium_binary"
-  else
-    echo "Skipping Playwright MCP config: requires Node.js and Chromium." >&2
-  fi
 fi
 
 echo "VM setup complete."

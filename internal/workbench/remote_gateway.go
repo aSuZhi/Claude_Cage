@@ -374,7 +374,7 @@ func (s *Server) routeRemote(w http.ResponseWriter, r *http.Request) bool {
 			p.SetURL(target)
 			p.Out.Host = target.Host
 			p.Out.Header.Del(connectionHeader)
-			if path == "/api/settings" && r.Method == http.MethodPost && !s.hasTrustedView(r) {
+			if (path == "/api/settings" || path == "/api/settings/probe") && r.Method == http.MethodPost && !s.hasTrustedView(r) {
 				p.Out.Header.Set("X-Cage-Untrusted-Settings", "1")
 			}
 			query := p.Out.URL.Query()

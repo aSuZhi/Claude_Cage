@@ -542,7 +542,7 @@ func TestAgentAuthenticationFailureOpensDesktop(t *testing.T) {
 
 func TestAgentCannotPatchClaudeExecutionPolicy(t *testing.T) {
 	current := map[string]json.RawMessage{"claude_permission_mode": json.RawMessage(`"default"`)}
-	for _, key := range []string{"claude_permission_mode", "CLAUDE_PERMISSION_MODE", "claude_terminal_command", "mobile_relay"} {
+	for _, key := range []string{"claude_permission_mode", "CLAUDE_PERMISSION_MODE", "claude_terminal_command", "mobile_relay", "location_ipinfo_fallback"} {
 		if err := mergeAgentSettings(current, map[string]json.RawMessage{key: json.RawMessage(`"bypassPermissions"`)}); err == nil {
 			t.Fatalf("accepted %s", key)
 		}

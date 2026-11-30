@@ -314,8 +314,28 @@ func DebianPrepareScriptFor(preference string) string {
 //go:embed chromium-download.py
 var chromiumDownload string
 
+//go:embed publish_claude.py
+var claudePublisher string
+
+//go:embed apt_source_policy.py
+var aptSourcePolicy string
+
+//go:embed repository-key.sh
+var repositoryKeyVerifier string
+
 func toolInstallFunctions() string {
-	return toolVersions + `
+	return toolVersions + "\n" + repositoryKeyVerifier + `
+cage_apt_keyrings() {
+  /usr/bin/python3 -I - <<'CAGE_APT_SOURCES'
+` + aptSourcePolicy + `
+CAGE_APT_SOURCES
+}
+cage_publish_claude() {
+  sudo /usr/bin/python3 -I - "$@" <<'CAGE_CLAUDE_PUBLISH'
+` + claudePublisher + `
+CAGE_CLAUDE_PUBLISH
+}
+
 cage_curl_download() {
   python3 - "$@" <<'CAGE_DOWNLOAD_IDLE'
 ` + toolDownload + `
@@ -350,6 +370,11 @@ func RequiredToolVersions() map[string]string {
 			continue
 		}
 		switch key {
+		case "CAGE_CLAUDE_VERSION":
+			if value == "" {
+				value = "未锁定（先运行 pin-claude-version.mjs）"
+			}
+			result["claude"] = value
 		case "CAGE_CODE_SERVER_VERSION":
 			result["code_server"] = value
 		case "CAGE_MISE_VERSION":
@@ -358,16 +383,17 @@ func RequiredToolVersions() map[string]string {
 			result["gh"] = value
 		}
 	}
-	result["claude"] = "官方最新版（下载时解析）"
 	return result
 }
 
 func ToolsUpdateScript() string { return ToolsUpdateScriptFor(false) }
 
 func ToolsUpdateScriptFor(tls12Compat bool) string {
-	return "set -euo pipefail\nexport PATH=\"$HOME/.local/bin:$PATH\"\n" + InstallTLS12Prelude(tls12Compat) + `
+	return "set -euo pipefail\nexport PATH=\"$HOME/.local/bin:$PATH\"\n" + InstallTLS12Prelude(tls12Compat) + ToolInstallPrelude() + `
+cage_claude_lock
+cage_check_apt_sources
 sudo env DEBIAN_FRONTEND=noninteractive dpkg --configure -a </dev/null
-` + APTBootstrapScript + ToolInstallPrelude() + `
+` + APTBootstrapScript + `
 sudo env DEBIAN_FRONTEND=noninteractive APT_CONFIG="${CAGE_APT_CONFIG:-/dev/null}" apt-get update </dev/null
 cage_install_chromium
 sudo env DEBIAN_FRONTEND=noninteractive APT_CONFIG="${CAGE_APT_CONFIG:-/dev/null}" apt-get install -y --no-install-recommends python3-xlib </dev/null || echo 'python3-xlib is unavailable; displays keep their full refresh rate.' >&2

@@ -36,7 +36,7 @@ func ProbeExitIP(ctx context.Context, cfg Config) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return probeExitIP(context.WithValue(ctx, selectedRouteProbe{}, true), e, exitProbeReachabilityURL)
+	return probeExitIP(context.WithValue(ctx, selectedRouteProbe{}, true), e)
 }
 
 // selectedRouteProbe marks a probe through the applied route, whose hops are
@@ -52,26 +52,8 @@ type exitProbeService struct {
 	trace bool
 }
 
-// The proxy resolves the names remotely. IPv4-only endpoints measure the same
-// address family as the guest policy even when the proxy is dual-stack; the
-// trace endpoint is an IPv4 literal, so its "ip=" line is the IPv4 exit.
-// Services span distinct networks and operators (Cloudflare, AWS, Akamai,
-// IPv4 literal, ipify, GeoJS) so blocking or throttling one provider does not
-// prevent exit sampling.
-var exitProbeServices = []exitProbeService{
-	{id: "icanhazip", name: "主检测服务", endpoint: "https://ipv4.icanhazip.com/"},
-	{id: "amazonaws", name: "AWS 备用服务", endpoint: "https://checkip.amazonaws.com/"},
-	{id: "akamai", name: "Akamai 备用服务", endpoint: "https://whatismyip.akamai.com/"},
-	{id: "cftrace", name: "IP 直连检测服务", endpoint: "https://1.1.1.1/cdn-cgi/trace", trace: true},
-	{id: "ipify", name: "ipify 备用服务", endpoint: "https://api.ipify.org/"},
-	{id: "geojs", name: "GeoJS 备用服务", endpoint: "https://ipv4.geojs.io/v1/ip"},
-}
-
-// exitProbeReachabilityURL is the fixed target of the node latency test. It is
-// requested only after every exit service timed out, to tell a node that
-// cannot reach the internet from one whose exit blocks the echo services; its
-// response never supplies an exit IP.
-const exitProbeReachabilityURL = "https://www.gstatic.com/generate_204"
+// Egress.DialContext resolves this IPv4 echo service through the selected proxy.
+var primaryExitProbe = exitProbeService{id: "icanhazip", name: "主检测服务", endpoint: managedproxy.ExitProbeURL}
 
 // The exit check accepts only a public IPv4 address. A node whose exit
 // cannot reach IPv4 destinations ends each request the same way as a
@@ -80,27 +62,16 @@ const exitProbeReachabilityURL = "https://www.gstatic.com/generate_204"
 const exitProbeIPv4Hint = "出口检测只接受公网 IPv4，节点出口只能访问 IPv6 地址时也可能这样中断，可先向代理服务商确认节点提供 IPv4 出口"
 
 const (
-	// exitProbeRequestTimeout bounds each individual echo service attempt.
-	// 7s accommodates higher-RTT residential proxy chains while keeping
-	// worst-case all-timeout (5*1s stagger + 7s = 12s) comfortably under
-	// diagnosticProbeTimeout (14s).
 	exitProbeRequestTimeout = 7 * time.Second
-	// A slow service does not hold back the next one. Each service starts when
-	// every earlier one has failed or after this delay, whichever comes first.
-	// Worst-case all-timeout duration across exitProbeServices stays under
-	// diagnosticProbeTimeout so guest/browser probes receive a 503 instead of
-	// timing out without a status.
-	exitProbeStagger = time.Second
 	// diagnosticProbeTimeout bounds one synthetic guest/browser diagnostic probe.
 	diagnosticProbeTimeout = 14 * time.Second
 )
 
-// An empty reachability URL skips the follow-up request after a timeout.
-func probeExitIP(ctx context.Context, e *Egress, reachability string) (string, error) {
+func probeExitIP(ctx context.Context, e *Egress) (string, error) {
 	transport := &http.Transport{Proxy: nil, DialContext: e.DialContext, DisableKeepAlives: true}
 	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: exitProbeRequestTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("probe redirect refused") }}
-	return probeExitIPServices(ctx, client, exitProbeServices, exitProbeStagger, reachability)
+	client := &http.Client{Transport: transport, Timeout: exitProbeRequestTimeout}
+	return probeExitIPService(ctx, client, primaryExitProbe)
 }
 
 var (
@@ -142,103 +113,25 @@ type exitProbeStageTiming struct {
 	tlsError   bool
 }
 
-type exitProbeResult struct {
-	index    int
-	ip       string
-	err      error
-	duration time.Duration
-	timing   exitProbeStageTiming
-}
-
-// probeExitIPServices returns the first valid public IPv4 reported by any
-// service. Every request uses the same proxied client; no result is accepted
-// unless it passes the same validation, so a fallback never widens the check.
-func probeExitIPServices(ctx context.Context, client *http.Client, services []exitProbeService, stagger time.Duration, reachability string) (string, error) {
-	probeStarted := time.Now()
-	requestCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	results := make(chan exitProbeResult, len(services))
-	start := func(index int) {
-		go func() {
-			started := time.Now()
-			ip, timing, err := queryExitIPServiceTimed(requestCtx, client, services[index])
-			results <- exitProbeResult{index: index, ip: ip, err: err, duration: time.Since(started), timing: timing}
-		}()
+// A single request supplies both the measurement and its diagnostic timing.
+func probeExitIPService(ctx context.Context, client *http.Client, service exitProbeService) (string, error) {
+	started := time.Now()
+	isolated := *client
+	isolated.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	ip, timing, err := queryExitIPServiceTimed(ctx, &isolated, service)
+	if err == nil {
+		return ip, nil
 	}
-	failures := make([]string, len(services))
-	allTimedOut := true
-	allProxyConnectFailed := true
-	allTLSHandshakeFailed := true
-	allSchemeMismatch := true
-	allHandshakeInterruptions := true
-	allHandshakeUnanswered := true
-	started, pending := 1, 1
-	start(0)
-	timer := time.NewTimer(stagger)
-	defer timer.Stop()
-	for pending > 0 {
-		var result exitProbeResult
-		select {
-		case result = <-results:
-		case <-timer.C:
-			if started < len(services) && ctx.Err() == nil {
-				start(started)
-				started, pending = started+1, pending+1
-				timer.Reset(stagger)
-			}
-			continue
-		case <-ctx.Done():
-			// Wait for started requests so diagnostics stay complete; their
-			// shared context is already canceled.
-			cancel()
-			result = <-results
-		}
-		pending--
-		if result.err == nil {
-			return result.ip, nil
-		}
-		service := services[result.index]
-		// Fixed service IDs survive URL redaction in exported diagnostics.
-		diagnostics.Log("warn", "exit-probe", fmt.Sprintf("service=%s stage=%s dial_ms=%d tls_ms=%d ttfb_ms=%d duration_ms=%d error=%v cause=%v", service.id, result.timing.stage, result.timing.dialMS, result.timing.tlsMS, result.timing.ttfbMS, result.duration.Milliseconds(), result.err, errors.Unwrap(result.err)))
-		failures[result.index] = service.name + "：" + result.err.Error()
-		var networkError net.Error
-		timedOut := errors.Is(result.err, context.DeadlineExceeded) || (errors.As(result.err, &networkError) && networkError.Timeout())
-		if !timedOut {
-			allTimedOut = false
-		}
-		if !result.timing.proxyError {
-			allProxyConnectFailed = false
-		}
-		interrupted := result.timing.tlsError && connectionInterrupted(result.err)
-		if !interrupted {
-			allHandshakeInterruptions = false
-		}
-		if !interrupted && !(result.timing.tlsError && timedOut) {
-			allHandshakeUnanswered = false
-		}
-		if !result.timing.tlsError {
-			allTLSHandshakeFailed = false
-		}
-		if !errors.Is(result.err, http.ErrSchemeMismatch) {
-			allSchemeMismatch = false
-		}
-		if pending == 0 && started < len(services) && ctx.Err() == nil {
-			start(started)
-			started, pending = started+1, pending+1
-			timer.Reset(stagger)
-		}
-	}
-	var reported []string
-	for _, failure := range failures {
-		if failure != "" {
-			reported = append(reported, failure)
-		}
-	}
+	diagnostics.Log("warn", "exit-probe", fmt.Sprintf("service=%s stage=%s dial_ms=%d tls_ms=%d ttfb_ms=%d duration_ms=%d error=%v", service.id, timing.stage, timing.dialMS, timing.tlsMS, timing.ttfbMS, time.Since(started).Milliseconds(), err))
+	reported := []string{service.name + "：" + err.Error()}
+	var netErr net.Error
+	timedOut := errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout())
+	interrupted := timing.tlsError && connectionInterrupted(err)
 	if errors.Is(ctx.Err(), context.Canceled) {
 		return "", usererror.Wrap("通过所选代理查询出口 IP", ctx.Err(), "外网保持关闭。")
 	}
-	failure, logged := coreDialFailure(probeStarted)
-	if logged && allHandshakeUnanswered {
+	failure, logged := coreDialFailure(started)
+	if logged && (interrupted || (timing.tlsError && timedOut)) {
 		// The core never reached the node, so the tunnel carried nothing to a
 		// target site: the timeout or EOF each service saw in its handshake is
 		// a consequence, and what they suggest would not help. The core log is
@@ -249,62 +142,34 @@ func probeExitIPServices(ctx context.Context, client *http.Client, services []ex
 		}
 		return "", dialFailureError(failure, reported, "外网保持关闭。")
 	}
-	if allSchemeMismatch {
+	if errors.Is(err, http.ErrSchemeMismatch) {
 		// A plain HTTP answer proves the node is reachable, so the
 		// connectivity check and the ClientHello hints would not help. Trojan
 		// and similar servers hand unauthenticated or unparsable streams to a
 		// fallback web server, which produces exactly this answer.
 		return "", usererror.New("通过所选代理建立 TLS 连接", strings.Join(reported, "；"), "节点没有按代理协议转发请求，而是直接返回了网页响应，常见于节点的密码、协议、端口或传输设置与服务端不一致，或代理核心与该节点不兼容；请核对节点配置后重新导入并应用，或切换代理节点；外网保持关闭。", errors.Join(ErrTLSHandshakeFailed, http.ErrSchemeMismatch))
 	}
-	if allHandshakeInterruptions && coreInterfaceDialRefused(probeStarted) {
+	if interrupted && coreInterfaceDialRefused(started) {
 		// The core log is shared with concurrent requests. Its refusal can
 		// explain an interrupted handshake, but never a response, timeout,
 		// certificate failure or another specific error from this probe.
 		return "", interfaceDialRefusedError(reported)
 	}
-	if allTLSHandshakeFailed && !allTimedOut {
-		// The bundled core grants a SOCKS5 CONNECT before it dials the node,
-		// so a refused, unauthenticated or unroutable node also ends here as
-		// an EOF in the handshake. Only a proxy that reaches the plain
-		// connectivity address has a handshake problem.
-		if reachability != "" && ctx.Err() == nil {
-			if reached, _ := proxyReaches(ctx, client, reachability); !reached {
-				if diagnostics.Default() != nil && !logged {
-					// The core logs every node it cannot reach, and it logged
-					// none during this probe: the node most likely took the
-					// connection and closed it without carrying anything.
-					return "", usererror.Coded("node.forward.closed", "经代理节点转发请求", strings.Join(reported, "；"), "连通性检查地址同样没有应答，而代理核心没有记录到连接节点失败：节点很可能接受了连接，却没有转发数据。常见于节点的密码、UUID、加密方式或传输设置与服务端不一致，或服务商已停用该节点；请更新订阅或核对节点配置后重新导入并应用，或切换节点。"+exitProbeIPv4Hint+"；外网保持关闭。", ErrProxyConnectFailed)
-				}
-				return "", usererror.New("代理节点无法连通", strings.Join(reported, "；"), "通过所选代理访问连通性检查地址也未成功，节点可能无法连通；请检查节点地址、端口、账号密码以及本机到节点的网络，或切换节点；"+exitProbeIPv4Hint+"；外网保持关闭。", ErrProxyConnectFailed)
-			}
-		}
+	if timing.tlsError && !timedOut {
 		return "", usererror.New("TLS 握手失败", strings.Join(reported, "；"), "所选代理链路在 TLS 握手阶段中断（如返回 EOF）。"+exitProbeIPv4Hint+"；确认支持 IPv4 后，可尝试在“设置 → 网络与代理”开启“TLS ClientHello 分段传输兼容模式”；若使用未设置 client-fingerprint 的 VMess/VLESS/Trojan 等 TLS/gRPC 节点，也可尝试在节点 YAML 中添加 client-fingerprint: safari 或 firefox 后重新导入并应用，或切换代理节点；外网保持关闭。", ErrTLSHandshakeFailed)
 	}
-	if allTimedOut {
+	if timedOut {
 		title := "实时出口采样超时"
 		next := "实时出口采样超时，请稍后重试或切换更稳定的代理节点；外网保持关闭。"
 		cause := errors.Join(ErrExitProbeTimeout, context.DeadlineExceeded)
-		if allTLSHandshakeFailed {
+		if timing.tlsError {
 			title = "TLS 握手超时"
 			next = "所选代理链路在 TLS 握手阶段超时，可尝试在“设置 → 网络与代理”开启“TLS ClientHello 分段传输兼容模式”；若使用未设置 client-fingerprint 的 VMess/VLESS/Trojan 等 TLS/gRPC 节点，也可尝试在节点 YAML 中添加 client-fingerprint: safari 或 firefox 后重新导入并应用，或切换代理节点；外网保持关闭。"
 			cause = errors.Join(ErrTLSHandshakeFailed, cause)
 		}
-		if reachability != "" && ctx.Err() == nil {
-			// Through the bundled core a SOCKS5 CONNECT is granted before the
-			// node is dialed, so an unreachable node and an exit that blocks
-			// the echo services both end as response timeouts.
-			switch reached, timedOut := proxyReaches(ctx, client, reachability); {
-			case reached:
-				title = "实时出口采样超时"
-				next = "所选代理可以访问连通性检查地址，但出口 IP 检测服务均无响应，可能被节点出口按域名屏蔽；请更换节点，或请代理服务商放行 ipv4.icanhazip.com、checkip.amazonaws.com、whatismyip.akamai.com、1.1.1.1、api.ipify.org 或 ipv4.geojs.io 中的任一地址；外网保持关闭。"
-				cause = errors.Join(ErrExitProbeBlocked, cause)
-			case timedOut:
-				next = "通过所选代理访问连通性检查地址同样超时，节点可能无法连通；请检查节点地址、端口、账号密码以及本机到节点的网络，或切换节点；若节点使用 TLS/gRPC 且未设置 client-fingerprint（如 VMess+gRPC+TLS），可尝试在节点 YAML 中添加 client-fingerprint: safari 或 firefox 后重新导入并应用，或尝试在“设置 → 网络与代理”开启“TLS ClientHello 分段传输兼容模式”；外网保持关闭。"
-			}
-		}
 		return "", usererror.New(title, strings.Join(reported, "；"), next, cause)
 	}
-	if allProxyConnectFailed {
+	if timing.proxyError {
 		return "", usererror.New("代理连接失败", strings.Join(reported, "；"), "未能通过所选代理建立连接，请检查代理核心与节点状态；外网保持关闭。", ErrProxyConnectFailed)
 	}
 	return "", errors.New("通过所选代理查询出口 IP 失败：" + strings.Join(reported, "；") + "。未能确认出口时，外网保持关闭。")
@@ -477,40 +342,8 @@ func interfaceDialRefusedError(reported []string) error {
 	return usererror.Coded("node."+managedproxy.DialStageBind+".address-unavailable", "本机网卡连接代理节点", reason, next, ErrInterfaceDialRefused)
 }
 
-// proxyReaches reports whether one GET to endpoint returned HTTP 204 through
-// the client, and otherwise whether the request timed out.
-func proxyReaches(ctx context.Context, client *http.Client, endpoint string) (reached, timedOut bool) {
-	started := time.Now()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return false, false
-	}
-	resp, err := client.Do(req)
-	if ctx.Err() != nil {
-		// The caller's deadline says nothing about the node.
-		if err == nil {
-			_ = resp.Body.Close()
-		}
-		return false, false
-	}
-	if err != nil {
-		var netErr net.Error
-		timedOut = errors.Is(err, context.DeadlineExceeded) || errors.As(err, &netErr) && netErr.Timeout()
-		diagnostics.Log("warn", "exit-probe", fmt.Sprintf("service=reachability duration_ms=%d timeout=%t error=%v", time.Since(started).Milliseconds(), timedOut, usererror.Reason(err)))
-		return false, timedOut
-	}
-	_ = resp.Body.Close()
-	diagnostics.Log("info", "exit-probe", fmt.Sprintf("service=reachability duration_ms=%d status=%d", time.Since(started).Milliseconds(), resp.StatusCode))
-	return resp.StatusCode == http.StatusNoContent, false
-}
-
 func queryExitIP(ctx context.Context, client *http.Client, endpoint string) (string, error) {
 	ip, _, err := queryExitIPServiceTimed(ctx, client, exitProbeService{endpoint: endpoint})
-	return ip, err
-}
-
-func queryExitIPService(ctx context.Context, client *http.Client, service exitProbeService) (string, error) {
-	ip, _, err := queryExitIPServiceTimed(ctx, client, service)
 	return ip, err
 }
 
@@ -750,9 +583,7 @@ func (g *EgressGate) serveDiagnostic(parent context.Context, conn net.Conn, faul
 		writeDiagnostic(conn, 200, map[string]bool{"ok": true})
 		return
 	}
-	// The guest diagnostic reports only availability, so it skips the
-	// follow-up reachability request that classifies a timeout.
-	ip, err := probeExitIP(ctx, e, "")
+	ip, err := probeExitIP(ctx, e)
 	g.mu.Lock()
 	g.state.Counters.ProbeTCP++
 	if fault && err != nil {

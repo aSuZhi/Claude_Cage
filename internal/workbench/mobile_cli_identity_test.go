@@ -107,7 +107,7 @@ with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME":
 }
 
 // Exercise an actual saved transcript across two isolated API destinations.
-// CCS is optional; point CAGE_TEST_CCS at a real CCS install for that subtest.
+// Static CCS settings are resolved from disk without invoking a dispatcher.
 func TestMobileCLIHistoryStaysAtBoundProvider(t *testing.T) {
 	binary := os.Getenv("CAGE_TEST_CLAUDE_CLI")
 	if !filepath.IsAbs(binary) {
@@ -168,14 +168,6 @@ fi
 				}
 			}
 			if strings.HasPrefix(mode, "ccs") {
-				ccs := os.Getenv("CAGE_TEST_CCS")
-				if !filepath.IsAbs(ccs) {
-					t.Skip("set CAGE_TEST_CCS to the real ccs executable")
-				}
-				path = bin + ":" + filepath.Dir(ccs) + ":/usr/bin:/bin"
-				if err := os.Symlink(ccs, filepath.Join(bin, "ccs")); err != nil {
-					t.Fatal(err)
-				}
 				prefix = []string{"ccs", "cage-fixture"}
 				settings = filepath.Join(home, ".ccs", "cage-fixture.settings.json")
 				save(filepath.Join(home, ".ccs", "config.json"), map[string]any{"profiles": map[string]string{"cage-fixture": settings}})
@@ -186,6 +178,9 @@ fi
 			proxyURL := "http://127.0.0.1:1"
 			var certFile string
 			var writeSubject, writePlan func(string)
+			if !official {
+				a, certFile = mobileTestTLS(t, a)
+			}
 			if official {
 				proxyURL, certFile = mobileOfficialTestProxy(t, a)
 				slot := "default"
@@ -220,6 +215,9 @@ fi
 				http.Error(w, "unexpected provider", http.StatusBadRequest)
 			}))
 			defer b.Close()
+			if !official {
+				b, _ = mobileTestTLS(t, b)
+			}
 			base, key := a.URL, "sk-ant-test-account-a"
 			dynamicAuth := false
 			swapAfterAuth := false
@@ -247,9 +245,8 @@ fi
 				if swapAfterAuth {
 					cmd.Env = append(cmd.Env, "TEST_ROUTE_SOURCE="+swapSource, "TEST_ROUTE_TARGET="+settings)
 				}
+				cmd.Env = append(cmd.Env, "NODE_EXTRA_CA_CERTS="+certFile, "SSL_CERT_FILE="+certFile)
 				if official {
-					// The sandbox permits only loopback. The fake TLS server stands in for the official hostname.
-					cmd.Env = append(cmd.Env, "NODE_EXTRA_CA_CERTS="+certFile, "SSL_CERT_FILE="+certFile)
 					env := map[string]string{}
 					if base != a.URL {
 						env["ANTHROPIC_BASE_URL"] = base
@@ -347,8 +344,8 @@ fi
 			}
 			if mode == "user-settings" {
 				id, base, dynamicAuth = uuid.NewString(), a.URL, true
-				if result, err := run("initial mobile prompt", false); err != nil || !result.Started || !result.SingleTurn {
-					t.Fatalf("unverifiable provider failed its first turn: %#v %v", result, err)
+				if result, err := run("initial mobile prompt", false); err == nil || result.Started || result.SingleTurn {
+					t.Fatalf("unverifiable provider must refuse its first turn: %#v %v", result, err)
 				}
 				base, dynamicAuth = b.URL, false
 				if result, err := run("upgrade from unknown backend", true); err == nil || result.Started || reachedB.Load() {

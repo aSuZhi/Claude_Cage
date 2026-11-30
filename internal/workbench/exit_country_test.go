@@ -17,8 +17,8 @@ func TestLocationObservationRevokesUnsafeExitAndIgnoresPreviousRoute(t *testing.
 		t.Run(condition, func(t *testing.T) {
 			s, gate := grantedToolUpdateServer(t)
 			cfg, _ := loadConfig(s.configPath)
-			loc := Location{IP: "8.8.8.8", CountryCode: "CN", CheckedAt: time.Now()}
-			s.locations = map[string]Location{"8.8.8.8": {IP: "8.8.8.8", CountryCode: "US", CheckedAt: time.Now()}}
+			loc := Location{IP: "8.8.8.8", CountryCode: "CN", routeFingerprint: cfg.Fingerprint(), CheckedAt: time.Now()}
+			s.locations = map[string]Location{"8.8.8.8": {IP: "8.8.8.8", CountryCode: "US", routeFingerprint: cfg.Fingerprint(), CheckedAt: time.Now()}}
 			var probeErr error
 			switch condition {
 			case "listed IP":
@@ -59,14 +59,18 @@ func TestExitCountryCannotBeSkippedByStaticOrUnrestrictedMode(t *testing.T) {
 			defer proxy.Close()
 			cfg := cage.DefaultConfig()
 			cfg.ProxyURL, cfg.ExitPolicy = proxy.URL, policy
-			if state, _ := s.checkExitPolicy(context.Background(), cfg, "8.8.8.8"); state != cage.CheckUnknown || calls.Load() == 0 {
+			if state, _ := s.checkExitPolicy(context.Background(), cfg, "8.8.8.8"); state != cage.CheckUnknown || calls.Load() != 0 {
 				t.Fatal("unavailable country lookup did not block or bypassed proxy")
 			}
-			s.locations = map[string]Location{"8.8.8.8": {IP: "8.8.8.8", CountryCode: "CN", CheckedAt: time.Now()}}
+			s.preferences.LocationIPInfoFallback = true
+			if state, _ := s.checkExitPolicy(context.Background(), cfg, "8.8.8.8"); state != cage.CheckUnknown || calls.Load() != 1 {
+				t.Fatal("explicit lookup must make just one proxied request")
+			}
+			s.locations = map[string]Location{"8.8.8.8": {IP: "8.8.8.8", CountryCode: "CN", routeFingerprint: cfg.Fingerprint(), CheckedAt: time.Now()}}
 			if state, _ := s.checkExitPolicy(context.Background(), cfg, "8.8.8.8"); state != cage.CheckFailed {
 				t.Fatal("mainland geolocation accepted")
 			}
-			s.locations["8.8.8.8"] = Location{IP: "8.8.8.8", CountryCode: "US", CheckedAt: time.Now()}
+			s.locations["8.8.8.8"] = Location{IP: "8.8.8.8", CountryCode: "US", routeFingerprint: cfg.Fingerprint(), CheckedAt: time.Now()}
 			if state, _ := s.checkExitPolicy(context.Background(), cfg, "8.8.8.8"); state != cage.CheckPassed {
 				t.Fatal("verified non-mainland exit rejected")
 			}

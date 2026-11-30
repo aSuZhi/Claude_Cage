@@ -645,6 +645,19 @@ func run() int {
 			return fail(err)
 		}
 	}
+	if args[0] == "setup" {
+		for i, a := range args {
+			value, found := strings.CutPrefix(a, "--preinstall=")
+			if a == "--preinstall" && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				value, found = args[i+1], true
+			}
+			if found {
+				if e := agentvm.ValidatePreinstall(value); e != nil {
+					return fail(e)
+				}
+			}
+		}
+	}
 	if handled, err := containerOperation(path, args, cfg, keepProxy); handled {
 		if err != nil {
 			return fail(err)
@@ -751,14 +764,9 @@ func containerInstallScript(kind string) (string, error) {
 	case "services":
 		return cage.GuestSetup, nil
 	case "tools":
-		script := "set -e\nexport CLAUDE_CAGE=1\n" + cage.InstallTLS12Prelude(os.Getenv(cage.InstallTLS12Env) == "1") + cage.APTBootstrapScript + "\n" + cage.ToolInstallPrelude()
-		enabled := map[string]bool{"NODE": true, "PYTHON": true, "CHROMIUM": true, "GH": true, "CLAUDE": true, "CODE_SERVER": true}
-		for _, name := range []string{"PYTHON", "NODE", "RUBY", "RUST", "GOLANG", "DOCKER", "CHROMIUM", "GH", "CLAUDE", "OPENCODE", "CODEX", "VIBE", "PI", "CODE_SERVER", "CODE_CLAUDE", "CODE_OPENCODE", "CODE_CODEX", "CODE_VIBE", "MCP_CHROME", "MCP_PLAYWRIGHT"} {
-			value := "0"
-			if enabled[name] {
-				value = "1"
-			}
-			script += "export AGENT_VM_INSTALL_" + name + "=" + value + "\n"
+		script := "set -e\nexport CLAUDE_CAGE=1\n" + cage.InstallTLS12Prelude(os.Getenv(cage.InstallTLS12Env) == "1") + cage.ToolInstallPrelude() + "\ncage_prepare_base() {\n" + cage.APTBootstrapScript + "\n}\n"
+		for _, name := range agentvm.ApprovedPreinstall() {
+			script += "export AGENT_VM_INSTALL_" + strings.ToUpper(strings.ReplaceAll(name, "-", "_")) + "=1\n"
 		}
 		return script + agentvm.SetupScript, nil
 	default:

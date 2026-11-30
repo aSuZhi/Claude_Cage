@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 )
 
 // Surge keeps its profiles as INI-style .conf files. Its [Proxy] lines are
@@ -165,7 +167,14 @@ func surgeLine(line string) (name string, positional []string, params map[string
 	params = map[string]string{}
 	for i, field := range surgeFields(rhs) {
 		if key, value, isParam := strings.Cut(field, "="); isParam && i > 0 {
-			params[strings.ToLower(strings.TrimSpace(key))] = strings.TrimSpace(value)
+			key = strings.ReplaceAll(strings.ToLower(strings.TrimSpace(key)), "_", "-")
+			if normalized, _ := managedproxy.TLSVerificationFlag(key); normalized != "" {
+				key = normalized
+				if _, duplicate := params[key]; duplicate {
+					value = "conflict"
+				}
+			}
+			params[key] = strings.TrimSpace(value)
 			continue
 		}
 		positional = append(positional, field)
@@ -206,9 +215,7 @@ func surgeTLS(node map[string]any, params map[string]string, serverNameKey strin
 	if sni := params["sni"]; sni != "" && !strings.EqualFold(sni, "off") {
 		node[serverNameKey] = sni
 	}
-	if surgeBool(params["skip-cert-verify"]) {
-		node["skip-cert-verify"] = true
-	}
+
 	if fp := params["server-cert-fingerprint-sha256"]; fp != "" {
 		node["fingerprint"] = fp
 	}
@@ -236,6 +243,11 @@ func surgeNode(name string, positional []string, params map[string]string) (node
 		return nil, "ShadowTLS 只支持与 Shadowsocks 搭配", false
 	}
 	node = map[string]any{"name": name, "server": positional[1], "port": port}
+	for _, key := range []string{"skip-cert-verify", "verify"} {
+		if raw, ok := params[key]; ok {
+			node[key] = raw
+		}
+	}
 	credential := func(i int, key string) string {
 		if v := params[key]; v != "" {
 			return v

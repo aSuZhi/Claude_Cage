@@ -614,7 +614,10 @@ func (s *Server) locationForIP(ctx context.Context, cfg cage.Config, ip string) 
 	}
 	options := s.preferences.locationOptions()
 	s.mu.Unlock()
-	if ok && time.Since(loc.CheckedAt) < time.Hour && loc.CountryCode != "" {
+	if !options.IPInfoFallback {
+		return Location{}, errors.New("尚未授权出口国家查询，外网保持关闭")
+	}
+	if ok && loc.routeFingerprint == cfg.Fingerprint() && time.Since(loc.CheckedAt) < time.Hour && loc.CountryCode != "" {
 		return loc, nil
 	}
 	loc, err := probeLocationForIP(ctx, cfg, ip, options)
@@ -622,6 +625,10 @@ func (s *Server) locationForIP(ctx context.Context, cfg cage.Config, ip string) 
 		return Location{}, err
 	}
 	s.mu.Lock()
+	if s.preferences.locationOptions() != options {
+		s.mu.Unlock()
+		return Location{}, errors.New("出口定位授权已变更，外网保持关闭")
+	}
 	if s.locations == nil {
 		s.locations = map[string]Location{}
 	}

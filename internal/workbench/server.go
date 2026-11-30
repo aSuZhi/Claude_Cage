@@ -926,7 +926,8 @@ func (s *Server) proposedWithOptions(w http.ResponseWriter, r *http.Request) (sa
 	input.BrowserHomeURL = browserHomeURL(s.preferences)
 	input.InstallTLS12Compat = s.preferences.InstallTLS12Compat
 	input.TLSClientHelloSplit = s.preferences.TLSClientHelloSplit
-	input.LocationIPInfoFallback = s.preferences.LocationIPInfoFallback
+	previousLocationApproval := s.preferences.LocationIPInfoFallback
+	input.LocationIPInfoFallback = previousLocationApproval
 	s.mu.Unlock()
 	// Clients predating the DNS options keep the saved ones.
 	if current, err := loadConfig(s.configPath); err == nil {
@@ -943,6 +944,10 @@ func (s *Server) proposedWithOptions(w http.ResponseWriter, r *http.Request) (sa
 	}
 	if (input.ClaudePermissionMode != previousMode || input.MobileRelay != previousRelay) && (r.URL.Path != "/api/settings" || r.Header.Get("X-Cage-Untrusted-Settings") != "" || !s.hasPluginControlView(r)) {
 		http.Error(w, "请在本机工作台设置中更改 Claude 权限或中继地址", http.StatusForbidden)
+		return savedProfile{}, false, false
+	}
+	if input.LocationIPInfoFallback != previousLocationApproval && (r.Header.Get("X-Cage-Untrusted-Settings") != "" || !s.hasPluginControlView(r)) {
+		http.Error(w, "请在工作台设置中授权出口国家查询", http.StatusForbidden)
 		return savedProfile{}, false, false
 	}
 	// The tools that act on this computer have their own route, open only to
@@ -1065,6 +1070,7 @@ func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
 		v.Preferences.ClaudePermissionMode = s.preferences.ClaudePermissionMode
 		v.Preferences.ClaudeTerminalCommand = s.preferences.ClaudeTerminalCommand
 		v.Preferences.MobileRelay = s.preferences.MobileRelay
+		v.Preferences.LocationIPInfoFallback = s.preferences.LocationIPInfoFallback
 		s.mu.Unlock()
 		if err := s.apply(v, false); err != nil {
 			return err

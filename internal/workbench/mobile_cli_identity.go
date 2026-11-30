@@ -18,5 +18,6 @@ func mobileIdentityCommand(prefix, args []string) []string {
 		}
 		return append(command, args...)
 	}
-	return append(append([]string(nil), prefix...), args...)
+	// Unknown launchers cannot bypass the guest settings snapshot.
+	return []string{"python3", "-I", "-c", `import sys; print('{"type":"system","subtype":"cage_transport_denied"}',flush=True); sys.exit(2)`}
 }

@@ -37,10 +37,10 @@ func proxyCommand(command, profile string, cfg cage.Config) error {
 		return managedproxy.Stop(profile)
 	}
 	p, err := managedproxy.Applied(profile, cfg.ProxyURL, cfg.ProxyRevision)
-	if errors.Is(err, managedproxy.ErrLocalProxyNode) {
+	if managedproxy.IsRetiredRoute(err) {
 		closeErr := closeManagedGates(profile)
 		_, runtimeErr := managedproxy.BoundInterface(filepath.Join(managedproxy.Dir(profile), "config.yaml"))
-		if errors.Is(runtimeErr, managedproxy.ErrLocalProxyNode) {
+		if managedproxy.IsRetiredRoute(runtimeErr) {
 			return errors.Join(err, closeErr, managedproxy.Stop(profile))
 		}
 		return errors.Join(err, closeErr)
@@ -59,7 +59,7 @@ func proxyCommand(command, profile string, cfg cage.Config) error {
 	if err = closeManagedGates(profile); err != nil {
 		return err
 	}
-	p.Revision = managedproxy.Token()
+	p.Revision = managedproxy.NewRuntimeRevision()
 	p.GuestDNS, p.BootstrapDNS = cfg.DNSEndpoints(), cfg.BootstrapEndpoints()
 	cfg.ProxyRevision = p.Revision
 	if err = p.Save(profile); err != nil {

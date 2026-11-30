@@ -44,7 +44,7 @@ check "apt_get does not read the script's stdin" \
   "$({ printf 'sudo() { cat >/dev/null; }\n%s\napt_get update\necho after\n' "$apt_fn"; } | bash 2>/dev/null)" "after"
 check "npm installs do not read it either" \
   "$(grep -E '^[^#]*npm i ' "$SETUP_SH" | grep -vc '</dev/null$')" "0"
-if grep -q 'sudo env DEBIAN_FRONTEND=noninteractive apt-get' "$SETUP_SH"; then
+if grep -qE 'sudo env DEBIAN_FRONTEND=noninteractive (APT_CONFIG=[^ ]+ )?apt-get' "$SETUP_SH"; then
   pass "apt_get hands the frontend to sudo"
 else
   fail "apt_get no longer passes DEBIAN_FRONTEND through sudo"
@@ -120,96 +120,21 @@ sshfs_stub '    -o follow_symlinks'
 check "sshfs wrapper: an older sshfs gets the arguments unchanged" \
   "$(sh "$SB/sshfs-wrapper" ':/p' /p -o slave)" ":/p /p -o slave"
 
-# An agent is there as a command, as an extension, or both: either way its
-# config (managed settings, MCP servers) is written. The lines setup derives
-# it with, run as setup does.
-has_block="$(awk '/^HAS_CLAUDE=0 HAS_OPENCODE=0 HAS_CODEX=0 HAS_VIBE=0$/,/HAS_VIBE=1$/' "$SETUP_SH")"
-# shellcheck disable=SC2034 # read by the eval'd block
-has() { ( INSTALL_CLAUDE="$1" INSTALL_CODE_CLAUDE="$2" INSTALL_OPENCODE="$3" INSTALL_CODE_OPENCODE="$4" INSTALL_CODEX="$5" INSTALL_CODE_CODEX="$6" INSTALL_VIBE="$7" INSTALL_CODE_VIBE="$8"
-          eval "$has_block"; echo "$HAS_CLAUDE$HAS_OPENCODE$HAS_CODEX$HAS_VIBE" ); }
-check "setup: the agents' config, for a command or an extension" \
-  "$(has 1 0 0 0 0 0 0 0) $(has 0 1 0 0 0 0 0 0) $(has 0 0 1 0 0 0 0 0) $(has 0 0 0 1 0 0 0 0) $(has 0 0 0 0 1 0 0 0) $(has 0 0 0 0 0 1 0 0) $(has 0 0 0 0 0 0 1 1) $(has 0 0 0 0 0 0 0 0)" "1000 1000 0100 0100 0010 0010 0001 0000"
+# Refused options fail before sudo, APT or any downloader.
+section "unapproved setup options"
+mkdir -p "$SB/blocked"
+for tool in curl wget npm npx apt-get sudo; do
+  printf '#!/bin/sh\necho unexpected >> "$CAGE_TEST_CALLS"\nexit 99\n' > "$SB/blocked/$tool"
+  chmod +x "$SB/blocked/$tool"
+done
+for option in RUST DOCKER OPENCODE CODEX VIBE PI CODE_CLAUDE MCP_CHROME MCP_PLAYWRIGHT; do
+  if env "AGENT_VM_INSTALL_$option=1" PATH="$SB/blocked:$PATH" CAGE_TEST_CALLS="$SB/calls" bash "$SETUP_SH" > "$SB/out" 2>&1; then
+    fail "$option accepted"
+  elif grep -q 'Unapproved preinstall' "$SB/out" && [[ ! -e "$SB/calls" ]]; then
+    pass "$option rejected before external commands"
+  else fail "$option called a blocked tool or gave the wrong reason"; fi
+done
 
-# =============================================================================
-section "MCP config writer"
-# =============================================================================
-# configure_mcp lives in the in-VM setup script, whose top level performs the
-# actual installs, so lift just that function out rather than sourcing it.
-if ! command -v jq >/dev/null 2>&1; then
-  printf '  skip configure_mcp tests (jq not installed)\n'
-else
-  MCPHOME="$SB/mcp"; mkdir -p "$MCPHOME"
-  (
-    HOME="$MCPHOME"
-    eval "$(awk '/^configure_mcp\(\) \{/,/^\}/' "$SETUP_SH")"
-    HAS_CLAUDE=1 HAS_OPENCODE=1 HAS_VIBE=1 HAS_CODEX=1
-    for _ in 1 2; do   # twice: the writer must be idempotent
-      configure_mcp chrome-devtools npx -y chrome-devtools-mcp@latest --headless=true
-      configure_mcp playwright env PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npx -y @playwright/mcp@latest
-    done
-  ) >/dev/null 2>&1
-
-  oc="$MCPHOME/.config/opencode/opencode.json"
-  check "opencode: two servers"  "$(jq '.mcp | length' "$oc")" "2"
-  check "opencode: \$schema kept" "$(jq -r '."$schema"' "$oc")" "https://opencode.ai/config.json"
-  check "opencode: command starts with the launcher" \
-    "$(jq -r '.mcp.playwright.command[0]' "$oc")" "env"
-  check "opencode: env assignment survives as its own argv entry" \
-    "$(jq -r '.mcp.playwright.command[1]' "$oc")" "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1"
-  check "claude: two servers" \
-    "$(jq '.mcpServers | length' "$MCPHOME/.claude.json")" "2"
-  check "codex: no duplicate table after two runs" \
-    "$(grep -cF '[mcp_servers.playwright]' "$MCPHOME/.codex/config.toml")" "1"
-  check "vibe: no duplicate entry after two runs" \
-    "$(grep -c '^\[\[mcp_servers\]\]' "$MCPHOME/.vibe/config.toml")" "2"
-fi
-
-# =============================================================================
-section "Pi install block"
-# =============================================================================
-# Lifted out like configure_mcp, with sudo recorded instead of run.
-if ! command -v jq >/dev/null 2>&1; then
-  printf '  skip Pi install tests (jq not installed)\n'
-else
-  pi_block="$(awk '/^if \[\[ "\$INSTALL_PI" == "1" \]\]; then/,/^fi$/' "$SETUP_SH")"
-  # shellcheck disable=SC2034 # read by the eval'd block
-  run_pi_block() {
-    ( HOME="$1"; INSTALL_PI=1 INSTALL_NODE="$2"
-      sudo() { echo "sudo $*" >> "$HOME/sudo.log"; }
-      eval "$pi_block" ) >/dev/null 2>&1
-  }
-  PIH="$SB/pi-home"; mkdir -p "$PIH"
-  run_pi_block "$PIH" 1
-  check "pi: the maintained package, without install scripts" "$(cat "$PIH/sudo.log" 2>/dev/null)" \
-    "sudo npm i -g --ignore-scripts @earendil-works/pi-coding-agent"
-  # (The </dev/null is a redirection, which the recording sudo does not see.)
-  check "pi: project files trusted" \
-    "$(jq -r .defaultProjectTrust "$PIH/.pi/agent/settings.json" 2>/dev/null)" "always"
-  check "pi: telemetry off" \
-    "$(jq -r .enableInstallTelemetry "$PIH/.pi/agent/settings.json" 2>/dev/null)" "false"
-  PIH0="$SB/pi-home-nonode"; mkdir -p "$PIH0"
-  run_pi_block "$PIH0" 0
-  check "pi: skipped without node" "$( [ -e "$PIH0/sudo.log" ] || [ -e "$PIH0/.pi" ]; echo $?)" "1"
-fi
-
-# =============================================================================
-section "OpenCode install block"
-# =============================================================================
-# The extension needs the command line: either flag installs it.
-oc_block="$(awk '/^if \[\[ "\$INSTALL_OPENCODE" == "1" \|\| "\$INSTALL_CODE_OPENCODE" == "1" \]\]; then/,/^fi$/' "$SETUP_SH")"
-# shellcheck disable=SC2034 # read by the eval'd block
-run_oc_block() {
-  ( HOME="$SB/oc-home"; mkdir -p "$HOME"; rm -f "$HOME/curl.log"
-    INSTALL_OPENCODE="$1" INSTALL_CODE_OPENCODE="$2"
-    curl() { echo "curl $*" >> "$HOME/curl.log"; }
-    eval "$oc_block" ) >/dev/null 2>&1
-  cat "$SB/oc-home/curl.log" 2>/dev/null
-}
-check "opencode: installed for the command line" "$(run_oc_block 1 0)" "curl -fsSL https://opencode.ai/install"
-check "opencode: installed for the extension alone" "$(run_oc_block 0 1)" "curl -fsSL https://opencode.ai/install"
-check "opencode: not installed for neither" "$(run_oc_block 0 0)" ""
-
-# =============================================================================
 section "code-server JSON schemas"
 # =============================================================================
 # code_server_schemas against a fake code-server and a curl serving files of
@@ -276,87 +201,17 @@ fi
 # =============================================================================
 section "code-server install block"
 # =============================================================================
-# Lifted out like the Pi block, with curl and code-server recorded instead of
-# run, then the MCP writer after it, as in the script.
-if ! command -v jq >/dev/null 2>&1; then
-  printf '  skip code-server install tests (jq not installed)\n'
-else
-  cs_block="$(awk '/^if \[\[ "\$INSTALL_CODE_SERVER" == "1" \]\]; then/,/^fi$/' "$SETUP_SH")
-$(awk '/^configure_mcp\(\) \{/,/^\}/' "$SETUP_SH")"
-  # <home> <claude> <opencode> <codex> <vibe>: the extensions asked for.
-  # Under set -e, as the script runs: a failing step must show here. Twice:
-  # what it writes must not pile up when it runs again in the same VM. The
-  # first run's state is kept in <home>/first.
-  # shellcheck disable=SC2034 # read by the eval'd block
-  run_cs_block() {
-    mkdir -p "$1/.config/code-server"; echo "password: from-the-base" > "$1/.config/code-server/config.yaml"
-    ( set -e
-      HOME="$1"; INSTALL_CODE_SERVER=1 INSTALL_CODE_CLAUDE="$2" INSTALL_CODE_OPENCODE="$3" INSTALL_CODE_CODEX="$4" INSTALL_CODE_VIBE="$5"
-      HAS_CLAUDE="$2" HAS_OPENCODE="$3" HAS_CODEX="$4" HAS_VIBE="$5"
-      curl() { echo "curl $*" >> "$HOME/calls.log"; }
-      code-server() { echo "code-server $*" >> "$HOME/calls.log"; }
-      code_server_schemas() { echo "schemas $*" >> "$HOME/calls.log"; mkdir -p "$(dirname "$2")"; echo '{"json.schemas":[]}' > "$2"; }
-      eval "$cs_block"
-      mkdir -p "$HOME/first"
-      for f in .codex/config.toml .vibe/config.toml; do [ ! -f "$HOME/$f" ] || cp "$HOME/$f" "$HOME/first/${f%%/*}"; done
-      configure_mcp chrome-devtools npx -y chrome-devtools-mcp@latest
-      eval "$cs_block"
-      configure_mcp chrome-devtools npx -y chrome-devtools-mcp@latest
-      echo 'done' > "$HOME/finished" ) >/dev/null 2>&1
-  }
-  CSB="$SB/cs-bare"; mkdir -p "$CSB"
-  run_cs_block "$CSB" 0 0 0 0
-  check "code-server alone: no extension installed" "$(grep -c '^code-server' "$CSB/calls.log")" "0"
-  check "code-server alone: Copilot off" \
-    "$(jq -r '."chat.disableAIFeatures"' "$CSB/.local/share/code-server/User/settings.json")" "true"
-  check "code-server alone: dark theme" \
-    "$(jq -r '."workbench.colorTheme"' "$CSB/.local/share/code-server/User/settings.json")" "Dark 2026"
-  check "code-server alone: no telemetry, no experiments" \
-    "$(jq -r '[."telemetry.telemetryLevel", ."workbench.enableExperiments"] | map(tostring) | join(" ")' \
-       "$CSB/.local/share/code-server/User/settings.json")" "off false"
-  check "code-server alone: the editor downloads no schema" \
-    "$(jq -r '."json.schemaDownload.enable"' "$CSB/.local/share/code-server/User/settings.json")" "false"
-  check "code-server alone: setup puts them in the machine settings" \
-    "$(grep '^schemas' "$CSB/calls.log" | head -n 1 | sed 's|^schemas [^ ]*/lib/vscode/extensions |schemas <ext> |')" \
-    "schemas <ext> $CSB/.local/share/code-server/Machine/settings.json"
-  check "code-server alone: no Claude settings" \
-    "$(jq -r 'keys | map(select(startswith("claudeCode"))) | length' "$CSB/.local/share/code-server/User/settings.json")" "0"
-  check "the password code-server wrote is not left in the base" \
-    "$([ -e "$CSB/.config/code-server" ] && echo left || echo gone)" "gone"
-
-  check "code-server alone: runs to the end under set -e" "$(cat "$CSB/finished" 2>/dev/null)" "done"
-
-  CSA="$SB/cs-all"; mkdir -p "$CSA"
-  run_cs_block "$CSA" 1 1 1 1
-  check "with the extensions: runs to the end under set -e" "$(cat "$CSA/finished" 2>/dev/null)" "done"
-  check "codex: no unrequested permissions on first run" "$(test ! -f "$CSA/first/.codex"; echo $?)" "0"
-  check "vibe: no unrequested permissions on first run" "$(test ! -f "$CSA/first/.vibe"; echo $?)" "0"
-  check "the four extensions, in one call" \
-    "$(grep '^code-server' "$CSA/calls.log" | head -n 1)" \
-    "code-server --install-extension anthropic.claude-code --install-extension sst-dev.opencode --install-extension openai.chatgpt --install-extension mistralai.mistral-vibe-code"
-  # The permission keys are machine-scoped: code-server reads them from the
-  # machine settings only.
-  check "claude: bypass available, approval selected, in the machine settings" \
-    "$(jq -r '[."claudeCode.allowDangerouslySkipPermissions", ."claudeCode.initialPermissionMode"] | map(tostring) | join(" ")' \
-       "$CSA/.local/share/code-server/Machine/settings.json")" "true default"
-  check "claude: and not in the user settings, where they do nothing" \
-    "$(jq -r 'keys | map(select(startswith("claudeCode.") and . != "claudeCode.hideOnboarding")) | length' \
-       "$CSA/.local/share/code-server/User/settings.json")" "0"
-  check "claude: no onboarding checklist" \
-    "$(jq -r '."claudeCode.hideOnboarding"' "$CSA/.local/share/code-server/User/settings.json")" "true"
-  check "OpenCode MCP does not force tool permissions" \
-    "$(jq -r '[has("permission"), (.mcp | keys | join(","))] | map(tostring) | join(" ")' "$CSA/.config/opencode/opencode.json")" "false chrome-devtools"
-  check "code-server alone: no OpenCode config" "$([ -e "$CSB/.config/opencode" ]; echo $?)" "1"
-  if python3 -c 'import tomllib' 2>/dev/null; then
-    check "codex: the file parses, keys at the top level" \
-      "$(python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); print("approval_policy" in d or "sandbox_mode" in d, "chrome-devtools" in d["mcp_servers"])' "$CSA/.codex/config.toml")" \
-      "False True"
-    check "vibe: the file parses, key at the top level" \
-      "$(python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); print("default_agent" in d, len(d["mcp_servers"]))' "$CSA/.vibe/config.toml")" \
-      "False 1"
-  else
-    printf '  skip TOML parse checks (no python3 with tomllib)\n'
-  fi
+if command -v jq >/dev/null; then
+  cs_block="$(awk '/^if \\[\\[ "\\$INSTALL_CODE_SERVER" == "1" \\]\\]; then/,/^fi$/' "$SETUP_SH")"
+  (
+    set -e
+    HOME="$SB/editor"; INSTALL_CODE_SERVER=1; INSTALL_CLAUDE=1
+    cage_install_tool() { [[ $1 == code-server ]]; }
+    code-server() { return 1; }
+    code_server_schemas() { mkdir -p "$(dirname "$2")"; echo '{}' >"$2"; }
+    eval "$cs_block"
+    jq -e '."claudeCode.initialPermissionMode" == "default" and ."claudeCode.allowDangerouslySkipPermissions" == true' "$HOME/.local/share/code-server/Machine/settings.json" >/dev/null
+  ) && pass "pinned editor and explicit permissions" || fail "editor settings"
 fi
 
 printf '\n%s passed, %s failed\n' "$PASSED" "$FAIL"

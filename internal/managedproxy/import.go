@@ -46,6 +46,11 @@ func Parse(data []byte, sourceID string) ([]Node, error) {
 	return nodes, err
 }
 
+func importNodeID(sourceID, name string) string {
+	sum := sha256.Sum256([]byte(sourceID + "\x00" + name))
+	return hex.EncodeToString(sum[:12])
+}
+
 // Node import keeps remote files from changing listeners, routes, or file paths.
 // Store.Import separately adopts the bounded source-specific node resolver list.
 func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
@@ -53,8 +58,8 @@ func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
 		return nil, nil, errors.New("配置为空或超过 8 MiB")
 	}
 	var input struct {
-		Proxies   []map[string]any `yaml:"proxies"`
-		Payload   []map[string]any `yaml:"payload"`
+		Proxies   []yaml.Node      `yaml:"proxies"`
+		Payload   []yaml.Node      `yaml:"payload"`
 		Groups    []map[string]any `yaml:"proxy-groups"`
 		Providers yaml.Node        `yaml:"proxy-providers"`
 	}
@@ -62,12 +67,16 @@ func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
 	var proxies []map[string]any
 	var presetReasons []string
 	if yamlErr == nil {
-		proxies = input.Proxies
-		if len(proxies) == 0 {
-			proxies = input.Payload
+		inputNodes := input.Proxies
+		if len(inputNodes) == 0 {
+			inputNodes = input.Payload
+		}
+		for _, raw := range inputNodes {
+			p, reason := decodeImportNode(raw)
+			proxies = append(proxies, p)
+			presetReasons = append(presetReasons, reason)
 		}
 		inline, inlineReasons := inlineProviderNodes(&input.Providers)
-		presetReasons = make([]string, len(proxies), len(proxies)+len(inline))
 		proxies = append(proxies, inline...)
 		presetReasons = append(presetReasons, inlineReasons...)
 	}
@@ -112,7 +121,10 @@ func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
 		if types[typ] {
 			issue.Type = typ
 		}
+		tlsReason := nodeTLSIssue(p)
 		switch {
+		case tlsReason != "":
+			issue.Reason = tlsReason
 		case presetReasons[i] != "":
 			issue.Reason = presetReasons[i]
 		case keyErrors[i] != nil:
@@ -150,11 +162,14 @@ func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
 			}
 		}
 		issues[i] = issue
+		id := importNodeID(sourceID, name)
 		if issue.Reason != "" {
+			// Keep the identity of a denied hop so direct and group references inherit its reason.
+			if issue.Reason == ErrNodeTLS.Error() && name != "" {
+				names[name], indexes[id] = id, i
+			}
 			continue
 		}
-		h := sha256.Sum256([]byte(sourceID + "\x00" + name))
-		id := hex.EncodeToString(h[:12])
 		names[name], indexes[id] = id, i
 		candidates = append(candidates, Node{ID: id, Name: name, Type: typ, Config: p})
 	}
@@ -196,6 +211,9 @@ func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
 		if target, _ := byID[id].Config["dialer-proxy"].(string); target != "" && !usable(target) {
 			if issues[i].Reason == "" {
 				issues[i].Reason = "代理链依赖的中转节点不可用或存在循环"
+				if issues[indexes[target]].Reason == ErrNodeTLS.Error() {
+					issues[i].Reason = ErrNodeTLS.Error()
+				}
 			}
 			return false
 		}
@@ -286,6 +304,28 @@ func resolveGroupNode(target string, groups map[string][]string, names map[strin
 	return ""
 }
 
+func decodeImportNode(raw yaml.Node) (map[string]any, string) {
+	p := map[string]any{}
+	if err := raw.Decode(&p); err != nil || p == nil {
+		// Preserve only an unambiguous name so a malformed security field can
+		// revoke this node on refresh without retaining any credential.
+		var name string
+		if raw.Kind == yaml.MappingNode {
+			for i := 0; i+1 < len(raw.Content); i += 2 {
+				if optionKey(raw.Content[i].Value) == "name" {
+					if name != "" {
+						name = ""
+						break
+					}
+					name = raw.Content[i+1].Value
+				}
+			}
+		}
+		return map[string]any{"name": name}, ErrNodeTLS.Error()
+	}
+	return p, ""
+}
+
 // inlineProviderNodes reads nodes from inline proxy-providers in file order.
 // Remote and file providers are not fetched. An inline provider whose override
 // or filters would rewrite or drop its nodes is reported instead of imported,
@@ -298,9 +338,9 @@ func inlineProviderNodes(node *yaml.Node) ([]map[string]any, []string) {
 	var reasons []string
 	for i := 0; i+1 < len(node.Content); i += 2 {
 		var provider struct {
-			Type    string           `yaml:"type"`
-			Payload []map[string]any `yaml:"payload"`
-			Rest    map[string]any   `yaml:",inline"`
+			Type    string         `yaml:"type"`
+			Payload []yaml.Node    `yaml:"payload"`
+			Rest    map[string]any `yaml:",inline"`
 		}
 		if node.Content[i+1].Decode(&provider) != nil || !strings.EqualFold(provider.Type, "inline") {
 			continue
@@ -312,12 +352,13 @@ func inlineProviderNodes(node *yaml.Node) ([]map[string]any, []string) {
 				reason = "inline provider 设置了 override 或过滤规则，暂不支持；请展开为顶层 proxies 后再导入"
 			}
 		}
-		for _, p := range provider.Payload {
-			if p == nil {
-				p = map[string]any{}
+		for _, raw := range provider.Payload {
+			p, issue := decodeImportNode(raw)
+			if reason != "" {
+				issue = reason
 			}
 			nodes = append(nodes, p)
-			reasons = append(reasons, reason)
+			reasons = append(reasons, issue)
 		}
 	}
 	return nodes, reasons

@@ -118,7 +118,7 @@ func (s *Server) observeProxyInterface(ctx context.Context) proxyInterfaceObserv
 	observed := proxyInterfaceObservation{configuration: cfg.Fingerprint(), jobID: job.ID}
 	configPath := filepath.Join(managedproxy.Dir(s.profile), "config.yaml")
 	observed.bound, observed.bindingErr = managedproxy.BoundInterface(configPath)
-	if errors.Is(observed.bindingErr, managedproxy.ErrLocalProxyNode) {
+	if managedproxy.IsRetiredRoute(observed.bindingErr) {
 		return observed
 	}
 	if s.proxyStore.Applied(s.profile, cfg.ProxyURL, cfg.ProxyRevision) != nil {
@@ -150,7 +150,7 @@ func (s *Server) applyProxyInterfaceObservation(observed proxyInterfaceObservati
 	if err != nil || cfg.Fingerprint() != observed.configuration {
 		return
 	}
-	if errors.Is(observed.bindingErr, managedproxy.ErrLocalProxyNode) {
+	if managedproxy.IsRetiredRoute(observed.bindingErr) {
 		if err := s.retireLocalProxyCore(); err != nil {
 			diagnostics.Log("error", "proxy", "停止旧代理核心失败："+err.Error())
 		}

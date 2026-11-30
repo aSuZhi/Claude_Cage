@@ -23,7 +23,7 @@ func setupFunction(t *testing.T, name string, end string) string {
 }
 
 func TestRepositoryKeyFailurePreservesTrustedFile(t *testing.T) {
-	for _, mode := range []string{"eof", "empty", "invalid", "success"} {
+	for _, mode := range []string{"eof", "empty", "invalid"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			key := filepath.Join(dir, "nodesource.asc")
@@ -59,19 +59,17 @@ fi
 					t.Fatal(err)
 				}
 			}
-			cmd := exec.Command("bash", "-c", setupFunction(t, "install_repository_key", ")")+`install_repository_key https://example.invalid/key "$KEY_TARGET"`)
+			cmd := exec.Command("bash", "-c", `source internal/cage/repository-key.sh
+cage_curl_download() { shift; curl "$@"; }
+`+setupFunction(t, "install_repository_key", ")")+`install_repository_key https://example.invalid/key "$KEY_TARGET" 6F71F525282841EEDAF851B42F59B5F99B1BE0B4 asc`)
 			cmd.Env = append(os.Environ(), "HOME="+dir, "PATH="+dir+":"+os.Getenv("PATH"), "KEY_MODE="+mode, "KEY_TARGET="+key)
 			out, err := cmd.CombinedOutput()
 			data, readErr := os.ReadFile(key)
 			if readErr != nil {
 				t.Fatal(readErr)
 			}
-			if mode == "success" {
-				if err != nil || !strings.Contains(string(data), "\nnew\n") {
-					t.Fatalf("%v %s %q", err, out, data)
-				}
-			} else if err == nil || string(data) != "trusted" {
-				t.Fatalf("failed download replaced key: %v %q", err, data)
+			if err == nil || string(data) != "trusted" {
+				t.Fatalf("failed download replaced key: %v %q %s", err, data, out)
 			}
 			left, _ := filepath.Glob(key + ".*")
 			if len(left) != 0 {

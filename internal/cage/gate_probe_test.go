@@ -19,7 +19,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -51,9 +50,9 @@ func TestExitProbeClassifiesProxyTimeout(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	ip, err := ProbeExitIP(ctx, cfg)
-	// Every exit service, then one reachability check through the same proxy.
-	wantConnections := int32(len(exitProbeServices) + 1)
-	if ip != "" || !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrExitProbeBlocked) || !strings.Contains(err.Error(), "节点可能无法连通") || connections.Load() != wantConnections {
+	// Each measurement must issue exactly one proxied request.
+	wantConnections := int32(1)
+	if ip != "" || !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrExitProbeBlocked) || !strings.Contains(err.Error(), "外网保持关闭") || connections.Load() != wantConnections {
 		t.Fatalf("timed-out proxy probes = %q, %v, connections=%d want=%d", ip, err, connections.Load(), wantConnections)
 	}
 }
@@ -137,14 +136,7 @@ func TestExitProbeUsesIPv4ServiceThroughProxy(t *testing.T) {
 	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate}), 0600); err != nil {
 		t.Fatal(err)
 	}
-	expectedURI := map[string]string{
-		"ipv4.icanhazip.com":    "/",
-		"checkip.amazonaws.com": "/",
-		"whatismyip.akamai.com": "/",
-		"1.1.1.1":               "/cdn-cgi/trace",
-		"api.ipify.org":         "/",
-		"ipv4.geojs.io":         "/v1/ip",
-	}
+	expectedURI := map[string]string{"ipv4.icanhazip.com": "/"}
 	for _, scheme := range []string{"http", "socks5"} {
 		for _, tc := range []struct {
 			name, body, want, answerHost string
@@ -152,28 +144,20 @@ func TestExitProbeUsesIPv4ServiceThroughProxy(t *testing.T) {
 			wantRequests                 int32
 		}{
 			{"public-ipv4", "8.8.8.8\n", "8.8.8.8", "ipv4.icanhazip.com", 200, 2},
-			{"fallback-after-unavailable", "8.8.8.8\n", "8.8.8.8", "checkip.amazonaws.com", 503, 4},
-			{"fallback-after-invalid", "8.8.8.8\n", "8.8.8.8", "checkip.amazonaws.com", 200, 4},
-			{"fallback-akamai", "8.8.8.8\n", "8.8.8.8", "whatismyip.akamai.com", 503, 6},
-			{"trace-after-earlier-fail", "fl=1\nip=8.8.8.8\nuag=Go-http-client/1.1\n", "8.8.8.8", "1.1.1.1", 503, 8},
-			{"fallback-ipify", "8.8.8.8\n", "8.8.8.8", "api.ipify.org", 503, 10},
-			{"fallback-geojs", "8.8.8.8\n", "8.8.8.8", "ipv4.geojs.io", 503, 12},
-			{"trace-repeated-ip", "ip=8.8.8.8\nip=9.9.9.9\n", "", "1.1.1.1", 503, 12},
-			{"trace-private-ip", "ip=192.168.1.1\n", "", "1.1.1.1", 503, 12},
 			{"whitespace", " \r\n1.1.1.1\r\n", "1.1.1.1", "ipv4.icanhazip.com", 200, 2},
-			{"ipv6", "2606:4700:4700::1111\n", "", "ipv4.icanhazip.com", 200, 12},
-			{"mapped-ipv4", "::ffff:8.8.8.8", "", "ipv4.icanhazip.com", 200, 12},
-			{"private-ipv4", "192.168.1.1", "", "ipv4.icanhazip.com", 200, 12},
-			{"loopback", "127.0.0.1", "", "ipv4.icanhazip.com", 200, 12},
-			{"link-local", "169.254.1.1", "", "ipv4.icanhazip.com", 200, 12},
-			{"multicast", "224.0.0.1", "", "ipv4.icanhazip.com", 200, 12},
-			{"empty", "", "", "ipv4.icanhazip.com", 200, 12},
-			{"json-response", `{"ip":"8.8.8.8","secret":"private-value"}`, "", "ipv4.icanhazip.com", 200, 12},
-			{"multiple-addresses", "8.8.8.8\n1.1.1.1", "", "ipv4.icanhazip.com", 200, 12},
-			{"oversized", "8.8.8.8" + strings.Repeat(" ", 4096), "", "ipv4.icanhazip.com", 200, 12},
-			{"short-read", "8.8.8.8", "", "ipv4.icanhazip.com", 200, 12},
-			{"unavailable", "private-value", "", "ipv4.icanhazip.com", 503, 12},
-			{"redirect", "private-value", "", "ipv4.icanhazip.com", 302, 12},
+			{"ipv6", "2606:4700:4700::1111\n", "", "ipv4.icanhazip.com", 200, 2},
+			{"mapped-ipv4", "::ffff:8.8.8.8", "", "ipv4.icanhazip.com", 200, 2},
+			{"private-ipv4", "192.168.1.1", "", "ipv4.icanhazip.com", 200, 2},
+			{"loopback", "127.0.0.1", "", "ipv4.icanhazip.com", 200, 2},
+			{"link-local", "169.254.1.1", "", "ipv4.icanhazip.com", 200, 2},
+			{"multicast", "224.0.0.1", "", "ipv4.icanhazip.com", 200, 2},
+			{"empty", "", "", "ipv4.icanhazip.com", 200, 2},
+			{"json-response", `{"ip":"8.8.8.8","secret":"private-value"}`, "", "ipv4.icanhazip.com", 200, 2},
+			{"multiple-addresses", "8.8.8.8\n1.1.1.1", "", "ipv4.icanhazip.com", 200, 2},
+			{"oversized", "8.8.8.8" + strings.Repeat(" ", 4096), "", "ipv4.icanhazip.com", 200, 2},
+			{"short-read", "8.8.8.8", "", "ipv4.icanhazip.com", 200, 2},
+			{"unavailable", "private-value", "", "ipv4.icanhazip.com", 503, 2},
+			{"redirect", "private-value", "", "ipv4.icanhazip.com", 302, 2},
 		} {
 			t.Run(scheme+"/"+tc.name, func(t *testing.T) {
 				var requests atomic.Int32
@@ -182,27 +166,6 @@ func TestExitProbeUsesIPv4ServiceThroughProxy(t *testing.T) {
 					wantURI, ok := expectedURI[request.Host]
 					if !ok || request.URL.RequestURI() != wantURI || request.Method != "GET" || request.Header.Get("User-Agent") != "Go-http-client/1.1" || request.Header.Get("Cookie") != "" || request.Header.Get("Authorization") != "" || request.Header.Get("Proxy-Authorization") != "" {
 						t.Error("probe request changed destination or forwarded guest/proxy data")
-					}
-					if request.Host != "ipv4.icanhazip.com" {
-						if request.Host == tc.answerHost {
-							_, _ = io.WriteString(w, tc.body)
-							return
-						}
-						if request.Host == "1.1.1.1" {
-							// A bare address is not the trace format.
-							_, _ = io.WriteString(w, "8.8.8.8")
-							return
-						}
-						_, _ = io.WriteString(w, `{"ip":"2606:4700:4700::1111"}`)
-						return
-					}
-					if tc.name == "fallback-after-invalid" {
-						_, _ = io.WriteString(w, "192.168.1.1")
-						return
-					}
-					if tc.answerHost != "ipv4.icanhazip.com" {
-						w.WriteHeader(tc.status)
-						return
 					}
 					w.Header().Set("Content-Type", "text/plain")
 					if tc.name == "redirect" {
@@ -242,7 +205,7 @@ func TestExitProbeProxyRejectionDoesNotFallbackOrLeakResponse(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.ProxyURL = proxy.URL
 	ip, err := ProbeExitIP(context.Background(), cfg)
-	if err == nil || ip != "" || requests.Load() != int32(len(exitProbeServices)) || strings.Contains(err.Error(), "private-proxy-response") {
+	if err == nil || ip != "" || requests.Load() != 1 || strings.Contains(err.Error(), "private-proxy-response") {
 		t.Fatalf("proxy rejection escaped the configured route or leaked its response: IP=%q error=%v requests=%d", ip, err, requests.Load())
 	}
 }
@@ -419,73 +382,6 @@ func TestBrowserCheckServesOnlyFixedPage(t *testing.T) {
 	}
 }
 
-func TestExitProbeSlowPrimaryDoesNotDelayFallback(t *testing.T) {
-	release := make(chan struct{})
-	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-release:
-		case <-r.Context().Done():
-		}
-		_, _ = io.WriteString(w, "9.9.9.9")
-	}))
-	defer slow.Close()
-	defer close(release)
-	var fallbackRequests, traceRequests atomic.Int32
-	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fallbackRequests.Add(1)
-		_, _ = io.WriteString(w, "8.8.8.8\n")
-	}))
-	defer fallback.Close()
-	trace := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		traceRequests.Add(1)
-		_, _ = io.WriteString(w, "ip=1.1.1.1\n")
-	}))
-	defer trace.Close()
-	services := []exitProbeService{
-		{id: "slow", name: "slow", endpoint: slow.URL},
-		{id: "fallback", name: "fallback", endpoint: fallback.URL},
-		{id: "trace", name: "trace", endpoint: trace.URL, trace: true},
-	}
-	client := &http.Client{Timeout: 5 * time.Second}
-	started := time.Now()
-	ip, err := probeExitIPServices(context.Background(), client, services, 100*time.Millisecond, "")
-	if err != nil || ip != "8.8.8.8" {
-		t.Fatalf("staggered probe = %q, %v", ip, err)
-	}
-	if elapsed := time.Since(started); elapsed > 2*time.Second {
-		t.Fatalf("slow primary held back the fallback for %v", elapsed)
-	}
-	if fallbackRequests.Load() != 1 || traceRequests.Load() != 0 {
-		t.Fatalf("fallback=%d trace=%d; later services must start only when needed", fallbackRequests.Load(), traceRequests.Load())
-	}
-}
-
-func TestExitProbeFailedServicesStartNextImmediately(t *testing.T) {
-	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-	}))
-	defer failing.Close()
-	trace := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "fl=1\r\nip=8.8.4.4\r\nts=1\r\n")
-	}))
-	defer trace.Close()
-	services := []exitProbeService{
-		{id: "a", name: "a", endpoint: failing.URL},
-		{id: "b", name: "b", endpoint: failing.URL},
-		{id: "trace", name: "trace", endpoint: trace.URL, trace: true},
-	}
-	started := time.Now()
-	// A long stagger proves the failures, not the timer, advanced the probe.
-	ip, err := probeExitIPServices(context.Background(), &http.Client{Timeout: 5 * time.Second}, services, time.Minute, "")
-	if err != nil || ip != "8.8.4.4" || time.Since(started) > 5*time.Second {
-		t.Fatalf("trace fallback = %q, %v after %v", ip, err, time.Since(started))
-	}
-	ip, err = probeExitIPServices(context.Background(), &http.Client{Timeout: 5 * time.Second}, services[:2], time.Minute, "")
-	if err == nil || ip != "" || !strings.Contains(err.Error(), "HTTP 503") || errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("all failed services must stay closed: %q, %v", ip, err)
-	}
-}
-
 func TestTraceIPRequiresSingleLine(t *testing.T) {
 	for body, want := range map[string]string{
 		"fl=1\nip=8.8.8.8\nts=1\n": "8.8.8.8",
@@ -525,7 +421,7 @@ func TestExitProbeDistinguishesProxyConnectFailureFromTimeout(t *testing.T) {
 	}))
 	defer stalled.Close()
 	services := []exitProbeService{{id: "slow", name: "慢检测服务", endpoint: stalled.URL}}
-	ip, err = probeExitIPServices(context.Background(), &http.Client{Timeout: 80 * time.Millisecond}, services, time.Minute, "")
+	ip, err = probeExitIPService(context.Background(), &http.Client{Timeout: 80 * time.Millisecond}, services[0])
 	if ip != "" || !errors.Is(err, ErrExitProbeTimeout) || !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrProxyConnectFailed) || !strings.Contains(err.Error(), "实时出口采样超时") {
 		t.Fatalf("stalled service expected ErrExitProbeTimeout, got ip=%q err=%v", ip, err)
 	}
@@ -552,17 +448,10 @@ func TestExitProbeClassifiesTLSHandshakeEOFAndTimeout(t *testing.T) {
 		}
 	}()
 	eofServices := []exitProbeService{{id: "eof", name: "EOF 服务", endpoint: "https://" + eofLn.Addr().String()}}
-	ip, err := probeExitIPServices(context.Background(), &http.Client{Timeout: 2 * time.Second}, eofServices, time.Minute, "")
+	ip, err := probeExitIPService(context.Background(), &http.Client{Timeout: 2 * time.Second}, eofServices[0])
 	if ip != "" || !errors.Is(err, ErrTLSHandshakeFailed) || errors.Is(err, ErrProxyConnectFailed) || errors.Is(err, ErrExitProbeTimeout) || !strings.Contains(err.Error(), "TLS 握手失败") || !strings.Contains(err.Error(), "client-fingerprint: safari") || !strings.Contains(err.Error(), "公网 IPv4") {
 		t.Fatalf("TLS EOF expected ErrTLSHandshakeFailed with client-fingerprint and IPv4 hints, got ip=%q err=%v", ip, err)
 	}
-	// An exit without IPv4 also ends here; when the connectivity check fails
-	// too, the node advice still names the IPv4 requirement.
-	ip, err = probeExitIPServices(context.Background(), &http.Client{Timeout: 2 * time.Second}, eofServices, time.Minute, "https://"+eofLn.Addr().String())
-	if ip != "" || !errors.Is(err, ErrProxyConnectFailed) || errors.Is(err, ErrTLSHandshakeFailed) || !strings.Contains(err.Error(), "代理节点无法连通") || !strings.Contains(err.Error(), "公网 IPv4") {
-		t.Fatalf("TLS EOF with an unreachable connectivity check expected ErrProxyConnectFailed with IPv4 hint, got ip=%q err=%v", ip, err)
-	}
-
 	// Server that accepts TCP and stalls during TLS handshake -> TLS handshake timeout.
 	stallLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -584,7 +473,7 @@ func TestExitProbeClassifiesTLSHandshakeEOFAndTimeout(t *testing.T) {
 		}
 	}()
 	stallServices := []exitProbeService{{id: "tls-stall", name: "握手超时服务", endpoint: "https://" + stallLn.Addr().String()}}
-	ip, err = probeExitIPServices(context.Background(), &http.Client{Timeout: 120 * time.Millisecond}, stallServices, time.Minute, "")
+	ip, err = probeExitIPService(context.Background(), &http.Client{Timeout: 120 * time.Millisecond}, stallServices[0])
 	if ip != "" || !errors.Is(err, ErrTLSHandshakeFailed) || !errors.Is(err, ErrExitProbeTimeout) || !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "TLS 握手超时") || !strings.Contains(err.Error(), "client-fingerprint: safari") {
 		t.Fatalf("TLS stall expected ErrTLSHandshakeFailed + ErrExitProbeTimeout with client-fingerprint hint, got ip=%q err=%v", ip, err)
 	}
@@ -601,7 +490,7 @@ func TestExitProbeReportsPlainHTTPAnswerToTLS(t *testing.T) {
 	defer reachable.Close()
 	endpoint := "https://" + strings.TrimPrefix(plain.URL, "http://")
 	services := []exitProbeService{{id: "a", name: "主检测服务", endpoint: endpoint}, {id: "b", name: "备用检测服务", endpoint: endpoint}}
-	ip, err := probeExitIPServices(context.Background(), &http.Client{Timeout: 2 * time.Second}, services, time.Minute, reachable.URL)
+	ip, err := probeExitIPService(context.Background(), &http.Client{Timeout: 2 * time.Second}, services[0])
 	if ip != "" || !errors.Is(err, ErrTLSHandshakeFailed) || !errors.Is(err, http.ErrSchemeMismatch) || errors.Is(err, ErrProxyConnectFailed) || errors.Is(err, ErrExitProbeTimeout) {
 		t.Fatalf("plain HTTP answer expected ErrTLSHandshakeFailed + ErrSchemeMismatch, got ip=%q err=%v", ip, err)
 	}
@@ -616,90 +505,29 @@ func TestExitProbeReportsPlainHTTPAnswerToTLS(t *testing.T) {
 		t.Fatalf("diagnostic reason = %q", diagnosticProbeReason(err))
 	}
 }
-func TestExitProbeTimeoutChecksWhetherTheProxyReachesTheInternet(t *testing.T) {
-	stalled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		<-r.Context().Done()
-	}))
-	defer stalled.Close()
-	var checks atomic.Int32
-	reachable := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		checks.Add(1)
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer reachable.Close()
-	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer other.Close()
-	services := []exitProbeService{{id: "a", name: "主检测服务", endpoint: stalled.URL}, {id: "b", name: "备用检测服务", endpoint: stalled.URL}}
-	probe := func(reachability string) error {
-		ip, err := probeExitIPServices(context.Background(), &http.Client{Timeout: 80 * time.Millisecond}, services, time.Minute, reachability)
-		if ip != "" || !errors.Is(err, ErrExitProbeTimeout) || !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "实时出口采样超时") || !strings.Contains(err.Error(), "备用检测服务") {
-			t.Fatalf("all timed out services must keep the timeout error: ip=%q err=%v", ip, err)
+func TestExitProbeSingleServiceOnFailure(t *testing.T) {
+	if primaryExitProbe.endpoint != "https://ipv4.icanhazip.com/" {
+		t.Fatal(primaryExitProbe)
+	}
+	for _, status := range []int{302, 429, 503} {
+		requests := 0
+		client := &http.Client{Transport: probeTestTransport(func(r *http.Request) (*http.Response, error) {
+			requests++
+			if r.URL.String() != primaryExitProbe.endpoint {
+				t.Fatalf("unexpected destination %s", r.URL)
+			}
+			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader("")), Header: http.Header{"Location": {"https://elsewhere.invalid/"}}}, nil
+		})}
+		ip, err := probeExitIPService(t.Context(), client, primaryExitProbe)
+		if ip != "" || err == nil || requests != 1 {
+			t.Fatal(ip, err, requests)
 		}
-		return err
-	}
-
-	err := probe(reachable.URL)
-	if !errors.Is(err, ErrExitProbeBlocked) || !strings.Contains(err.Error(), "可能被节点出口按域名屏蔽") || checks.Load() != 1 {
-		t.Fatalf("reachable proxy must report blocked echo services: checks=%d err=%v", checks.Load(), err)
-	}
-	err = probe(stalled.URL)
-	if errors.Is(err, ErrExitProbeBlocked) || !strings.Contains(err.Error(), "节点可能无法连通") || !strings.Contains(err.Error(), "client-fingerprint: safari") {
-		t.Fatalf("stalled reachability check must point at the node and include client-fingerprint hint: %v", err)
-	}
-	for _, reachability := range []string{other.URL, ""} {
-		err = probe(reachability)
-		if errors.Is(err, ErrExitProbeBlocked) || !strings.Contains(err.Error(), "请稍后重试或切换更稳定的代理节点") {
-			t.Fatalf("unconfirmed reachability %q must keep the generic hint: %v", reachability, err)
-		}
-	}
-
-	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-	}))
-	defer failing.Close()
-	checks.Store(0)
-	ip, err := probeExitIPServices(context.Background(), &http.Client{Timeout: time.Second}, []exitProbeService{{id: "a", name: "a", endpoint: failing.URL}}, time.Minute, reachable.URL)
-	if ip != "" || err == nil || errors.Is(err, ErrExitProbeBlocked) || checks.Load() != 0 {
-		t.Fatalf("non-timeout failures must not run the reachability check: checks=%d err=%v", checks.Load(), err)
 	}
 }
 
-func TestExitProbeServicesInvariants(t *testing.T) {
-	if len(exitProbeServices) < 5 {
-		t.Fatalf("expected diverse fallback exit probe services, got %d", len(exitProbeServices))
-	}
-	seenIDs := make(map[string]bool, len(exitProbeServices))
-	seenHosts := make(map[string]bool, len(exitProbeServices))
-	for _, service := range exitProbeServices {
-		if service.id == "" || service.name == "" {
-			t.Fatalf("exit probe service missing id or name: %+v", service)
-		}
-		if seenIDs[service.id] {
-			t.Fatalf("duplicate exit probe service id: %q", service.id)
-		}
-		seenIDs[service.id] = true
-		parsed, err := url.Parse(service.endpoint)
-		if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-			t.Fatalf("invalid exit probe endpoint %q: err=%v", service.endpoint, err)
-		}
-		if seenHosts[parsed.Host] {
-			t.Fatalf("duplicate exit probe host: %q", parsed.Host)
-		}
-		seenHosts[parsed.Host] = true
-	}
-	// Worst-case all-timeout duration across all services must leave margin
-	// inside the synthetic guest/browser diagnostic deadline so callers receive
-	// a structured HTTP 503 rather than timing out with status 0.
-	worstCase := time.Duration(len(exitProbeServices)-1)*exitProbeStagger + exitProbeRequestTimeout
-	if worstCase >= diagnosticProbeTimeout {
-		t.Fatalf("worst-case probe duration %v meets or exceeds diagnostic timeout %v", worstCase, diagnosticProbeTimeout)
-	}
-	if exitProbeRequestTimeout < 7*time.Second {
-		t.Fatalf("exit probe per-service timeout %v too tight for high-RTT proxies", exitProbeRequestTimeout)
-	}
-}
+type probeTestTransport func(*http.Request) (*http.Response, error)
+
+func (f probeTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestDiagnosticProbeReasonAnd503Contract(t *testing.T) {
 	for _, tc := range []struct {

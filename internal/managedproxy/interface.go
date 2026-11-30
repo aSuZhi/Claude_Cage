@@ -185,11 +185,13 @@ func (f *routeField) UnmarshalYAML(node *yaml.Node) error {
 }
 
 type runtimeBindings struct {
+	TLSIssue  bool   `yaml:"-"`
 	Interface string `yaml:"interface-name"`
 	Proxies   []struct {
-		Server      string     `yaml:"server"`
-		DialerProxy routeField `yaml:"dialer-proxy"`
-		Interface   routeField `yaml:"interface-name"`
+		Options     map[string]any `yaml:",inline"`
+		Server      string         `yaml:"server"`
+		DialerProxy routeField     `yaml:"dialer-proxy"`
+		Interface   routeField     `yaml:"interface-name"`
 	} `yaml:"proxies"`
 }
 
@@ -201,6 +203,16 @@ func readRuntimeBindings(path string) (*runtimeBindings, error) {
 	return lastBindings.read(path, math.MaxInt64, func(data []byte) (*runtimeBindings, error) {
 		var config runtimeBindings
 		err := yaml.Unmarshal(data, &config)
+		if err != nil {
+			return nil, fmt.Errorf("无法验证活动代理配置：%w", ErrNodeTLS)
+		}
+		for i := range config.Proxies {
+			p := &config.Proxies[i]
+			if nodeTLSIssue(p.Options) != "" {
+				config.TLSIssue = true
+			}
+			p.Options = nil
+		}
 		return &config, err
 	})
 }
@@ -209,6 +221,9 @@ func BoundInterface(path string) (string, error) {
 	config, err := readRuntimeBindings(path)
 	if err != nil {
 		return "", err
+	}
+	if config.TLSIssue {
+		return "", ErrNodeTLS
 	}
 	local := newLocalServers()
 	for _, proxy := range config.Proxies {
@@ -227,7 +242,7 @@ func BindingMatches(path, physical string) bool {
 		return false
 	}
 	config, err := readRuntimeBindings(path)
-	if err != nil || config.Interface != physical {
+	if err != nil || config.TLSIssue || config.Interface != physical {
 		return false
 	}
 	local := newLocalServers()

@@ -166,7 +166,7 @@ func TestClaudeDesktopInstallerRejectsUntrustedKey(t *testing.T) {
 		"flock":     "#!/bin/sh\nexit 0\n",
 		"dpkg":      "#!/bin/sh\necho arm64\n",
 		"curl":      "#!/bin/sh\nexit 0\n",
-		"gpg":       "#!/bin/sh\necho 'fpr:::::::::UNTRUSTEDKEY:'\n",
+		"gpg":       "#!/bin/sh\necho pub:::::::::; echo 'fpr:::::::::UNTRUSTEDKEY:'\n",
 	}
 	for name, body := range commands {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0755); err != nil {
@@ -174,10 +174,12 @@ func TestClaudeDesktopInstallerRejectsUntrustedKey(t *testing.T) {
 		}
 	}
 	cmd := exec.Command("bash", "-s")
-	cmd.Stdin = strings.NewReader(ClaudeDesktopInstallScript())
+	cmd.Stdin = strings.NewReader(ToolInstallPrelude() + `
+cage_curl_download() { printf fixture >"$1"; }
+` + claudeDesktopInstall)
 	cmd.Env = append(os.Environ(), "HOME="+dir, "PATH="+dir+":"+os.Getenv("PATH"))
 	out, err := cmd.CombinedOutput()
-	if err == nil || !strings.Contains(string(out), "signing key did not match") {
+	if err == nil || !strings.Contains(string(out), "must contain exactly the approved primary key") {
 		t.Fatalf("untrusted key was not rejected: %v %s", err, out)
 	}
 	requests, _ := os.ReadFile(filepath.Join(dir, "apt-requests"))

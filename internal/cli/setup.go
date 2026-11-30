@@ -27,72 +27,17 @@ const setupUsage = "Usage: agent-vm setup [--disk GB] [--memory GB] [--cpus N] [
 
 const setupHelp = `Usage: agent-vm setup [options]
 
-Create a base VM template with dev tools and agents pre-installed. Runs an
-interactive wizard by default; the first prompt offers a "default install"
-(everything except the opt-in Ruby, Rust, Go, Pi, Playwright MCP, code-server
-and its extensions). Answer 'n' for per-component prompts. Pass
---preinstall=... to skip the wizard and pick a specific subset
-non-interactively. When no terminal can be asked on (no controlling
-terminal, or stderr redirected, as in CI), the wizard is skipped
-automatically and the default set is installed.
-
-Options:
-  --disk GB           VM disk size (default: 10)
-  --memory GB         VM memory (default: 3, 4 with code-server in the wizard)
-  --cpus N            Number of CPUs (default: 1)
-  --preinstall=LIST   Comma-separated list of tools to preinstall in the base
-                      VM image (skips the wizard). Anything not listed is
-                      skipped. Use:
-                        'default' for the default set
-                                  (everything except Ruby, Rust, Go, Pi,
-                                  mcp-playwright, code-server, code-*),
-                        'all' for everything,
-                        'none' for nothing.
-                      Available names:
-                        python, node, ruby, rust, golang, docker, chromium,
-                        gh, claude, opencode, codex, vibe, pi, mcp-chrome,
-                        mcp-playwright, code-server, code-claude,
-                        code-opencode, code-codex, code-vibe
-                      'code-server' is VS Code in the browser, for
-                      'agent-vm code', with GitHub Copilot turned off.
-                      'code-claude', 'code-opencode', 'code-codex' and
-                      'code-vibe' add that agent's extension, and code-server
-                      with it. The Claude, Codex and Vibe extensions bring
-                      their own copy of the agent: 'claude', 'codex' and
-                      'vibe' are the command-line ones, for 'agent-vm claude'
-                      and the others. OpenCode's does not: 'code-opencode'
-                      also installs 'opencode'.
-                      Selecting codex or pi also installs node (npm). So does
-                      mcp-chrome when chromium and an agent are selected
-                      (npx). mcp-playwright does not: list node yourself.
-                      The mcp-* names wire an MCP server into each installed
-                      agent's config. Both 'mcp-chrome' (Chrome DevTools) and
-                      'mcp-playwright' drive the preinstalled Chromium, so
-                      both need node and chromium and are skipped, with a
-                      notice, without them. Pi has no MCP support, so they
-                      are not wired into it. 'mcp-playwright' is opt-in and not
-                      part of 'default': a second browser-driving server is
-                      redundant for most users. Omit them to leave the agents'
-                      MCP config untouched, for when MCP servers are
-                      managed per project rather than baked into the image.
-                      Examples:
-                        --preinstall=default,rust       # default set plus Rust
-                        --preinstall=python,docker,claude
-                        --preinstall=node,chromium,opencode   # no chrome MCP
-                        --preinstall=default,code-claude      # plus the editor
+Create a base VM using reviewed packages.
+  --preinstall=LIST   python,node,chromium,gh,claude,code-server
+                      default/all selects the approved set; none skips these components.
+  --disk GB           VM disk size
+  --memory GB         VM memory
+  --cpus N            Virtual CPU count
   --help              Show this help
 `
 
-// The software of the base, as agent-vm.setup.sh names it
-// (AGENT_VM_INSTALL_<NAME>).
-var software = []string{"python", "node", "ruby", "rust", "golang", "docker", "chromium", "gh", "claude", "opencode", "codex", "vibe", "pi",
-	"code-server", "code-claude", "code-opencode", "code-codex", "code-vibe", "mcp-chrome", "mcp-playwright"}
-
-// The default set. Opt-in: Ruby, Rust, Go, Pi (released several times a
-// week), Playwright MCP (a second browser-driving server, whose tools cost
-// context in every agent), and code-server with its extensions (an editor
-// most use on the host).
-var defaultSoftware = []string{"python", "node", "docker", "chromium", "gh", "claude", "opencode", "codex", "vibe", "mcp-chrome"}
+var software = agentvm.ApprovedPreinstall()
+var defaultSoftware = software
 
 // skipPrereqs is for tests, on hosts without KVM.
 var skipPrereqs = false
@@ -103,20 +48,6 @@ func (in install) set(names ...string) {
 	for _, n := range names {
 		in[n] = true
 	}
-}
-
-// nodeNeededBy says why the choices need Node.js, if they do: Codex and Pi
-// install with npm, Chrome DevTools MCP runs with npx.
-func (in install) nodeNeededBy() string {
-	switch {
-	case in["codex"]:
-		return "Codex CLI requires npm"
-	case in["pi"]:
-		return "Pi requires npm"
-	case in["chromium"] && in["mcp-chrome"] && (in["claude"] || in["opencode"] || in["vibe"] || in["code-claude"] || in["code-codex"] || in["code-vibe"]):
-		return "Chrome DevTools MCP uses npx"
-	}
-	return ""
 }
 
 // exports are the choices as the setup script reads them.
@@ -188,8 +119,12 @@ func (e *app) setupCmd(ctx context.Context, args []string) int {
 		if preinstall == "" {
 			preinstall = "default"
 		}
+		if err := agentvm.ValidatePreinstall(preinstall); err != nil {
+			fmt.Fprintln(e.io.Stderr, err)
+			return exitUsage
+		}
 		for _, f := range strings.Split(preinstall, ",") {
-			f = strings.TrimPrefix(strings.TrimSuffix(f, " "), " ")
+			f = strings.TrimSpace(f)
 			switch {
 			case f == "":
 			case f == "all":
@@ -197,18 +132,8 @@ func (e *app) setupCmd(ctx context.Context, args []string) int {
 			case f == "default":
 				in.set(defaultSoftware...)
 			case f == "none":
-			case f == "code-claude" || f == "code-codex" || f == "code-vibe":
-				// An extension needs the editor.
-				in.set(f, "code-server")
-			case f == "code-opencode":
-				// OpenCode's extension requires both the editor and the OpenCode CLI.
-				in.set(f, "code-server", "opencode")
-			case contains(software, f):
-				in.set(f)
 			default:
-				fmt.Fprintf(e.io.Stderr, "Unknown preinstall name: %s (names are lowercase)\n", f)
-				fmt.Fprintf(e.io.Stderr, "Valid: %s, default, all, none\n", strings.Join(software, ", "))
-				return exitUsage
+				in.set(f)
 			}
 		}
 	}
@@ -219,10 +144,6 @@ func (e *app) setupCmd(ctx context.Context, args []string) int {
 	}
 	if !preinstallSeen && e.ui.CanAsk() {
 		disk, memory, cpus = e.wizard(in, disk, memory, cpus, memorySeen)
-	}
-	if r := in.nodeNeededBy(); r != "" && !in["node"] {
-		fmt.Fprintf(e.io.Stderr, "Enabling Node.js because %s.\n", r)
-		in["node"] = true
 	}
 	return e.buildBase(ctx, in, disk, memory, cpus)
 }
@@ -277,15 +198,6 @@ func (e *app) swapBase(ctx context.Context, b vm.Backend) bool {
 	return true
 }
 
-func contains(s []string, v string) bool {
-	for _, x := range s {
-		if x == v {
-			return true
-		}
-	}
-	return false
-}
-
 // wizard asks for the software and the resources, on the terminal.
 func (e *app) wizard(in install, disk, memory, cpus int, memorySeen bool) (int, int, int) {
 	w := e.io.Stderr
@@ -298,41 +210,11 @@ func (e *app) wizard(in install, disk, memory, cpus int, memorySeen bool) (int, 
 		"individual VM later (e.g. via `agent-vm shell`).\n\n"+
 		"For more: https://www.agent-vm.org/\n\n"+
 		"Software\n────────\n"+
-		"  Agents:   Claude Code, OpenCode, Codex CLI, Mistral Vibe\n"+
-		"  Tools:    Python, Node.js, Docker, Chromium, gh,\n"+
-		"            Chrome DevTools MCP\n"+
-		"  Skip:     Pi, Ruby, Rust, Go, Playwright MCP, code-server\n\n")
+		"  Python, Node.js, Chromium, gh, Claude Code, code-server\n")
 	if !yn("Use this default", true) {
-		fmt.Fprint(w, "\nAI coding agents\n────────────────\n")
-		in["claude"] = yn("Claude Code", true)
-		in["opencode"] = yn("OpenCode", true)
-		in["codex"] = yn("Codex CLI", true)
-		in["vibe"] = yn("Mistral Vibe", true)
-		in["pi"] = yn("Pi", false)
-		fmt.Fprint(w, "\nEditor\n──────\n")
-		in["code-server"] = yn("code-server (VS Code in the browser, for 'agent-vm code')", false)
-		e.askCodeExtensions(in)
-		fmt.Fprint(w, "\nSystem tools\n────────────\n")
-		in["docker"] = yn("Docker", true)
-		in["chromium"] = yn("Chromium (headless browser)", true)
-		in["gh"] = yn("GitHub CLI (gh)", true)
-		in["mcp-chrome"], in["mcp-playwright"] = false, false
-		if in["chromium"] {
-			in["mcp-chrome"] = yn("Chrome DevTools MCP (wired into each agent's config)", true)
-			in["mcp-playwright"] = yn("Playwright MCP (also drives that Chromium)", false)
+		for _, name := range software {
+			in[name] = yn(name, true)
 		}
-		reason := in.nodeNeededBy()
-		fmt.Fprint(w, "\nLanguages\n─────────\n")
-		in["python"] = yn("Python 3", true)
-		if reason != "" {
-			in["node"] = true
-			fmt.Fprintf(w, "Node.js 24: yes (%s)\n", reason)
-		} else {
-			in["node"] = yn("Node.js 24", true)
-		}
-		in["ruby"] = yn("Ruby", false)
-		in["rust"] = yn("Rust", false)
-		in["golang"] = yn("Go", false)
 	}
 	// The editor needs more memory than the agents alone. --memory wins.
 	if in["code-server"] && !memorySeen {
@@ -347,40 +229,6 @@ func (e *app) wizard(in install, disk, memory, cpus int, memorySeen bool) (int, 
 	}
 	fmt.Fprintln(w)
 	return disk, memory, cpus
-}
-
-// askCodeExtensions asks, after code-server, how the agents picked that
-// have an extension are installed. Only when there is one.
-func (e *app) askCodeExtensions(in install) {
-	if !in["code-server"] {
-		return
-	}
-	var names []string
-	for _, a := range []struct{ key, name string }{
-		{"claude", "Claude Code"},
-		{"opencode", "OpenCode"},
-		{"codex", "Codex"},
-		{"vibe", "Mistral Vibe"},
-	} {
-		if in[a.key] {
-			names = append(names, a.name)
-		}
-	}
-	if len(names) == 0 {
-		return
-	}
-	fmt.Fprintf(e.io.Stderr, "  %s in the editor:\n", strings.Join(names, ", "))
-	if in["opencode"] {
-		fmt.Fprintln(e.io.Stderr, "  (OpenCode's extension needs its command line: it stays installed.)")
-	}
-	choice := e.ui.AskChoice("Pick one", 1, "Extension and command line (agent-vm claude...)", "Extension only", "Command line only")
-	if choice == 3 {
-		return
-	}
-	in["code-claude"], in["code-opencode"], in["code-codex"], in["code-vibe"] = in["claude"], in["opencode"], in["codex"], in["vibe"]
-	if choice == 2 {
-		in["claude"], in["codex"], in["vibe"] = false, false, false
-	}
 }
 
 // building is the VM the new base is built as. The base that is there keeps
@@ -571,7 +419,7 @@ func cageInstallEnv() string {
 		if os.Getenv("CAGE_SETUP_PROGRESS") == "1" {
 			progress = "export CAGE_SETUP_PROGRESS=1\n"
 		}
-		return "set -e\nexport CLAUDE_CAGE=1\n" + progress + cage.InstallTLS12Prelude(os.Getenv(cage.InstallTLS12Env) == "1") + cage.DebianPrepareScriptFor(os.Getenv(cage.DebianMirrorEnv)) + "\n" + cage.ToolInstallPrelude()
+		return "set -e\nexport CLAUDE_CAGE=1\n" + progress + cage.InstallTLS12Prelude(os.Getenv(cage.InstallTLS12Env) == "1") + cage.ToolInstallPrelude() + "\ncage_prepare_base() {\n" + cage.DebianPrepareScriptFor(os.Getenv(cage.DebianMirrorEnv)) + "\n}\n"
 	}
-	return ""
+	return "set -e\n" + cage.ToolInstallPrelude()
 }

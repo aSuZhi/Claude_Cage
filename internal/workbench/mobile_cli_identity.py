@@ -42,65 +42,41 @@ def read_settings(path):
     return value
 
 
-# Invoke CCS on a throwaway UUID with empty stdin. The normal settings-profile
-# dispatcher (including its continuity/config-dir choices) calls this probe in
-# place of Claude. No real conversation identifier or text is passed to CCS.
-# Its stdout is captured privately inside the guest, never forwarded over SSH.
-CCS_PROBE = """
-import json, os, sys
-args = sys.argv[1:]
-if os.environ['CAGE_CAPTURE_ID'] not in args:
-    sys.exit(1)
-settings = {}
-source = None
-if '--settings' in args:
-    index = args.index('--settings')
-    source = args[index + 1]
-    if source.lstrip().startswith('{'):
-        settings = json.loads(source)
-    else:
-        with open(source, 'rb') as f:
-            content = f.read(1048577)
-        if len(content) > 1048576: sys.exit(1)
-        settings = json.loads(content)
-    del args[index:index + 2]
-print('CAGE_CCS_CAPTURE:' + json.dumps([args, settings, source, dict(os.environ)]))
-"""
+class TransportDenied(Exception):
+    """The provider transport could not be approved before a credentialed launch."""
 
 
-def ccs_launch(profile, args, id_index):
-    probe_id = str(uuid.uuid4())
-    probe_args = args.copy()
-    probe_args[id_index] = probe_id
-    with tempfile.TemporaryDirectory(prefix="cage-ccs-launch-") as directory:
-        probe = Path(directory) / "claude"
-        probe.write_text("#!" + sys.executable + " -I\n" + CCS_PROBE)
-        probe.chmod(0o700)
-        env = dict(os.environ, CCS_CLAUDE_PATH=str(probe), CAGE_CAPTURE_ID=probe_id)
-        result = subprocess.run(["ccs", profile, *probe_args], env=env, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
-    records = [line.removeprefix(b"CAGE_CCS_CAPTURE:") for line in result.stdout.splitlines()
-               if line.startswith(b"CAGE_CCS_CAPTURE:")]
-    if result.returncode or len(records) != 1 or len(records[0]) > 2 << 20:
-        raise Unverified()
-    passed, settings, source, env = json.loads(records[0])
-    if (not isinstance(passed, list) or not isinstance(env, dict) or
-            not isinstance(settings, dict) or env.get("CCS_PROFILE_TYPE") != "settings" or
-            not isinstance(source, str) or not os.path.isabs(source) or not os.path.isfile(source)):
-        # An OpenAI-compat/CLIProxy dispatcher may allocate a temporary token,
-        # proxy and settings file for each launch and remove them at child exit.
-        raise Unverified()
-    # Settings profiles append WebSearch restrictions and guidance. Other
-    # rewrites could select a different session, backend, or permission mode.
-    extra = passed[len(probe_args):]
-    if passed[:len(probe_args)] != probe_args or len(extra) % 2:
-        raise Unverified()
-    if any(flag not in ("--disallowedTools", "--disallowed-tools", "--append-system-prompt", "--append-system-prompt-file")
-           or not value or value.startswith("-") for flag, value in zip(extra[::2], extra[1::2])):
-        raise Unverified()
-    env.pop("CAGE_CAPTURE_ID", None)
-    env.pop("CCS_CLAUDE_PATH", None)
-    return args + extra, settings, env
+def validate_provider_transport(values):
+    for key, value in values.items():
+        if key.upper() == "NODE_TLS_REJECT_UNAUTHORIZED" and str(value).strip() == "0":
+            raise TransportDenied()
+        if key.upper() != "ANTHROPIC_BASE_URL" or value == "":
+            continue
+        if not isinstance(value, str) or any(ord(c) <= 32 or ord(c) == 127 for c in value) or "\\" in value:
+            raise TransportDenied()
+        try:
+            endpoint = urlsplit(value)
+            # The external CLI owns redirects. Require TLS even for a local gateway.
+            if (endpoint.scheme != "https" or not endpoint.hostname or endpoint.port == 0
+                    or endpoint.netloc.endswith(":") or endpoint.username is not None
+                    or endpoint.password is not None or "#" in value or "?" in value):
+                raise TransportDenied()
+        except ValueError:
+            raise TransportDenied() from None
+
+
+def static_ccs_settings(profile):
+    # Only explicit settings-file profiles can be resolved without running a
+    # dispatcher that may allocate a proxy, execute hooks or contact a provider.
+    root = Path(os.environ.get("CCS_HOME") or Path.home()) / ".ccs"
+    mapping = read_settings(root / "config.json").get("profiles", {})
+    path = mapping.get(profile) if isinstance(mapping, dict) else None
+    if not isinstance(path, str) or not Path(path).is_absolute():
+        raise TransportDenied()
+    settings = read_settings(Path(path))
+    if not isinstance(settings.get("env"), dict):
+        raise TransportDenied()
+    return settings
 
 
 def merged_settings(user, profile):
@@ -111,8 +87,7 @@ def merged_settings(user, profile):
         elif key not in result or result[key] == value:
             result[key] = value
         else:
-            # Avoid guessing how the CLI merges two conflicting permission or
-            # tool configurations. The original launcher can still run one turn.
+            # Conflicting non-environment settings cannot be frozen unambiguously.
             raise Unverified()
     return result
 
@@ -220,6 +195,8 @@ def managed_settings():
     values = [(None, value) for value in windows_registry_settings()]
     values.extend((path, read_settings(path)) for path in paths if path.exists())
     for source, policy in values:
+        if isinstance(policy.get("env"), dict):
+            validate_provider_transport(policy["env"])
         permissions = policy.get("permissions", {})
         if (policy.keys() - {"permissions", "tui", "channelsEnabled"} or not isinstance(permissions, dict)
                 or permissions.keys() - {"defaultMode"}):
@@ -242,6 +219,7 @@ def shared_channels_disabled():
 
 
 def freeze_settings(env, settings, snapshot):
+    validate_provider_transport(env)
     config = Path(env.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
     if not config.is_absolute():
         raise Unverified()
@@ -250,6 +228,9 @@ def freeze_settings(env, settings, snapshot):
     settings_env = settings.get("env", {})
     if not isinstance(settings_env, dict) or not all(isinstance(v, str) for v in settings_env.values()):
         raise Unverified()
+    validate_provider_transport({**env, **settings_env})
+    if "DISABLE_AUTOUPDATER" in settings_env:
+        settings_env["DISABLE_AUTOUPDATER"] = "1"
     # Managed policies and dynamically minted credentials can change the
     # destination without a stable identity that this launcher can observe.
     if settings.get("apiKeyHelper") or (config / "remote-settings.json").exists():
@@ -258,7 +239,6 @@ def freeze_settings(env, settings, snapshot):
     route_env, route_settings = route_values(env), route_values(settings_env)
     effective = {**route_env, **route_settings}
     if (any(v and k.endswith("_FILE_DESCRIPTOR") for k, v in effective.items()) or
-            effective.get("NODE_TLS_REJECT_UNAUTHORIZED") == "0" or
             any(effective.get(k) for k in ("ANTHROPIC_PROFILE", "ANTHROPIC_CONFIG_DIR", "ANTHROPIC_FEDERATION_RULE_ID")) or
             any(k in route_settings and route_settings[k] != env.get(k) for k in
                 ("HOME", "XDG_CONFIG_HOME", "APPDATA", "USERPROFILE", "CLAUDE_CONFIG_DIR"))):
@@ -285,13 +265,14 @@ def replace_settings(args, flags):
     return [*args[:position], *flags, *args[position + 2:]]
 
 
-def resolve(prefix, args, id_index, snapshot):
-    binary = shutil.which(os.environ.get("CCS_CLAUDE_PATH", "claude") if prefix[0] == "ccs" else "claude")
+def resolve(prefix, args, snapshot):
+    binary = shutil.which("claude")
     if not binary:
         raise Unverified()
-    env, settings = dict(os.environ), {}
+    env, settings = dict(os.environ, DISABLE_AUTOUPDATER="1"), {}
+    validate_provider_transport(env)
     if prefix[0] == "ccs":
-        args, settings, env = ccs_launch(prefix[1], args, id_index)
+        settings = static_ccs_settings(prefix[1])
     return resolve_actual_context(binary, prefix, args, env, settings, snapshot)
 
 
@@ -432,6 +413,8 @@ def bind(session_id, resume, material):
 
 
 def main():
+    validate_provider_transport(os.environ)
+    os.environ["DISABLE_AUTOUPDATER"] = "1"
     prefix_len = {"ccs": 2, "official": 3}.get(sys.argv[1], 1)
     prefix, args = sys.argv[1:1 + prefix_len], sys.argv[1 + prefix_len:]
     verify_only = "--cage-verify" in args
@@ -445,14 +428,7 @@ def main():
     with tempfile.TemporaryFile() as snapshot:
         if prefix[0] == "official":
             return official_turn(prefix[1], prefix[2], args, snapshot, sid, resume, verify_only)
-        try:
-            binary, flags, env, material = resolve(prefix, args, index, snapshot)
-        except (Unverified, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-            if resume:
-                raise Unverified()
-            bind(sid, False, None)
-            single_turn_notice()
-            os.execvpe(prefix[0], [*prefix, *args], {key: value for key, value in os.environ.items() if not key.upper().startswith("CAGE_")})
+        binary, flags, env, material = resolve(prefix, args, snapshot)
         bind(sid, resume, material)
         if verify_only:
             raise Verified(Path(env.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").resolve())
@@ -462,6 +438,9 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except TransportDenied:
+        print(json.dumps({"type": "system", "subtype": "cage_transport_denied"}), flush=True)
+        sys.exit(2)
     except Verified as result:
         print(json.dumps({"config": result.config}), flush=True)
     except (Changed, Unverified, OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError) as error:

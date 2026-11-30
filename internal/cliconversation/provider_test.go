@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -109,7 +110,7 @@ func TestRealClaudeCodeWithLocalUpstream(t *testing.T) {
 	project := t.TempDir()
 	forbidden := filepath.Join(project, "would-write.txt")
 	var resumed, denied atomic.Bool
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if req.URL.Path == "/v1/messages/count_tokens" {
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, `{"input_tokens":64}`)
@@ -177,6 +178,10 @@ func TestRealClaudeCodeWithLocalUpstream(t *testing.T) {
 		event("message_stop", map[string]string{"type": "message_stop"})
 	}))
 	defer upstream.Close()
+	caFile := filepath.Join(home, "api-ca.pem")
+	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: upstream.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
 	supervisor := os.Getenv("CAGE_TEST_CLI_SUPERVISOR")
 	runner := Runner{SupervisedStdin: supervisor != "", Command: func(ctx context.Context, workspace string, args []string) (*exec.Cmd, error) {
 		command := append([]string{binary, "--bare"}, args...)
@@ -197,7 +202,7 @@ func TestRealClaudeCodeWithLocalUpstream(t *testing.T) {
 		cmd.Env = []string{
 			"HOME=" + home, "USERPROFILE=" + home, "CLAUDE_CONFIG_DIR=" + filepath.Join(home, "config"),
 			"PATH=" + filepath.Dir(binary) + string(os.PathListSeparator) + "/usr/bin" + string(os.PathListSeparator) + "/bin",
-			"ANTHROPIC_BASE_URL=" + upstream.URL, "ANTHROPIC_API_KEY=sk-ant-fixture-only",
+			"NODE_EXTRA_CA_CERTS=" + caFile, "SSL_CERT_FILE=" + caFile, "ANTHROPIC_BASE_URL=" + upstream.URL, "ANTHROPIC_API_KEY=sk-ant-fixture-only",
 			"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "DISABLE_AUTOUPDATER=1",
 			"HTTPS_PROXY=http://127.0.0.1:1", "HTTP_PROXY=http://127.0.0.1:1", "NO_PROXY=127.0.0.1,localhost",
 		}

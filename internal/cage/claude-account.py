@@ -79,7 +79,7 @@ def config_directory(base):
 
 
 def cli_environment(base):
-    env = os.environ.copy()
+    env = dict(os.environ, DISABLE_AUTOUPDATER="1")
     # Executing the real binary must never recurse into the terminal's claude shim.
     path = [p for p in env.get("PATH", os.defpath).split(os.pathsep) if p and p != SHIM]
     env["PATH"] = os.pathsep.join([str(Path.home() / ".local/bin"), *path])

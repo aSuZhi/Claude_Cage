@@ -1,3 +1,4 @@
+import { buildAskRequest } from "./ask-request.mjs";
 import { pageProof } from "./page-proof.js";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
@@ -6,8 +7,8 @@ const $ = <T extends HTMLElement = HTMLElement>(id: string) =>
   document.getElementById(id) as T;
 const endpoint = "https://token-link.shop/cage-support/ask";
 const form = $<HTMLFormElement>("ask"),
-  input = $<HTMLTextAreaElement>("question"),
-  file = $<HTMLInputElement>("file");
+  input = $<HTMLTextAreaElement>("question");
+
 const thread = $("thread"),
   dialog = $<HTMLDialogElement>("document");
 const guides: { path: string; title: string; sections: [string, string][] }[] =
@@ -30,8 +31,6 @@ type Chat = SavedChat & {
   turns: Turn[];
   loaded: boolean;
   saved: boolean;
-  loadingPhoto: number;
-  logReader?: Worker;
   busy: boolean;
   notice: string;
 };
@@ -89,40 +88,18 @@ function sync() {
     .classList.toggle("has-turns", active.turns.length > 0);
   $("chat-title").textContent = chatName(active);
   $("status").textContent = active.notice;
-  $("attachment").hidden = !active.photo;
-  if (active.photo) {
-    $<HTMLImageElement>("photo-preview").src = active.photo.url;
-    $("photo-name").textContent = active.photo.name;
-  } else {
-    $<HTMLImageElement>("photo-preview").removeAttribute("src");
-  }
-  $("log-attachment").hidden = !active.log;
-  if (active.log) {
-    $("log-name").textContent = active.log.name;
-    $("log-report").textContent = active.log.report;
-    const field = $<HTMLTextAreaElement>("log-excerpt");
-    if (field.value !== active.log.excerpt) field.value = active.log.excerpt;
-  } else {
-    $<HTMLDetailsElement>("log-details").open = false;
-  }
   $("web").setAttribute("aria-pressed", String(active.web));
-  $<HTMLButtonElement>("send").disabled =
-    active.busy ||
-    !!active.loadingPhoto ||
-    !!active.logReader ||
-    (!!active.log && !active.log.excerpt.trim()) ||
-    !(input.value.trim() || active.photo || active.log);
+  $<HTMLButtonElement>("send").disabled = active.busy || !input.value.trim();
   input.style.height = "auto";
   input.style.height = Math.min(140, input.scrollHeight) + "px";
 }
 function memoryChat(meta: SavedChat, saved: boolean): Chat {
   return {
     ...meta,
+    web: false,
     turns: [],
     loaded: !saved,
     saved,
-    loadingPhoto: 0,
-
     busy: false,
     notice: "",
   };
@@ -205,9 +182,6 @@ function dropChat(chat: Chat) {
   if (at < 0) return;
   if (renameTarget === chat && renameDialog.open) renameDialog.close();
   chats.splice(at, 1);
-  chat.loadingPhoto = 0;
-  chat.logReader?.terminate();
-  chat.logReader = undefined;
   if (active === chat) {
     if (chats.length)
       void select([...chats].sort((a, b) => b.updated - a.updated)[0]);
@@ -321,9 +295,7 @@ function newChat() {
       !c.turns.length &&
       !c.draft &&
       !c.photo &&
-      !c.log &&
-      !c.loadingPhoto &&
-      !c.logReader,
+      !c.log,
   );
   if (blank) void select(blank);
   else createBlank();
@@ -380,160 +352,6 @@ $("web").onclick = () => {
   if (active.saved) persist(active, { web: active.web });
   sync();
 };
-$("attach").onclick = $("diagnose").onclick = () => file.click();
-$("remove-photo").onclick = () => {
-  active.loadingPhoto = 0;
-  active.photo = undefined;
-  persist(active, { photo: undefined });
-  historyNav();
-  sync();
-  input.focus();
-};
-const zipInput = $<HTMLInputElement>("log-file");
-$("attach-log").onclick = () => zipInput.click();
-zipInput.onchange = () => {
-  const f = zipInput.files?.[0];
-  if (f) void attachLog(f);
-  zipInput.value = "";
-};
-$("remove-log").onclick = () => {
-  active.logReader?.terminate();
-  active.logReader = undefined;
-  active.log = undefined;
-  persist(active, { log: undefined });
-  notice("");
-  sync();
-  historyNav();
-  input.focus();
-};
-$<HTMLTextAreaElement>("log-excerpt").oninput = (e) => {
-  if (!active.log) return;
-  active.log = {
-    ...active.log,
-    excerpt: (e.currentTarget as HTMLTextAreaElement).value,
-  };
-  persist(active, { log: active.log });
-  sync();
-};
-function attachLog(f: File) {
-  const chat = active;
-  chat.logReader?.terminate();
-  let worker: Worker;
-  try {
-    worker = new Worker(new URL("./log-archive.ts", import.meta.url), {
-      type: "module",
-    });
-  } catch {
-    chat.logReader = undefined;
-    notice("当前浏览器无法读取 ZIP 日志。");
-    sync();
-    return;
-  }
-  chat.logReader = worker;
-  notice("正在本机读取 ZIP 日志…", chat);
-  sync();
-  function done(error?: string, log?: import("./log-archive").LogAttachment) {
-    worker.terminate();
-    if (chat.logReader !== worker) return;
-    chat.logReader = undefined;
-    if (log) {
-      chat.log = log;
-      persist(chat, { log });
-      historyNav();
-      notice("只发送选取的日志文字，可展开检查后再发送。", chat);
-    } else notice(error || "ZIP 无法读取，请重新导出。", chat);
-    if (active === chat) {
-      sync();
-      input.focus();
-    }
-  }
-  worker.onmessage = (e) => done(e.data.error, e.data.log);
-  worker.onerror = () => done("ZIP 无法读取，请重新导出或缩小文件。");
-  worker.postMessage(f);
-}
-let photoJob = 0;
-async function attach(f: File) {
-  if (
-    /\.zip$/i.test(f.name) ||
-    ["application/zip", "application/x-zip-compressed"].includes(f.type)
-  )
-    return attachLog(f);
-  const chat = active,
-    job = ++photoJob;
-  chat.loadingPhoto = job;
-  notice("正在准备图片…");
-  sync();
-  const url = URL.createObjectURL(f);
-  try {
-    if (
-      !["image/jpeg", "image/png", "image/webp"].includes(f.type) ||
-      f.size > 12 * 1024 * 1024
-    )
-      throw Error("请选择 12 MB 以内的 PNG、JPEG 或 WebP 图片。");
-    const im = new Image();
-    im.src = url;
-    await im.decode();
-    if (im.naturalWidth * im.naturalHeight > 40000000)
-      throw Error("图片像素过大，请裁剪后添加。");
-    const scale = Math.min(
-      1,
-      1600 / Math.max(im.naturalWidth, im.naturalHeight),
-    );
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.max(1, Math.round(im.naturalWidth * scale));
-    canvas.height = Math.max(1, Math.round(im.naturalHeight * scale));
-    const ctx = canvas.getContext("2d")!;
-    ctx.fillStyle = "#fff";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(im, 0, 0, canvas.width, canvas.height);
-    let data = canvas.toDataURL("image/jpeg", 0.88);
-    if (data.length > 1950000) data = canvas.toDataURL("image/jpeg", 0.68);
-    if (data.length > 1950000)
-      throw Error("图片细节过多，请裁剪到需要查看的区域。");
-    if (chat.loadingPhoto === job) {
-      chat.photo = { name: f.name || "粘贴的截图", url: data };
-      persist(chat, { photo: chat.photo });
-      historyNav();
-      notice("", chat);
-    }
-  } catch (e) {
-    if (chat.loadingPhoto === job)
-      notice(
-        e instanceof Error && e.name === "Error"
-          ? e.message
-          : "图片无法打开，请换一张再试。",
-        chat,
-      );
-  } finally {
-    URL.revokeObjectURL(url);
-    if (chat.loadingPhoto === job) chat.loadingPhoto = 0;
-    if (chat === active) {
-      sync();
-      input.focus();
-    }
-  }
-}
-file.onchange = () => {
-  const f = file.files?.[0];
-  if (f) void attach(f);
-  file.value = "";
-};
-form.addEventListener("paste", (e) => {
-  const f = Array.from(e.clipboardData?.files ?? [])[0];
-  if (f) {
-    e.preventDefault();
-    void attach(f);
-  }
-});
-for (const name of ["dragover", "drop"])
-  form.addEventListener(name, (e) => {
-    const d = (e as DragEvent).dataTransfer;
-    if (!d?.types.includes("Files")) return;
-    e.preventDefault();
-    form.classList.toggle("dragging", name === "dragover");
-    if (name === "drop" && d.files[0]) void attach(d.files[0]);
-  });
-form.ondragleave = () => form.classList.remove("dragging");
 $("find-doc").onclick = () => {
   input.value = "本机的项目文件夹要怎么添加？带我找到手册里的对应章节。";
   sync();
@@ -773,31 +591,17 @@ function speaker() {
   return s;
 }
 function sendMessage(question: string) {
-  if (
-    active.busy ||
-    active.loadingPhoto ||
-    active.logReader ||
-    (active.log && !active.log.excerpt.trim())
-  )
-    return;
-  const chat = active,
-    photo = chat.photo,
-    log = chat.log;
+  const chat = active;
   question = question.trim();
-  if (!question && !photo && !log) return;
+  if (chat.busy || !question) return;
   const turn = makeTurn({
     id: crypto.randomUUID(),
     chatId: chat.id,
     created: Date.now(),
-    question:
-      question ||
-      (log
-        ? "请分析这份诊断日志，告诉我发生了什么以及下一步怎么做。"
-        : "请帮我看看这张图片。"),
-    log,
-    photo,
+    question,
     web: chat.web,
   });
+  chat.web = false;
   chat.turns.push(turn);
   if (chat.turns.length === 1) chat.title = turn.question.slice(0, 26);
   chat.photo = undefined;
@@ -903,11 +707,7 @@ async function run(chat: Chat, turn: Turn) {
     el(
       "p",
       "progress",
-      turn.log
-        ? "正在分析日志并查阅资料…"
-        : turn.photo
-          ? "正在看图并查阅资料…"
-          : "正在查阅资料…",
+      "正在查阅资料…",
     ),
   );
   notice("", chat);
@@ -915,65 +715,23 @@ async function run(chat: Chat, turn: Turn) {
     sync();
     thread.scrollTop = thread.scrollHeight;
   }
-  const history = chat.turns
-    .slice(0, chat.turns.indexOf(turn))
-    .filter((t) => t.answer)
-    .slice(-6)
-    .flatMap((t) => [
-      {
-        role: "user",
-        content: Array.from(
-          t.question +
-            (t.log ? "\n此前日志节选：" + t.log.excerpt.slice(0, 1200) : "") +
-            (t.observation ? "\n该轮截图：" + t.observation : ""),
-        )
-          .slice(0, 1800)
-          .join(""),
-      },
-      {
-        role: "assistant",
-        content: Array.from(t.answer!).slice(0, 1800).join(""),
-      },
-    ]);
   try {
-    const suggestTitle = !chat.customTitle && !chat.summaryTitle;
     const res = await fetch(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        proof: await pageProof(endpoint, "cage_ask"),
-        suggestTitle,
-        question: turn.question,
-        history,
-        collect: true,
-        web: turn.web,
-        photo: turn.photo?.url,
-        logExcerpt: turn.log?.excerpt,
-      }),
+      body: JSON.stringify(buildAskRequest(turn.question, await pageProof(endpoint, "cage_ask"), turn.web === true)),
       signal: AbortSignal.timeout(85000),
     });
     const data = await res.json();
     if (!res.ok || typeof data.answer !== "string")
       throw Error(data.error || "暂时没有收到回答。");
     turn.answer = data.answer;
-    turn.observation = data.observation;
     turn.sources = data.sources || [];
     turn.issue = data.issue;
     turn.webCount = data.webCount;
     turn.error = undefined;
     showAnswer(chat, turn);
-    const suggestion =
-      suggestTitle &&
-      !chat.customTitle &&
-      !chat.summaryTitle &&
-      typeof data.chatTitle === "string"
-        ? data.chatTitle.trim()
-        : "";
-    if (suggestion) {
-      chat.summaryTitle = suggestion;
-      historyNav();
-    }
-    persist(chat, suggestion ? { summaryTitle: suggestion } : {}, turn);
+    persist(chat, {}, turn);
   } catch (e) {
     turn.error =
       e instanceof Error && !/fetch|timeout|JSON|load failed/i.test(e.message)

@@ -455,9 +455,9 @@ export function SettingsPanel({
                           onChange={(e) => update("tls_client_hello_split", e.target.checked)}
                         />
                       </label>
-                      <label className="settings-row settings-switch-row" title={tr("默认关闭。开启后，仅当默认的五家位置服务都失败时，经所选节点把已测得的出口 IP 发给 ipinfo.io 查询国家或地区；其结果只用于国家级判断，不用于绑定或核对州、省和城市。")}>
+                      <label className="settings-row settings-switch-row" title={tr("默认仅在本机检查大陆网段。开启后允许经所选代理向 ipinfo.io 查询出口国家；缺少国家证据时外网保持关闭。")}>
                         <span className="settings-row-copy">
-                          <strong>{tr("出口位置查询备用服务 ipinfo.io")}</strong>
+                          <strong>{tr("允许通过 ipinfo.io 查询出口国家")}</strong>
                         </span>
                         <input
                           role="switch"

@@ -21,172 +21,31 @@ import (
 	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 )
 
-const primaryLocationJSON = `{"success":true,"ip":"8.8.8.8","country":"United States","country_code":"US","region":"California","city":"Mountain View","timezone":{"id":"America/Los_Angeles"}}`
-const backupLocationJSON = `{"ip":"8.8.8.8","country":"United States","country_code":"US","region":"California","region_code":"CA","city":"Mountain View","timezone":"America/Los_Angeles"}`
+const approvedLocationJSON = `{"ip":"8.8.8.8","country":"US","timezone":"America/Los_Angeles"}`
 
 func locationResponse(status int, body string) *http.Response {
 	return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}
 }
 
-func TestLocationFallbackUsesMeasuredIP(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		status int
-		body   string
-	}{
-		{"connection interrupted", 0, ""},
-		{"timed out", -1, ""},
-		{"rate limited", 429, ""},
-		{"unavailable", 503, ""},
-		{"malformed", 200, "not json"},
-		{"rejected", 200, strings.Replace(primaryLocationJSON, `"success":true`, `"success":false`, 1)},
-		{"wrong IP", 200, strings.Replace(primaryLocationJSON, "8.8.8.8", "9.9.9.9", 1)},
-		{"missing country", 200, strings.Replace(primaryLocationJSON, `"US"`, `""`, 1)},
-		{"invalid timezone", 200, strings.Replace(primaryLocationJSON, "America/Los_Angeles", "Not/AZone", 1)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var hosts []string
-			client := &http.Client{Timeout: 50 * time.Millisecond, Transport: browserTransport(func(r *http.Request) (*http.Response, error) {
-				hosts = append(hosts, r.URL.Host)
-				if r.URL.Scheme != "https" || r.Method != "GET" || r.Header.Get("User-Agent") != "" {
-					t.Fatal("lookup changed its fixed HTTPS request contract")
-				}
-				switch r.URL.Host {
-				case "ipwho.is":
-					if r.URL.Path != "/8.8.8.8" {
-						t.Fatal("primary did not query measured IP")
-					}
-					if tc.status == 0 {
-						return nil, errors.New("private transport detail")
-					}
-					if tc.status == -1 {
-						<-r.Context().Done()
-						return nil, r.Context().Err()
-					}
-					return locationResponse(tc.status, tc.body), nil
-				case "api.ip.sb":
-					if r.URL.Path != "/geoip/8.8.8.8" {
-						t.Fatal("fallback did not query measured IP")
-					}
-					return locationResponse(200, backupLocationJSON), nil
-				default:
-					t.Fatal("unexpected location provider")
-					return nil, errors.New("unexpected host")
-				}
-			})}
-			loc, err := lookupLocation(context.Background(), client, net.ParseIP("8.8.8.8"), exitpolicy.LookupOptions{})
-			if err != nil || loc.IP != "8.8.8.8" || loc.CountryCode != "US" || loc.RegionCode != "CA" || loc.Timezone != "America/Los_Angeles" || loc.SuggestedLocale != "en_US.UTF-8" || loc.CheckedAt.IsZero() {
-				t.Fatalf("fallback location: %+v, %v", loc, err)
-			}
-			if strings.Join(hosts, ",") != "ipwho.is,api.ip.sb" {
-				t.Fatalf("incorrect fallback order: %v", hosts)
-			}
-		})
-	}
-}
-
-func TestLocationFallbackStaysOnConfiguredProxy(t *testing.T) {
-	wantTargets := []string{"ipwho.is:443", "api.ip.sb:443", "ipwhois.app:443", "get.geojs.io:443", "ipapi.co:443"}
-	targets := make(chan string, len(wantTargets))
-	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodConnect {
-			t.Error("location query did not establish a proxy tunnel")
-		}
-		targets <- r.Host
-		w.WriteHeader(http.StatusBadGateway)
-	}))
-	defer proxy.Close()
-	cfg := cage.DefaultConfig()
-	cfg.ProxyURL = proxy.URL
-	if _, err := probeLocationForIP(context.Background(), cfg, "8.8.8.8", exitpolicy.LookupOptions{}); err == nil {
-		t.Fatal("rejected proxy requests produced a location")
-	}
-	for _, want := range wantTargets {
-		select {
-		case target := <-targets:
-			if target != want {
-				t.Fatal("unexpected proxy destination", target)
-			}
-		default:
-			t.Fatal("location provider bypassed configured proxy", want)
-		}
-	}
-}
-
-func TestLocationExtendedFallbacks(t *testing.T) {
-	cases := []struct {
-		name string
-		host string
-		path string
-		body string
-	}{
-		{
-			name: "ipwhois.app",
-			host: "ipwhois.app",
-			path: "/json/8.8.8.8",
-			body: `{"ip":"8.8.8.8","success":true,"country":"United States","country_code":"US","region":"Washington","city":"Seattle","timezone":"America/Los_Angeles"}`,
-		},
-		{
-			name: "get.geojs.io",
-			host: "get.geojs.io",
-			path: "/v1/ip/geo/8.8.8.8.json",
-			body: `{"ip":"8.8.8.8","country":"United States","country_code":"US","region":"California","city":"San Jose","timezone":"America/Los_Angeles"}`,
-		},
-		{
-			name: "ipapi.co",
-			host: "ipapi.co",
-			path: "/8.8.8.8/json/",
-			body: `{"ip":"8.8.8.8","country":"US","country_name":"United States","country_code":"US","region":"Connecticut","region_code":"CT","city":"New Haven","timezone":"America/New_York"}`,
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			client := &http.Client{Transport: browserTransport(func(r *http.Request) (*http.Response, error) {
-				if r.URL.Host == tc.host {
-					if r.URL.Path != tc.path {
-						t.Fatalf("unexpected path %s for %s", r.URL.Path, tc.host)
-					}
-					return locationResponse(200, tc.body), nil
-				}
-				return nil, errors.New("blocked")
-			})}
-			loc, err := lookupLocation(context.Background(), client, net.ParseIP("8.8.8.8"), exitpolicy.LookupOptions{})
-			if err != nil || loc.IP != "8.8.8.8" || loc.Country != "United States" || loc.CountryCode != "US" || loc.Timezone == "" {
-				t.Fatalf("%s lookup failed: %+v, err=%v", tc.name, loc, err)
-			}
-		})
-	}
-}
-
-func TestSuccessfulPrimaryLocationDoesNotQueryBackup(t *testing.T) {
-	client := &http.Client{Transport: browserTransport(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Host != "ipwho.is" {
-			t.Fatal("backup queried despite valid primary")
-		}
-		return locationResponse(200, primaryLocationJSON), nil
-	})}
-	if _, err := lookupLocation(context.Background(), client, net.ParseIP("8.8.8.8"), exitpolicy.LookupOptions{}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestLocationRejectsInvalidBackupAndKeepsErrorsPrivate(t *testing.T) {
-	for _, body := range []string{
-		strings.Replace(backupLocationJSON, "8.8.8.8", "9.9.9.9", 1),
-		strings.Replace(backupLocationJSON, "America/Los_Angeles", "Local", 1),
-		strings.Replace(backupLocationJSON, "America/Los_Angeles", "", 1),
-		strings.Replace(backupLocationJSON, `"US"`, `""`, 1),
-		strings.Replace(backupLocationJSON, `"ip":"8.8.8.8"`, `"ip":"8.8.8.8","error":true`, 1),
-	} {
+func TestApprovedLocationUsesOnlyMeasuredIP(t *testing.T) {
+	for _, body := range []string{approvedLocationJSON, "private-secret", strings.ReplaceAll(approvedLocationJSON, "8.8.8.8", "9.9.9.9"), strings.ReplaceAll(approvedLocationJSON, "America/Los_Angeles", "Local")} {
+		calls := 0
 		client := &http.Client{Transport: browserTransport(func(r *http.Request) (*http.Response, error) {
-			if r.URL.Host == "ipwho.is" {
-				return nil, errors.New("private-secret")
+			calls++
+			if r.URL.String() != "https://ipinfo.io/8.8.8.8/json" || r.Method != "GET" || len(r.Header) != 0 {
+				t.Fatal(r.URL)
 			}
 			return locationResponse(200, body), nil
 		})}
-		loc, err := lookupLocation(context.Background(), client, net.ParseIP("8.8.8.8"), exitpolicy.LookupOptions{})
-		if err == nil || loc != (Location{}) || strings.Contains(err.Error(), "private-secret") || !strings.Contains(err.Error(), "位置查询均失败") {
-			t.Fatalf("invalid backup accepted or error leaked: %+v, %v", loc, err)
+		loc, err := lookupLocation(t.Context(), client, net.ParseIP("8.8.8.8"), exitpolicy.LookupOptions{IPInfoFallback: true})
+		if calls != 1 || (err == nil) != (body == approvedLocationJSON) {
+			t.Fatal(calls, loc, err)
+		}
+		if err != nil && strings.Contains(err.Error(), "private-secret") {
+			t.Fatal("provider data in error")
+		}
+		if err == nil && (loc.CountryCode != "US" || loc.SuggestedLocale != "en_US.UTF-8" || loc.Region != "" || loc.City != "") {
+			t.Fatal(loc)
 		}
 	}
 }
@@ -200,7 +59,7 @@ func TestLocationCancellationStopsFallback(t *testing.T) {
 		cancel()
 		return nil, context.Canceled
 	})}
-	_, err := lookupLocation(ctx, client, net.ParseIP("8.8.8.8"), exitpolicy.LookupOptions{})
+	_, err := lookupLocation(ctx, client, net.ParseIP("8.8.8.8"), exitpolicy.LookupOptions{IPInfoFallback: true})
 	if !errors.Is(err, context.Canceled) || calls != 1 {
 		t.Fatal("canceled lookup continued to fallback", calls, err)
 	}
@@ -226,7 +85,7 @@ func TestLocationProvidersLiveIntegration(t *testing.T) {
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect refused") }}
 	t.Run("measured exit", func(t *testing.T) {
-		loc, err := probeLocation(context.Background(), cfg, exitpolicy.LookupOptions{})
+		loc, err := probeLocation(context.Background(), cfg, exitpolicy.LookupOptions{IPInfoFallback: true})
 		if err != nil || loc.IP == "" || loc.Timezone == "" {
 			t.Fatal("measured-exit location lookup failed", err)
 		}
@@ -239,7 +98,7 @@ func TestLocationProvidersLiveIntegration(t *testing.T) {
 			manual := cfg
 			manual.ExitPolicy = policy
 			manual.Timezone, manual.Locale, manual.BrowserLanguage = "Asia/Shanghai", "zh_CN.UTF-8", "zh-CN"
-			loc, err := probeEnvironmentLocation(context.Background(), manual, Preferences{})
+			loc, err := probeEnvironmentLocation(context.Background(), manual, Preferences{LocationIPInfoFallback: true})
 			if err != nil || loc.IP == "" || loc.Timezone == "" || loc.CountryCode == "" {
 				t.Fatal("manual settings skipped mandatory country evidence", err)
 			}
@@ -251,7 +110,7 @@ func TestLocationProvidersLiveIntegration(t *testing.T) {
 	t.Run("manual settings retain country verification", func(t *testing.T) {
 		restricted := cfg
 		restricted.ExitPolicy = cage.ExitPolicy{Mode: "dynamic", Scope: "country", CountryCode: "US"}
-		loc, err := probeEnvironmentLocation(context.Background(), restricted, Preferences{})
+		loc, err := probeEnvironmentLocation(context.Background(), restricted, Preferences{LocationIPInfoFallback: true})
 		if err != nil || loc.CountryCode == "" || loc.Timezone == "" {
 			t.Fatal("manual settings skipped required country lookup", err)
 		}
@@ -278,7 +137,7 @@ func TestLocationProvidersLiveIntegration(t *testing.T) {
 		}
 		after := before
 		after.Timezone, after.Locale, after.BrowserLanguage = "Asia/Tokyo", "ja_JP.UTF-8", "ja-JP"
-		preferences := Preferences{Keyboard: "mac"}
+		preferences := Preferences{Keyboard: "mac", LocationIPInfoFallback: true}
 		if err := s.apply(savedProfile{Config: after, Preferences: preferences}, true); err != nil {
 			t.Fatal("validated manual settings save failed", err)
 		}
@@ -290,32 +149,10 @@ func TestLocationProvidersLiveIntegration(t *testing.T) {
 			t.Fatal("manual mode was not applied")
 		}
 	})
-	for _, host := range []string{"ipwho.is", "api.ip.sb", "ipwhois.app", "get.geojs.io", "ipapi.co"} {
-		t.Run(host, func(t *testing.T) {
-			only := *client
-			only.Transport = browserTransport(func(r *http.Request) (*http.Response, error) {
-				if r.URL.Host != host {
-					return nil, errors.New("only testing " + host)
-				}
-				return transport.RoundTrip(r)
-			})
-			if _, err := lookupLocation(context.Background(), &only, net.ParseIP("8.8.8.8"), exitpolicy.LookupOptions{}); err != nil {
-				t.Fatal(err)
-			}
-		})
+	_, err = lookupLocation(t.Context(), client, net.ParseIP("8.8.8.8"), exitpolicy.LookupOptions{IPInfoFallback: true})
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Run("forced primary failure", func(t *testing.T) {
-		fallbackClient := *client
-		fallbackClient.Transport = browserTransport(func(r *http.Request) (*http.Response, error) {
-			if r.URL.Host == "ipwho.is" {
-				return nil, errors.New("simulated primary outage")
-			}
-			return transport.RoundTrip(r)
-		})
-		if _, err := lookupLocation(context.Background(), &fallbackClient, net.ParseIP("8.8.8.8"), exitpolicy.LookupOptions{}); err != nil {
-			t.Fatal("real backup through selected proxy failed", err)
-		}
-	})
 }
 
 // Run the generated config with a fresh port, credentials and directory. The
@@ -392,17 +229,14 @@ func isolatedLocationProxy(t *testing.T, configPath, core string, cfg cage.Confi
 	}
 }
 
-// ipinfo.io receives the exit IP only after the user opts in; the default
-// keeps the five providers the release has always used.
 func TestLocationIPInfoFallbackFollowsPreference(t *testing.T) {
-	defaults := []string{"ipwho.is:443", "api.ip.sb:443", "ipwhois.app:443", "get.geojs.io:443", "ipapi.co:443"}
 	for _, tc := range []struct {
 		name  string
 		prefs Preferences
 		want  []string
 	}{
-		{"default off", Preferences{}, defaults},
-		{"opted in", Preferences{LocationIPInfoFallback: true}, append(append([]string{}, defaults...), "ipinfo.io:443")},
+		{"default off", Preferences{}, nil},
+		{"opted in", Preferences{LocationIPInfoFallback: true}, []string{"ipinfo.io:443"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			targets := make(chan string, 8)

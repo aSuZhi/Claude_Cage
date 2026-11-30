@@ -63,7 +63,7 @@ func TestProxyDelayBatchBoundsConcurrencyAndKeepsSelection(t *testing.T) {
 		case "fast":
 			return 40, proxyDelayPrimaryURL, nil
 		case "mid":
-			return 90, proxyDelayFallbackURL, nil
+			return 90, proxyDelayPrimaryURL, nil
 		default:
 			return 300, proxyDelayPrimaryURL, nil
 		}
@@ -90,7 +90,7 @@ func TestProxyDelayBatchBoundsConcurrencyAndKeepsSelection(t *testing.T) {
 		if ids[result.NodeID] == "broken" && (result.Error == "" || result.Delay != 0) {
 			t.Fatalf("failed node lost its reason: %+v", result)
 		}
-		if want := map[bool]string{true: proxyDelayFallbackURL}[ids[result.NodeID] == "mid"]; result.Target != want {
+		if want := ""; result.Target != want {
 			t.Fatalf("result target %q, want %q: %+v", result.Target, want, result)
 		}
 	}
@@ -169,8 +169,8 @@ func fakeDelayCore(t *testing.T, profile string, reply map[string]int) func() []
 	}
 }
 
-func TestProxyDelayFallsBackOnlyWhenTargetTimesOut(t *testing.T) {
-	primary, fallback := proxyDelayPrimaryURL, proxyDelayFallbackURL
+func TestProxyDelayUsesOneTargetIncludingTimeout(t *testing.T) {
+	primary := proxyDelayPrimaryURL
 	for _, tc := range []struct {
 		name       string
 		reply      map[string]int
@@ -179,12 +179,10 @@ func TestProxyDelayFallsBackOnlyWhenTargetTimesOut(t *testing.T) {
 		wantTarget string
 		wantErr    string
 	}{
-		{"primary answers", map[string]int{primary: 200, fallback: 200}, []string{primary}, 171, primary, ""},
-		{"primary timeout, fallback answers", map[string]int{primary: 504, fallback: 200}, []string{primary, fallback}, 171, fallback, ""},
-		{"both time out", map[string]int{primary: 504, fallback: 504}, []string{primary, fallback}, 0, "", "测速超时"},
-		{"fallback upstream error", map[string]int{primary: 504, fallback: 503}, []string{primary, fallback}, 0, "", "连接节点或上游代理时出错"},
-		{"upstream error is not retried", map[string]int{primary: 503, fallback: 200}, []string{primary}, 0, "", "连接节点或上游代理时出错"},
-		{"unloaded node is not retried", map[string]int{primary: 404, fallback: 200}, []string{primary}, 0, "", "节点未载入核心"},
+		{"primary answers", map[string]int{primary: 200}, []string{primary}, 171, primary, ""},
+		{"timeout", map[string]int{primary: 504}, []string{primary}, 0, "", "测速超时"},
+		{"upstream error", map[string]int{primary: 503}, []string{primary}, 0, "", "连接节点或上游代理时出错"},
+		{"unloaded", map[string]int{primary: 404}, []string{primary}, 0, "", "节点未载入核心"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Keep the socket path within the Windows AF_UNIX length limit.
@@ -206,13 +204,13 @@ func TestProxyDelayFallsBackOnlyWhenTargetTimesOut(t *testing.T) {
 	}
 }
 
-func TestProxyDelayReplyNamesFallbackTarget(t *testing.T) {
+func TestProxyDelayReplyUsesPrimary(t *testing.T) {
 	s := testServer(t)
 	p, _ := managedproxy.Load(s.profile)
-	fakeDelayCore(t, s.profile, map[string]int{proxyDelayPrimaryURL: 504, proxyDelayFallbackURL: 200})
+	fakeDelayCore(t, s.profile, map[string]int{proxyDelayPrimaryURL: 200})
 	single, _ := json.Marshal(proxyInput{NodeID: p.Selected})
 	w := request(s, "POST", "/api/proxy/delay", s.origin, string(single), true)
-	if want := `{"delay":171,"target":"` + proxyDelayFallbackURL + `"}`; w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != want {
+	if want := `{"delay":171}`; w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != want {
 		t.Fatalf("single reply %d %s, want %s", w.Code, w.Body.String(), want)
 	}
 }

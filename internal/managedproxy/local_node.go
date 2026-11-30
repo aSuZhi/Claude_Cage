@@ -103,9 +103,19 @@ func (s Store) BlockedNodes() map[string]string {
 	dependents := map[string][]string{}
 	var queue []string
 	for _, src := range s.Sources {
+		for _, issue := range src.Skipped {
+			if issue.Reason == ErrNodeTLS.Error() && issue.Name != "" {
+				id := importNodeID(src.ID, issue.Name)
+				blocked[id] = issue.Reason
+				queue = append(queue, id)
+			}
+		}
 		for _, n := range src.Nodes {
 			server, _ := n.Config["server"].(string)
-			if local.contains(server) {
+			if issue := nodeTLSIssue(n.Config); issue != "" {
+				blocked[n.ID] = issue
+				queue = append(queue, n.ID)
+			} else if local.contains(server) {
 				blocked[n.ID] = ErrLocalProxyNode.Error()
 				queue = append(queue, n.ID)
 			}
@@ -118,8 +128,8 @@ func (s Store) BlockedNodes() map[string]string {
 		id := queue[0]
 		queue = queue[1:]
 		for _, child := range dependents[id] {
-			if blocked[child] == "" {
-				blocked[child] = "原代理链包含本机代理端口。请导入各跳的具体节点后重建代理链"
+			if blocked[child] == "" || (blocked[id] == ErrNodeTLS.Error() && blocked[child] != ErrNodeTLS.Error()) {
+				blocked[child] = blocked[id]
 				queue = append(queue, child)
 			}
 		}
@@ -131,7 +141,7 @@ func (s Store) checkRouteNodes(route []string, blocked map[string]string) ([]str
 	for _, id := range route {
 		if blocked[id] != "" {
 			n, _ := s.Find(id)
-			return route, fmt.Errorf("节点 %q 需要迁移：%w", n.Name, ErrLocalProxyNode)
+			return route, fmt.Errorf("节点 %q 需要迁移：%w", n.Name, blockedNodeError(blocked[id]))
 		}
 	}
 	return route, nil

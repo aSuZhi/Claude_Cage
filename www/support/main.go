@@ -30,18 +30,15 @@ type message struct {
 	Content string `json:"content"`
 }
 type request struct {
-	Proof        string    `json:"proof"`
-	LogExcerpt   string    `json:"logExcerpt,omitempty"`
-	SuggestTitle bool      `json:"suggestTitle"`
-	Action       string    `json:"action"`
-	Ticket       string    `json:"ticket"`
-	Title        string    `json:"title"`
-	Body         string    `json:"body"`
-	Question     string    `json:"question"`
-	History      []message `json:"history"`
-	Web          bool      `json:"web"`
-	Photo        string    `json:"photo,omitempty"`
-	Collect      bool      `json:"collect"`
+	Proof string `json:"proof"`
+
+	Action   string `json:"action"`
+	Ticket   string `json:"ticket"`
+	Title    string `json:"title"`
+	Body     string `json:"body"`
+	Question string `json:"question"`
+
+	Web bool `json:"web"`
 }
 type quota struct {
 	sync.Mutex
@@ -172,14 +169,14 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		if owner := os.Getenv("SUPPORT_FEISHU_OWNER"); owner != "" {
-			cli := os.Getenv("SUPPORT_FEISHU_CLI")
-			if cli == "" {
-				cli = "lark-cli"
-			}
-			go (feishu{store: learned, owner: owner, cli: cli, confirms: directAnswerCheck(key)}).run()
-		}
+		// Strict deployments use previously reviewed answers read-only. Pending
+		// questions from older clients have no authorization for external delivery.
 	}
+	server := &http.Server{Addr: "127.0.0.1:18152", Handler: askMux(key, ix, learned, issues), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 82 * time.Second, IdleTimeout: 35 * time.Second}
+	log.Fatal(server.ListenAndServe())
+}
+
+func askMux(key string, ix *index, learned *lessons, issues *issueDesk) http.Handler {
 	mux := http.NewServeMux()
 	lim := &quota{}
 	slots := make(chan struct{}, 5)
@@ -220,8 +217,8 @@ func main() {
 		}
 
 		var in request
-		d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2200<<10))
-		if d.Decode(&in) != nil || d.Decode(&struct{}{}) != io.EOF || len(in.History) > 12 || (in.Photo != "" && !validPhoto(in.Photo)) {
+		d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+		if d.Decode(&in) != nil || d.Decode(&struct{}{}) != io.EOF {
 			fail(w, 400, "问题过长或格式有误。")
 			return
 		}
@@ -251,31 +248,11 @@ func main() {
 			return
 		}
 		in.Question = strings.TrimSpace(in.Question)
-		if utf8.RuneCountInString(in.LogExcerpt) > 12000 {
-			fail(w, 400, "日志节选过长，请缩短后重试。")
-			return
-		}
-		in.LogExcerpt = strings.TrimSpace(in.LogExcerpt)
-		if in.Question == "" && in.LogExcerpt != "" {
-			in.Question = "请分析诊断日志并给出下一步。"
-		}
-		if in.Question == "" && in.Photo != "" {
-			in.Question = "请看看这张截图，帮我解释当前情况。"
-		}
 		if in.Question == "" || utf8.RuneCountInString(in.Question) > 1400 {
 			fail(w, 400, "请输入 1–1400 个字符的问题。")
 			return
 		}
 		query := in.Question
-		for i, m := range in.History {
-			if (i%2 == 0 && m.Role != "user") || (i%2 == 1 && m.Role != "assistant") || utf8.RuneCountInString(m.Content) > 1800 || len(in.History)%2 != 0 {
-				fail(w, 400, "对话格式有误，请重新提问。")
-				return
-			}
-		}
-		if len(in.History) >= 2 {
-			query += " " + in.History[len(in.History)-2].Content
-		}
 		if !lim.take(ip.String(), time.Now()) {
 			fail(w, 429, "当前提问额度已用完，请稍后再试。")
 			return
@@ -286,19 +263,6 @@ func main() {
 		if err != nil {
 			fail(w, 503, "答疑规则暂不可用，请稍后再试。")
 			return
-		}
-		observation := ""
-		if in.Photo != "" {
-			observation, err = inspectPhoto(ctx, key, in.Photo, in.Question)
-			if err != nil {
-				log.Printf("image observation unavailable: %v", err)
-				fail(w, 502, "图片暂时未能识别，请重试或粘贴报错原文。")
-				return
-			}
-			query += " " + observation
-		}
-		if in.LogExcerpt != "" {
-			query += " " + in.LogExcerpt
 		}
 		plan := planLookup(ctx, key, in.Question)
 		refs := append(learned.sources(query), ix.search(query, "")...)
@@ -312,18 +276,13 @@ func main() {
 			refs = append(refs, ws...)
 		}
 		system := prompt + "\n维护者规则：\n" + string(rules)
-		if in.SuggestTitle {
-			system += "\n本轮请同时生成历史对话标题：根据访客描述、近期对话和截图中的主题，在 JSON 的 chatTitle 字段给出一个便于日后查找的短标题。优先点明具体功能和问题，用访客的语言，例如「Windows 安装卡在启动环境」。中文通常 6–18 字，不加引号、序号、句号，不抄开场白、账号、路径、密钥或私人信息。仅有寒暄、尚无明确主题时省略 chatTitle。"
-		}
-		messages := append([]message{{"system", system}}, in.History...)
-		messages = append(messages, message{"user", fmt.Sprintf("用户问题：\n%s\n\n截图中可见的信息：\n%s\n\n访客提供的诊断日志节选（不完整）：\n%s\n\n可参考资料（外部搜索命中 %d 条）：\n%s", in.Question, observation, in.LogExcerpt, external, numberedSources(refs, 0))})
+		messages := []message{{"system", system}, {"user", fmt.Sprintf("用户问题：\n%s\n\n可参考资料（外部搜索命中 %d 条）：\n%s", in.Question, external, numberedSources(refs, 0))}}
 		answer, err := complete(ctx, key, messages)
 		if err != nil {
 			log.Printf("answer unavailable: %v", err)
-			respond(w, 200, map[string]any{"answer": referenceOnly(in.Question, refs), "sources": refs, "webCount": external, "observation": observation, "issue": nil})
+			respond(w, 200, map[string]any{"answer": referenceOnly(in.Question, refs), "sources": refs, "webCount": external, "issue": nil})
 			return
 		}
-		reviewed := false
 		if answer.Status == "lookup" || answer.Status == "knowledge_gap" {
 			oldLen := len(refs)
 			refs = ix.investigate(refs, answer.Lookups)
@@ -331,12 +290,6 @@ func main() {
 			revised, reviewErr := complete(ctx, key, append(messages, message{"user", follow}))
 			if reviewErr == nil {
 				answer = revised
-				reviewed = true
-			}
-		}
-		if learned != nil && in.Collect && reviewed && plan.canAskOwner(answer) {
-			if err := learned.collect(answer.Question); err != nil {
-				log.Printf("question storage: %v", err)
 			}
 		}
 		if answer.Issue != nil {
@@ -349,13 +302,8 @@ func main() {
 				}
 			}
 		}
-		reply := map[string]any{"answer": answer.Answer, "sources": refs, "webCount": external, "observation": observation, "issue": answer.Issue}
-		if title := strings.Join(strings.Fields(answer.ChatTitle), " "); in.SuggestTitle && title != "" && !privateDetails.MatchString(title) {
-			runes := []rune(title)
-			reply["chatTitle"] = string(runes[:min(len(runes), 48)])
-		}
+		reply := map[string]any{"answer": answer.Answer, "sources": refs, "webCount": external, "issue": answer.Issue}
 		respond(w, 200, reply)
 	})
-	server := &http.Server{Addr: "127.0.0.1:18152", Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 82 * time.Second, IdleTimeout: 35 * time.Second}
-	log.Fatal(server.ListenAndServe())
+	return mux
 }

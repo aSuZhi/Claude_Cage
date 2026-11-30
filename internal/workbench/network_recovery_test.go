@@ -103,11 +103,12 @@ func TestMonitorLocationFailureSchedulesRecoveryButViolationDoesNot(t *testing.T
 				}
 				s.ready = true
 				s.safety.VerifiedAt = time.Now().Add(-time.Minute)
+				s.preferences.LocationIPInfoFallback = true
 				if condition == "mainland location" {
-					s.locations = map[string]Location{"8.8.8.8": {IP: "8.8.8.8", CountryCode: "CN", CheckedAt: time.Now()}}
+					s.locations = map[string]Location{"8.8.8.8": {IP: "8.8.8.8", CountryCode: "CN", routeFingerprint: cfg.Fingerprint(), CheckedAt: time.Now()}}
 				}
 				if condition == "outside country" {
-					s.locations = map[string]Location{"8.8.8.8": {IP: "8.8.8.8", CountryCode: "JP", CheckedAt: time.Now()}}
+					s.locations = map[string]Location{"8.8.8.8": {IP: "8.8.8.8", CountryCode: "JP", routeFingerprint: cfg.Fingerprint(), CheckedAt: time.Now()}}
 				}
 				if condition == "user paused" {
 					if err := s.pauseNetworkNow("user pause"); err != nil {

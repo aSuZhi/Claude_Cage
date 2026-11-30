@@ -101,15 +101,11 @@ func TestSetupPreinstall(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"--preinstall=default"}, "python,node,docker,chromium,gh,claude,opencode,codex,vibe,mcp-chrome"},
-		{[]string{"--preinstall", "--disk", "20"}, "python,node,docker,chromium,gh,claude,opencode,codex,vibe,mcp-chrome"},
+		{[]string{"--preinstall=default"}, strings.Join(defaultSoftware, ",")},
+		{[]string{"--preinstall", "--disk", "20"}, strings.Join(defaultSoftware, ",")},
 		{[]string{"--preinstall=none"}, ""},
 		{[]string{"--preinstall=all"}, strings.Join(software, ",")},
-		{[]string{"--preinstall=python, docker,claude"}, "python,docker,claude"},
-		{[]string{"--preinstall=code-opencode"}, "opencode,code-server,code-opencode"},
-		{[]string{"--preinstall=code-vibe"}, "code-server,code-vibe"},
-		// Codex needs npm: node goes in, and it is said.
-		{[]string{"--preinstall=codex"}, "node,codex"},
+		{[]string{"--preinstall=python, gh,claude"}, "python,gh,claude"},
 	} {
 		te, code, stdin := setupRun(t, c.args...)
 		if code != 0 {
@@ -118,12 +114,15 @@ func TestSetupPreinstall(t *testing.T) {
 		if got := on(exportsOf(t, stdin)); got != c.want {
 			t.Errorf("%q: %s, want %s", c.args, got, c.want)
 		}
-		if c.want == "node,codex" && !strings.Contains(te.out(), "Enabling Node.js because Codex CLI requires npm.") {
-			t.Errorf("node not said: %s", te.out())
+	}
+	for _, denied := range []string{"docker", "code-opencode", "code-vibe", "codex", "rust", "mcp-playwright", "mcp-chrome"} {
+		te, code, _ := setupRun(t, "--preinstall=default,"+denied)
+		if code != exitUsage || te.fake.CallLog() != "" {
+			t.Fatal(denied, code)
 		}
 	}
 	te, code, _ := setupRun(t, "--preinstall=Claude")
-	if code != exitUsage || !strings.Contains(te.out(), "Unknown preinstall name: Claude (names are lowercase)") {
+	if code != exitUsage || !strings.Contains(te.out(), "未核准的预装组件或软件源：Claude") {
 		t.Errorf("unknown name: %s", te.out())
 	}
 	te, code, _ = setupRun(t, "--reset")
@@ -165,48 +164,18 @@ func TestSetupWizard(t *testing.T) {
 	if got := on(exportsOf(t, stdin)); got != strings.Join(defaultSoftware, ",") {
 		t.Errorf("default: %s", got)
 	}
-	if b := te.fake.VMs[vmname.Template]; b.CPUs != 1 || b.Memory != 3<<30 || b.Disk != 10<<30 {
+	if b := te.fake.VMs[vmname.Template]; b.CPUs != 1 || b.Memory != 4<<30 || b.Disk != 10<<30 {
 		t.Errorf("default resources: %+v", b)
 	}
-	if !strings.Contains(te.out(), "  Resources: CPUs: 1, Memory: 3 GiB, Disk: 10 GiB\n") {
+	if !strings.Contains(te.out(), "  Resources: CPUs: 1, Memory: 4 GiB, Disk: 10 GiB\n") {
 		t.Errorf("resources not shown: %s", te.out())
 	}
 
-	// Each component: Claude and Codex as extensions only, whose Chrome
-	// DevTools MCP needs Node.js; code-server makes the default memory 4.
-	te, stdin = wizardRun(t,
-		"n",                   // the default set
-		"", "n", "y", "n", "", // Claude, OpenCode, Codex, Vibe, Pi
-		"y", "2", // code-server, extension only
-		"n", "y", "n", "y", "", // Docker, Chromium, gh, Chrome MCP, Playwright MCP
-		"n", "y", "", "", // Python, Ruby, Rust, Go
-		"n", "15", "", "3") // resources
-	if got := on(exportsOf(t, stdin)); got != "node,ruby,chromium,code-server,code-claude,code-codex,mcp-chrome" {
-		t.Errorf("picked: %s", got)
-	}
-	if b := te.fake.VMs[vmname.Template]; b.CPUs != 3 || b.Memory != 4<<30 || b.Disk != 15<<30 {
-		t.Errorf("resources: %+v", b)
-	}
-	if !strings.Contains(te.out(), "Node.js 24: yes (Chrome DevTools MCP uses npx)") || !strings.Contains(te.out(), "  agent-vm code\n") ||
-		strings.Contains(te.out(), "  agent-vm claude\n") {
-		t.Errorf("output: %s", te.out())
+	_, stdin = wizardRun(t, "n", "n", "y", "n", "n", "n", "y", "")
+	if got := on(exportsOf(t, stdin)); got != "node,code-server" {
+		t.Fatal(got)
 	}
 
-	// OpenCode as extension only (keeps the required OpenCode CLI)
-	te, stdin = wizardRun(t,
-		"n",                    // the default set
-		"n", "y", "n", "n", "", // Claude, OpenCode, Codex, Vibe, Pi
-		"y", "2", // code-server, extension only
-		"n", "n", "n", // Docker, Chromium, gh
-		"n", "n", "", "", "", // Python, Node, Ruby, Rust, Go
-		"", // resources
-	)
-	if got := on(exportsOf(t, stdin)); got != "opencode,code-server,code-opencode" {
-		t.Errorf("opencode extension: %s", got)
-	}
-	if !strings.Contains(te.out(), "OpenCode's extension needs its command line: it stays installed.") {
-		t.Errorf("note not shown: %s", te.out())
-	}
 }
 
 // code-server makes the default memory 4, but --memory wins. No terminal:
@@ -218,7 +187,7 @@ func TestSetupWizardMemory(t *testing.T) {
 	if te.setupBase([]string{"setup", "--memory", "2"}) != 0 {
 		t.Fatal(te.out())
 	}
-	if b := te.fake.VMs[vmname.Template]; b.Memory != 2<<30 || !strings.Contains(te.out(), "code-server (VS Code") {
+	if b := te.fake.VMs[vmname.Template]; b.Memory != 2<<30 || !strings.Contains(te.out(), "code-server") {
 		t.Errorf("--memory with code-server: %+v %s", b, te.out())
 	}
 

@@ -11,30 +11,11 @@ case "$(dpkg --print-architecture)" in arm64|amd64) ;; *) echo 'Unsupported desk
 temporary=$(mktemp -d)
 trap 'rm -rf "$temporary"' EXIT
 
-one_primary() {
-  local input=$1 pin=$2
-  gpg --no-options --batch --homedir "$temporary/gnupg" --with-colons --fingerprint --show-keys "$input" |
-    awk -F: -v pin="$pin" '
-      $1 == "pub" { count++; primary=1; next }
-      $1 == "sub" { primary=0; next }
-      primary && $1 == "fpr" { fingerprint=$10; primary=0 }
-      END { exit !(count == 1 && fingerprint == pin) }'
-}
-
-verify_desktop_key() {
-  local raw=$1 pin=$2 output=$3
-  (umask 077; mkdir -p "$temporary/gnupg") || return 1
-  one_primary "$raw" "$pin" || return 1
-  gpg --no-options --batch --homedir "$temporary/gnupg" --import "$raw" || return 1
-  gpg --no-options --batch --homedir "$temporary/gnupg" --armor --export "$pin" >"$output" || return 1
-  test -s "$output" && one_primary "$output" "$pin"
-}
-
 refresh_desktop_key() (
   set -euo pipefail
   local target=/usr/share/keyrings/claude-desktop-archive-keyring.asc
   cage_curl_download "$temporary/key.asc" --proto '=https' --proto-redir '=https' -fSL --connect-timeout 15 https://downloads.claude.ai/claude-desktop/key.asc -o "$temporary/key.asc"
-  verify_desktop_key "$temporary/key.asc" 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE "$temporary/verified.asc" || {
+  verify_repository_key "$temporary/key.asc" 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE "$temporary/verified.asc" asc || {
     echo 'Anthropic repository must contain exactly the approved primary key.' >&2
     exit 1
   }

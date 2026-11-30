@@ -13,7 +13,8 @@ const (
 
 	relayGroupPrefix      = "CAGE-RELAY-"
 	MaxRelayGroupNodes    = 300
-	relayProbeURL         = "https://www.gstatic.com/generate_204"
+	ExitProbeURL          = "https://ipv4.icanhazip.com/"
+	relayProbeURL         = ExitProbeURL
 	relayProbeIntervalSec = 180
 	relayProbeTimeoutMs   = 5000
 	relayURLTestTolerance = 50
@@ -122,6 +123,9 @@ func (s Store) resolveRoute(blocked map[string]string, minRelayNodes int) ([]Res
 		}
 		return out, nil
 	}
+	if blocked[s.Selected] == ErrNodeTLS.Error() {
+		return nil, ErrNodeTLS
+	}
 	if _, ok := s.Find(s.Selected); !ok {
 		return nil, errors.New("请先选择有效的最终出口")
 	}
@@ -183,6 +187,9 @@ func (s Store) resolveRoute(blocked map[string]string, minRelayNodes int) ([]Res
 				return nil, errors.New("自动切换中转组引用的来源已被移除，请重新选择；原配置已保留")
 			}
 			for _, n := range src.Nodes {
+				if blocked[n.ID] == ErrNodeTLS.Error() {
+					return nil, ErrNodeTLS
+				}
 				if blocked[n.ID] != "" || fixedNodes[n.ID] {
 					continue
 				}
@@ -455,7 +462,7 @@ func (s *Store) refreshRouteHopsForSource(sourceIndex int, updated Source) ([]Ro
 	trial.Sources[sourceIndex] = updated
 	trial.RouteHops = nextHops
 	if _, err := trial.resolveRoute(trial.BlockedNodes(), 1); err != nil {
-		if errors.Is(err, ErrLocalProxyNode) {
+		if IsRetiredRoute(err) {
 			return nil, 0, err
 		}
 		return nil, 0, &RouteRemovedError{"订阅更新后当前自动切换中转组无可用节点；原配置已保留，请先调整代理链再更新"}
