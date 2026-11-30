@@ -107,10 +107,11 @@ func TestDesktopCodexRPCUsesSharedControlSession(t *testing.T) {
 	}
 	s := testServer(t)
 	home, _ := filepath.EvalSymlinks(t.TempDir())
+	fixtureServer := fixtureChannelServer(t, home)
 	var starts atomic.Int32
 	command := func(ctx context.Context) *exec.Cmd {
 		starts.Add(1)
-		cmd := exec.CommandContext(ctx, "python3", "-I", "-u", "-c", guestSessionServer)
+		cmd := exec.CommandContext(ctx, "python3", "-I", "-u", "-c", fixtureServer)
 		cmd.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin", "LANG=C.UTF-8"}
 		return cmd
 	}
@@ -125,7 +126,7 @@ func TestDesktopCodexRPCUsesSharedControlSession(t *testing.T) {
 	if err := s.desktopCodexRPC(ctx, "install", nil, nil); err != nil {
 		t.Fatalf("install: %v", err)
 	}
-	installed, err := os.ReadFile(filepath.Join(home, ".local/share/project-collaboration/connector.py"))
+	installed, err := os.ReadFile(filepath.Join(home, "lib", "cage-cli-channel", "desktop-codex.py"))
 	if err != nil || string(installed) != desktopCodexHelper {
 		t.Fatalf("connector not installed intact in the guest home: %v", err)
 	}

@@ -3,6 +3,7 @@ package clipboardfiles
 import (
 	"os"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -39,5 +40,34 @@ func TestCacheReleaseRetriesAfterExternalWindowsReaderCloses(t *testing.T) {
 	}
 	if _, err := os.Stat(selection.Paths[0]); !os.IsNotExist(err) {
 		t.Fatal("released cache remained")
+	}
+}
+
+func TestReceiptPublishWaitsForWindowsReader(t *testing.T) {
+	store, selection := cacheFixture(t)
+	path, err := store.recordPath(selection.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	done := make(chan error, 1)
+	go func() { done <- store.Publish(selection.ID) }()
+	select {
+	case err := <-done:
+		t.Fatalf("receipt replaced while its name was locked: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if records, err := store.List(); err != nil || len(records) != 1 || records[0].ID != selection.ID {
+		t.Fatal("receipt not published", err)
 	}
 }

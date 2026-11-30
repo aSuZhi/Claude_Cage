@@ -4,7 +4,6 @@ import json
 import os
 from pathlib import Path
 import runpy
-import shutil
 import socket
 import socketserver
 import subprocess
@@ -55,15 +54,24 @@ def register(config, cwd, grant):
     args = ["-I", str(Path(__file__).resolve()), "serve", grant]
     spec = {"type": "stdio", "command": sys.executable, "args": args}
     entry = local_entry(config, cwd)
+    legacy = ["-I", str(ROOT / "connector.py"), "serve", grant]
     if entry is not None:
-        # A name collision belongs to the user. The installed adapter path is
-        # stable across upgrades so ordinary updates do not replace settings.
-        return isinstance(entry, dict) and entry.get("command") == sys.executable and entry.get("args") == args
-    cli = shutil.which("claude") or str(Path.home() / ".local/bin/claude")
-    env = {**os.environ, "CLAUDE_CONFIG_DIR": str(config)}
-    result = subprocess.run([cli, "mcp", "add-json", "--scope", "local", NAME, json.dumps(spec)],
-                            cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, timeout=8)
+        if not isinstance(entry, dict) or entry.get("command") != sys.executable:
+            return False
+        if entry.get("args") == args:
+            return True
+        if entry.get("args") != legacy:
+            return False
+    runtime = runpy.run_path("/usr/local/bin/client_runtime.py")
+    cli = runtime["trusted_cli"]({})
+    env = runtime["environment"]({**os.environ, "CLAUDE_CONFIG_DIR": str(config)}, managed=True)
+    def mcp(*arguments):
+        return subprocess.run([cli, "--setting-sources", "", "--settings", '{"disableAllHooks":true}', "mcp", *arguments],
+                              cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=8)
+    if entry is not None and mcp("remove", "--scope", "local", NAME).returncode:
+        return False
+    result = mcp("add-json", "--scope", "local", NAME, json.dumps(spec))
     return result.returncode == 0
 
 

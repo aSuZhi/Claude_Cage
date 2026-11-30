@@ -110,6 +110,10 @@ func guestLoginFixture(t *testing.T, s *Server, serve func(user, command string,
 						break
 					}
 					for request := range requests {
+						if request.Type == "pty-req" {
+							request.Reply(true, nil)
+							continue
+						}
 						if request.Type != "exec" {
 							request.Reply(false, nil)
 							continue

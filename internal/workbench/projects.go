@@ -256,7 +256,7 @@ func (s *Server) ensureProjectShare(path string) (returned error) {
 	cache := s.preferences.ProjectFileCache
 	s.mu.Unlock()
 	script := "exec sshfs " + shellescape.Quote(":"+filepath.ToSlash(path)) + " " + quoted + " -o " + projectShareOptions(owner, cache)
-	cmd := s.sshCommand(s.lifetimeContext(), "-T", s.sshTarget(), "--", script)
+	cmd := s.link().Command(s.lifetimeContext(), script)
 	share, err := startProjectTransport(cmd, path, owner)
 	if err != nil {
 		return err

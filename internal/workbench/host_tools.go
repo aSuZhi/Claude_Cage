@@ -279,6 +279,13 @@ func (s *Server) startHostTools(serving bool) error {
 	}()
 	configure, finish := context.WithTimeout(ctx, 15*time.Second)
 	defer finish()
+	if s.accountDesktopsSupported() {
+		_, err = s.guest(configure, "until test -S "+hostToolsSocket+"; do sleep 0.1; done; test ! -L "+hostToolsSocket+" && test \"$(stat -c %G "+hostToolsSocket+")\" = cage-relay && chmod 0660 "+hostToolsSocket)
+		if err != nil {
+			tools.close()
+			return err
+		}
+	}
 	if err = writeHostToolsConfig(configure, s.link(), token, "add"); err != nil {
 		tools.close()
 		return err
@@ -302,12 +309,12 @@ case "$(cat "/proc/$pid/comm" 2>/dev/null)" in sshd*) kill "$pid" || : ;; esac
 func (s *Server) prepareHostToolsForward(ctx context.Context) error {
 	release, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	cmd := s.sshCommand(release, "-T", s.sshTarget(), "--", "exec /bin/sh")
+	cmd := s.link().Command(release, "exec /bin/sh")
 	script := fmt.Sprintf(hostToolsReleaseScript, hostToolsPort)
 	if s.accountDesktopsSupported() {
 		// sshd can leave its pathname socket behind when the session ends.
 		script += `set -e
-sudo -n install -d -m 0700 -o "$(id -u)" ` + hostToolsSocketDir + `
+sudo -n install -d -m 2710 -o "$(id -u)" -g cage-relay ` + hostToolsSocketDir + `
 if test -S ` + hostToolsSocket + `; then rm -- ` + hostToolsSocket + `; fi
 `
 	}
@@ -661,7 +668,7 @@ func writeHostToolsConfig(ctx context.Context, guest Guest, token, action string
 		return err
 	}
 	// Repeated every minute for profiles created meanwhile.
-	_, stderr, err := guest.QuickInput(ctx, "exec python3 - computer "+action, []byte(hostToolsConfigInput(entry)), 64<<10)
+	_, stderr, err := guest.QuickInput(ctx, "exec /usr/bin/python3 -I - computer "+action, []byte(hostToolsConfigInput(entry)), 64<<10)
 	if err != nil && strings.TrimSpace(stderr) != "" {
 		return fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr))
 	}

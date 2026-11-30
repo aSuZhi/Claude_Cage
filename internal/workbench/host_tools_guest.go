@@ -295,9 +295,9 @@ func (s *Server) guestPluginCommand(ctx context.Context, manifest hostbridge.Man
 	folder := guestPluginRoot + "/" + guestPluginFolder(manifest.Name)
 	prepare, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	current, _ := s.sshCommand(prepare, "-T", s.sshTarget(), "--", "cat "+shellQuote(folder+"/.digest")+" 2>/dev/null").Output()
+	current, _ := s.link().Command(prepare, "cat "+shellQuote(folder+"/.digest")+" 2>/dev/null").Output()
 	if strings.TrimSpace(string(current)) != digest {
-		sync := s.sshCommand(prepare, "-T", s.sshTarget(), "--", "sh -c "+shellQuote(guestPluginSyncScript)+" sh "+shellQuote(folder)+" "+shellQuote(digest))
+		sync := s.link().Command(prepare, "sh -c "+shellQuote(guestPluginSyncScript)+" sh "+shellQuote(folder)+" "+shellQuote(digest))
 		sync.Stdin = bytes.NewReader(archive)
 		if output, err := sync.CombinedOutput(); err != nil {
 			return nil, fmt.Errorf("copying the plugin: %w: %s", err, strings.TrimSpace(string(output)))
@@ -305,7 +305,7 @@ func (s *Server) guestPluginCommand(ctx context.Context, manifest hostbridge.Man
 	}
 	settings := "0"
 	if len(env) > 0 {
-		write := s.sshCommand(prepare, "-T", s.sshTarget(), "--", "sh -c "+shellQuote(guestPluginSettingsScript)+" sh "+shellQuote(folder))
+		write := s.link().Command(prepare, "sh -c "+shellQuote(guestPluginSettingsScript)+" sh "+shellQuote(folder))
 		// Values travel on standard input, never on a command line.
 		write.Stdin = strings.NewReader(guestPluginSettingsFile(env))
 		if output, err := write.CombinedOutput(); err != nil {
@@ -319,5 +319,5 @@ func (s *Server) guestPluginCommand(ctx context.Context, manifest hostbridge.Man
 	}
 	// Not tied to ctx, which ends with the call that starts the program: the
 	// plugin's own Close ends it.
-	return s.sshCommand(s.lifetimeContext(), "-T", s.sshTarget(), "--", line), nil
+	return s.link().Command(s.lifetimeContext(), line), nil
 }

@@ -6,10 +6,12 @@ package sshutil
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -20,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/coreos/go-semver/semver"
@@ -273,11 +276,42 @@ type PubKey struct {
 	Content  string
 }
 
+// Reject devices and pipes before reading. O_NONBLOCK also covers a FIFO
+// swapped into the pathname between Lstat and OpenFile on Unix.
+func readKeyFile(path string) ([]byte, error) {
+	const limit = 64 << 10
+	before, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !before.Mode().IsRegular() || before.Size() > limit {
+		return nil, fmt.Errorf("invalid identity file %q", path)
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > limit || !os.SameFile(before, info) {
+		return nil, fmt.Errorf("identity file changed: %q", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || len(data) > limit {
+		clear(data)
+		return nil, fmt.Errorf("failed to read bounded identity file %q", path)
+	}
+	return data, nil
+}
+
 func readPublicKey(f string) (PubKey, error) {
 	entry := PubKey{
 		Filename: f,
 	}
-	content, err := os.ReadFile(f)
+	content, err := readKeyFile(f)
 	if err == nil {
 		entry.Content = strings.TrimSpace(string(content))
 	} else {
@@ -338,24 +372,32 @@ func DefaultPubKeys(ctx context.Context, loadDotSSH bool) ([]PubKey, error) {
 		if err != nil || len(options) != 0 || len(rest) != 0 || strings.ContainsAny(entry.Content, "\r\n") {
 			return fmt.Errorf("invalid public key %q; existing private key preserved", public)
 		}
-		raw, err := os.ReadFile(private)
+		raw, err := readKeyFile(private)
 		if err != nil {
 			return err
 		}
 		defer clear(raw)
 		signer, err := ssh.ParsePrivateKey(raw)
-		var encrypted *ssh.PassphraseMissingError
-		var paired ssh.PublicKey
-		switch {
-		case err == nil:
-			paired = signer.PublicKey()
-		case errors.As(err, &encrypted):
-			paired = encrypted.PublicKey
-		default:
+		if err != nil {
+			var encrypted *ssh.PassphraseMissingError
+			if errors.As(err, &encrypted) {
+				return fmt.Errorf("passphrase-protected identity %q cannot be used for unattended SSH: %w", private, err)
+			}
 			return fmt.Errorf("invalid private key %q: %w", private, err)
 		}
-		if paired == nil || !bytes.Equal(key.Marshal(), paired.Marshal()) {
+		if !bytes.Equal(key.Marshal(), signer.PublicKey().Marshal()) {
 			return fmt.Errorf("public key %q does not match existing private key", public)
+		}
+		challenge := make([]byte, 32)
+		if _, err := rand.Read(challenge); err != nil {
+			return err
+		}
+		signature, err := signer.Sign(rand.Reader, challenge)
+		if err != nil {
+			return fmt.Errorf("cannot sign with identity %q: %w", private, err)
+		}
+		if err := key.Verify(challenge, signature); err != nil {
+			return fmt.Errorf("identity signature verification failed for %q: %w", public, err)
 		}
 		return nil
 	})
@@ -381,7 +423,17 @@ func DefaultPubKeys(ctx context.Context, loadDotSSH bool) ([]PubKey, error) {
 		if !strings.HasSuffix(f, ".pub") {
 			panic(fmt.Errorf("unexpected ssh public key filename %#q", f))
 		}
-		entry, err := readPublicKey(f)
+		// Optional user keys may be links. The primary identity above must
+		// consist of regular files in the locked configuration directory.
+		target, err := filepath.EvalSymlinks(f)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		entry, err := readPublicKey(target)
+		entry.Filename = f
 		if err == nil {
 			if !detectValidPublicKey(entry.Content) {
 				logrus.Warnf("public key %#q doesn't seem to be in ssh format", entry.Filename)

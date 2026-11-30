@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/subtle"
-	_ "embed"
 	"errors"
 	"fmt"
 	"io"
@@ -22,12 +21,6 @@ import (
 	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
 	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 )
-
-//go:embed account-network.sh
-var setupAccountNetwork string
-
-//go:embed account-relay.py
-var accountRelay string
 
 type accountNetworkLink struct {
 	pid    int
@@ -274,10 +267,9 @@ func (s *Server) ensureAccountNetwork(ctx context.Context, id, node string) erro
 			}
 		}
 	}
-	ns := "net-" + id
-	remote := "/tmp/socket-" + randomToken()[:24]
+	nonce := randomToken()[:24]
 	forwardTarget := target
-	relayFlags := ""
+	auth := "plain"
 	var bridge *accountNetworkBridge
 	if runtime.GOOS == "windows" {
 		bridge, err = startAccountNetworkBridge(target)
@@ -289,13 +281,10 @@ func (s *Server) ensureAccountNetwork(ctx context.Context, id, node string) erro
 			}
 		}
 		forwardTarget = bridge.addr()
-		relayFlags = " --stdin-auth"
+		auth = "bearer"
 	}
-	relayArgs := remote + " /run/account-routes/" + id + "/browser.sock " + hostToolsSocket + " " + strconv.Itoa(hostToolsPort) + relayFlags
-	cmdline := "set -eu; sudo /bin/bash -c " + shellescape.Quote(setupAccountNetwork) + " -- " + id +
-		"; exec sudo ip netns exec " + ns + " setpriv --reuid=\"$(id -u)\" --regid=\"$(id -g)\" --init-groups python3 -I -c " + shellescape.Quote(accountRelay) + " " + relayArgs
 	life, cancel := context.WithCancel(s.lifetimeContext())
-	cmd := s.sshCommandWithForwarding(life, "-T", "-o", "ExitOnForwardFailure=yes", "-R", remote+":"+forwardTarget, s.sshTarget(), "--", "/bin/bash -c "+shellescape.Quote(cmdline))
+	cmd := s.link().accountRelayCommand(life, id, nonce, forwardTarget, auth)
 	stderr := &limitedBuffer{max: 2048}
 	cmd.Stderr = stderr
 	in, err := cmd.StdinPipe()

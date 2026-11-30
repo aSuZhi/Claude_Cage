@@ -2,7 +2,9 @@ package cage
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
+	"reflect"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/host"
 )
@@ -15,9 +17,37 @@ type ConfigUpdate struct {
 	before, after []byte
 }
 
+// ProxyConfigBaseline captures the exact main file before changing a node
+// generation, including an old reference that only LoadForProxyRepair can read.
+type ProxyConfigBaseline struct {
+	path     string
+	previous Config
+	digest   [32]byte
+}
+
+func CaptureProxyConfig(path string, previous Config) (ProxyConfigBaseline, error) {
+	var digest [32]byte
+	effective, err := loadConfigFile(path, true, &digest)
+	if err != nil {
+		return ProxyConfigBaseline{}, err
+	}
+	if !reflect.DeepEqual(effective, previous) {
+		return ProxyConfigBaseline{}, host.ErrStoreChanged
+	}
+	return ProxyConfigBaseline{path: path, previous: previous, digest: digest}, nil
+}
+
+func (b ProxyConfigBaseline) Save(next Config) (ConfigUpdate, error) {
+	return saveConfigIfCurrent(b.path, b.previous, next, &b.digest)
+}
+
 // SaveConfigIfCurrent compares only the fields stored in config.json. DNS
 // sidecars, guest identity and workbench preferences have their own owners.
-func SaveConfigIfCurrent(path string, previous, next Config) (update ConfigUpdate, err error) {
+func SaveConfigIfCurrent(path string, previous, next Config) (ConfigUpdate, error) {
+	return saveConfigIfCurrent(path, previous, next, nil)
+}
+
+func saveConfigIfCurrent(path string, previous, next Config, digest *[32]byte) (update ConfigUpdate, err error) {
 	old, err := previous.ForStorage()
 	if err != nil {
 		return update, err
@@ -38,7 +68,7 @@ func SaveConfigIfCurrent(path string, previous, next Config) (update ConfigUpdat
 			return err
 		}
 		current.ExitPolicy = current.ExitPolicy.Normalized()
-		if current != old {
+		if digest != nil && sha256.Sum256(before) != *digest || digest == nil && current != old {
 			return host.ErrStoreChanged
 		}
 		if err := checkConfigReference(path, next, disk); err != nil {
@@ -49,8 +79,22 @@ func SaveConfigIfCurrent(path string, previous, next Config) (update ConfigUpdat
 			return err
 		}
 		after = append(after, '\n')
-		update = ConfigUpdate{path: path, previous: previous, before: before, after: after}
-		return replaceConfigBytes(path, disk, after)
+		if currentDisk, err := current.ForStorage(); err != nil {
+			return err
+		} else if current.ProxyURL != currentDisk.ProxyURL {
+			// An unresolved legacy plaintext endpoint is never republished.
+			clear(before)
+			before, err = json.MarshalIndent(old, "", "  ")
+			if err != nil {
+				return err
+			}
+			before = append(before, '\n')
+		}
+		replaced, err := replaceConfigBytesWithResult(path, disk, after)
+		if replaced {
+			update = ConfigUpdate{path: path, previous: previous, before: before, after: after}
+		}
+		return err
 	})
 	return update, err
 }
@@ -79,6 +123,10 @@ func (u ConfigUpdate) Restore() error {
 		if err := checkConfigReference(u.path, u.previous, disk); err != nil {
 			return err
 		}
-		return replaceConfigBytes(u.path, disk, u.before)
+		original, err := decodeConfig(u.before)
+		if err != nil {
+			return err
+		}
+		return replaceConfigBytes(u.path, original, u.before)
 	})
 }

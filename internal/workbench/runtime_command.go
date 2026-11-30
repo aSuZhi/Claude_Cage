@@ -19,12 +19,28 @@ func RunEnvironmentCommand(ctx context.Context, configPath string, args []string
 // environment. The command does not run when it cannot cd there.
 func RunEnvironmentCommandIn(ctx context.Context, configPath, workdir string, args []string, stdin io.Reader, stdout, stderr io.Writer, interactive bool) error {
 	s := &Server{profile: filepath.Dir(configPath), configPath: configPath}
-	command := "cd -- " + shellescape.Quote(workdir) + " && exec " + shellescape.QuoteCommand(args)
 	terminal := "-T"
 	if interactive {
 		terminal = "-tt"
 	}
-	cmd := s.sshCommand(ctx, terminal, s.sshTarget(), "--", "exec /bin/bash -lc "+shellescape.Quote(command))
+	if len(args) > 0 {
+		switch args[0] {
+		case "claude", "/usr/local/bin/claude":
+			args = append([]string{"/usr/bin/python3", "-I", "/usr/local/bin/client_runtime.py", "--official-cli"}, args[1:]...)
+		case "cage-claude-account", "/usr/local/bin/cage-claude-account":
+			args = append([]string{"/usr/bin/python3", "-I", "/usr/local/bin/cage-claude-account", "--controlled-v2"}, args[1:]...)
+		}
+	}
+	command := "cd -- " + shellescape.Quote(workdir) + " && exec " + shellescape.QuoteCommand(args)
+	cmd := s.link().controlCommand(ctx, terminal, command)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
+	return cmd.Run()
+}
+
+// RunEnvironmentShell is the interactive work-user login, with its own startup files.
+func RunEnvironmentShell(ctx context.Context, configPath string, stdin io.Reader, stdout, stderr io.Writer) error {
+	s := &Server{profile: filepath.Dir(configPath), configPath: configPath}
+	cmd := s.link().terminalCommand(ctx, false, shellTerminalScript(guestPath(s.environmentDir())))
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
 	return cmd.Run()
 }

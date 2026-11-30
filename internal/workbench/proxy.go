@@ -610,10 +610,11 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 	if cfg.ProxyRevision != "" && cfg.ProxyRevision == p.Revision && cfg.ProxyURL == p.Endpoint() {
 		if p.Selected == "" {
 			return managedproxy.WithRuntimeTransaction(s.profile, func(tx managedproxy.RuntimeTransaction) error {
-				if err := tx.Save(&p); err != nil {
+				published, err := tx.Publish(&p)
+				if !published {
 					return err
 				}
-				return errors.Join(s.closeProxyGate("当前节点已被移除，请选择新节点"), tx.Stop())
+				return errors.Join(err, s.closeProxyGate("当前节点已被移除，请选择新节点"), tx.Stop())
 			})
 		}
 		if err = s.applyProxy(p, cfg, resumeVersion, false); err != nil {
@@ -677,23 +678,26 @@ func (s *Server) applyProxy(p managedproxy.Store, old cage.Config, resumeVersion
 		if err != nil {
 			return err
 		}
+		baseline, err := cage.CaptureProxyConfig(s.configPath, old)
+		if err != nil {
+			return err
+		}
 		p.Revision = managedproxy.NewRuntimeRevision()
 		cfg := old
 		cfg.ExitPolicy = selectProxyExitPolicy(&p, previous, old.ExitPolicy, selectExit)
-		if err = tx.Save(&p); err != nil {
+		published, err := tx.Publish(&p)
+		if !published {
 			return err
 		}
-		configAttempted := false
+		var update cage.ConfigUpdate
 		defer func() {
-			if err == nil {
-				return
-			}
-			if restoreErr := tx.Restore(p, previous); restoreErr != nil {
-				err = errors.Join(err, restoreErr)
-			} else if configAttempted {
-				err = errors.Join(err, writePrivate(s.configPath, old))
+			if err != nil {
+				err = tx.Rollback(err, p, previous, update.Restore)
 			}
 		}()
+		if err != nil {
+			return err
+		}
 		// Only the winning CAS can now revoke the gate or retire this generation.
 		restartVM = s.vmRunning() && old.ProxyURL != p.Endpoint()
 		if err = s.closeProxyGate("代理节点切换中，旧连接及检测授权已关闭"); err != nil {
@@ -706,8 +710,7 @@ func (s *Server) applyProxy(p managedproxy.Store, old cage.Config, resumeVersion
 		}
 		s.setMessage("正在应用内置代理节点…")
 		cfg.ProxyURL, cfg.ProxyRevision = p.Endpoint(), p.Revision
-		configAttempted = true
-		if err = writePrivate(s.configPath, cfg); err != nil {
+		if update, err = baseline.Save(cfg); err != nil {
 			return err
 		}
 		if err = tx.Stop(); err != nil {

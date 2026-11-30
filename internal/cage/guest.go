@@ -36,20 +36,38 @@ var claudeAccountHelper string
 //go:embed client_runtime.py
 var ClientRuntimeHelper string
 
+// All arguments are compiled-in system paths and embedded source. Stage on
+// the destination filesystem so an old symlink is replaced, never followed.
+func guestCLIFile(path, mode, marker, content string) string {
+	return "/usr/bin/sudo -n /bin/sh -se <<'CAGE_PUBLISH_CLI'\n" + `set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+path=` + shellescape.Quote(path) + `
+dir=${path%/*}
+for parent in /usr /usr/local /usr/local/lib /usr/local/bin; do
+  test "$(find "$parent" -maxdepth 0 -type d -uid 0 ! -perm /022 -print)" = "$parent"
+done
+if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then install -d -o root -g root -m 0755 "$dir"; fi
+test "$(find "$dir" -maxdepth 0 -type d -uid 0 ! -perm /022 -print)" = "$dir"
+stage=$(mktemp "$dir/.cli-XXXXXXXX")
+trap 'rm -f "$stage"' EXIT
+` + "cat > \"$stage\" <<'" + marker + "'\n" + content + "\n" + marker + "\nchmod " + mode + " \"$stage\"\nmv -fT \"$stage\" \"$path\"\nCAGE_PUBLISH_CLI\n"
+}
+
 func clientRuntimeScript() string {
-	return "sudo tee /usr/local/bin/client_runtime.py >/dev/null <<'CLIENT_RUNTIME'\n" + ClientRuntimeHelper + "\nCLIENT_RUNTIME\nsudo chmod 0644 /usr/local/bin/client_runtime.py\n"
+	return guestCLIFile("/usr/local/bin/client_runtime.py", "0444", "CLIENT_RUNTIME", ClientRuntimeHelper)
 }
 
 func claudeAccountScript() string {
 	return clientRuntimeScript() +
-		"sudo tee /usr/local/bin/cage-claude-account >/dev/null <<'CAGE_CLAUDE_ACCOUNT'\n" + claudeAccountHelper + "\nCAGE_CLAUDE_ACCOUNT\nsudo chmod 0755 /usr/local/bin/cage-claude-account\n" +
-		`sudo install -d -m 0755 /usr/local/lib/cage-claude-bin
-sudo tee /usr/local/lib/cage-claude-bin/claude >/dev/null <<'CAGE_CLAUDE_SHIM'
-#!/bin/sh
-exec /usr/local/bin/cage-claude-account run "$CAGE_CLAUDE_ACCOUNT_ID" "$@"
-CAGE_CLAUDE_SHIM
-sudo chmod 0755 /usr/local/lib/cage-claude-bin/claude
-`
+		guestCLIFile("/usr/local/bin/cage-claude-account", "0555", "CAGE_CLAUDE_ACCOUNT", claudeAccountHelper) +
+		guestCLIFile("/usr/local/lib/terminal-tools/xdg-open", "0555", "CAGE_FIXED_OPENER", `#!/bin/sh
+if [ "$(/usr/bin/uname -s)" = Darwin ]; then exec /usr/bin/python3 -I /usr/local/libexec/cage-cli/bin/cage-open "$@"; fi
+exec /usr/bin/python3 -I /usr/local/bin/client_runtime.py --account-browser "$@"`) +
+		guestCLIFile("/usr/local/lib/terminal-tools/statusline", "0555", "CAGE_FIXED_STATUS", `#!/bin/sh
+if [ "$(/usr/bin/uname -s)" = Darwin ]; then exec /usr/bin/python3 -I /usr/local/libexec/cage-cli/bin/cage-claude-account --controlled-v2 statusline "$@"; fi
+exec /usr/bin/python3 -I /usr/local/bin/cage-claude-account --controlled-v2 statusline "$@"`) +
+		guestCLIFile("/usr/local/lib/cage-claude-bin/claude", "0555", "CAGE_CLAUDE_SHIM", `#!/bin/sh
+exec /usr/bin/python3 -I /usr/local/bin/cage-claude-account --controlled-v2 run "$CAGE_CLAUDE_ACCOUNT_ID" "$@"`)
 }
 
 //go:embed guest-audio.sh
@@ -241,11 +259,20 @@ var editorTheme string
 //go:embed guest-theme.py
 var GuestThemeScript string
 
+//go:embed guest-control.sh
+var guestControlSetup string
+
+//go:embed account-network.sh
+var accountNetworkSetup string
+
+//go:embed account-relay.py
+var accountRelayProgram string
+
 // GuestControlSetup is installed through a root-owned boot channel before
 // any SSH control request, including on older persistent guests.
-//
-//go:embed guest-control.sh
-var GuestControlSetup string
+var GuestControlSetup = guestControlSetup + "\ncat > \"$stage/account-network.sh\" <<'CAGE_ACCOUNT_NETWORK'\n" + accountNetworkSetup + "\nCAGE_ACCOUNT_NETWORK\n" +
+	"cat > \"$stage/account-relay.py\" <<'CAGE_ACCOUNT_RELAY'\n" + accountRelayProgram + "\nCAGE_ACCOUNT_RELAY\n" +
+	"for file in account-network.sh account-relay.py; do chmod 0444 \"$stage/$file\"; mv -fT \"$stage/$file\" \"$base/$file\"; done\n"
 
 //go:embed guest-start.sh
 var guestStart string

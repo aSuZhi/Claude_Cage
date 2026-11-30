@@ -136,7 +136,7 @@ func containerOperation(configPath string, args []string, cfg cage.Config, keepP
 	case "login":
 		return true, workbench.RunEnvironmentCommand(ctx, configPath, []string{"claude", "auth", "login"}, os.Stdin, os.Stdout, os.Stderr, true)
 	case "shell":
-		return true, workbench.RunEnvironmentCommand(ctx, configPath, []string{"/bin/bash", "-l"}, os.Stdin, os.Stdout, os.Stderr, true)
+		return true, workbench.RunEnvironmentShell(ctx, configPath, os.Stdin, os.Stdout, os.Stderr)
 	case "claude":
 		return true, workbench.RunEnvironmentCommand(ctx, configPath, append([]string{"claude"}, args[1:]...), os.Stdin, os.Stdout, os.Stderr, true)
 	case "run":

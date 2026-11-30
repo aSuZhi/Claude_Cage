@@ -379,15 +379,17 @@ func (s *Server) hostCLIStart(ctx context.Context, c *hostCLIConn, in hostCLIReq
 	if err != nil {
 		return nil, err
 	}
+	if len(prefix) == 1 {
+		prefix = []string{"/usr/bin/python3", "-I", "/usr/local/bin/client_runtime.py", "--official-cli"}
+	} else {
+		prefix = []string{"/usr/bin/env", prefix[1], "/usr/bin/python3", "-I", prefix[2], "--controlled-v2", prefix[3], prefix[4]}
+	}
 	script := "exec " + shellescape.QuoteCommand(append(prefix, args...))
 	if cwd == "" {
 		script = "cd \"$HOME\" && " + script
 	} else {
 		script = "cd -- " + shellescape.Quote(cwd) + " && " + script
 	}
-	// Only the actual program writes stdout; login-shell startup messages
-	// must never corrupt a JSON document or a stream of JSON events.
-	script = "exec 3>&1 1>&2; exec /bin/bash -lc " + shellescape.Quote("exec 1>&3 3>&-; "+script)
 	if !in.TTY {
 		// The SSH connection owns the command, even after Claude has received
 		// its stdin EOF. Losing the client or locking Cage ends the guest task.
@@ -409,7 +411,7 @@ func (s *Server) hostCLIStart(ctx context.Context, c *hostCLIConn, in hostCLIReq
 	s.registerCLIUse(use)
 	// Check the account epoch atomically with publication. No server or
 	// account-scheduler mutex is acquired while holding the account mutex.
-	p.cmd = s.sshCommand(run, flag, s.sshTarget(), "--", script)
+	p.cmd = s.link().controlCommand(run, flag, script)
 	s.account.mu.Lock()
 	if !s.mobileAuthorized(ctx) {
 		err = errMobileLocked

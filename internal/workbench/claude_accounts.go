@@ -509,7 +509,7 @@ func (s *Server) readClaudeGuestQuotas(ctx context.Context, ids []string) (map[s
 	// server-controlled deadline; keep completed chunks when a later one fails.
 	readings := make(map[string]claudeGuestQuota)
 	for chunk := range slices.Chunk(ids, 96) {
-		data, err := s.guest(ctx, "exec /usr/local/bin/cage-claude-account quotas "+strings.Join(chunk, " "))
+		data, err := s.guest(ctx, "exec /usr/bin/python3 -I /usr/local/bin/cage-claude-account --controlled-v2 quotas "+strings.Join(chunk, " "))
 		if err != nil {
 			return readings, err
 		}

@@ -246,7 +246,7 @@ func (s *Server) guestImage(ctx context.Context, target string, data []byte) (ma
 	if err != nil {
 		return nil, err
 	}
-	cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", script)
+	cmd := s.link().Command(ctx, script)
 	cmd.Stdin = bytes.NewReader(data)
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {

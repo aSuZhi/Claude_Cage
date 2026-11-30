@@ -73,14 +73,17 @@ done
 // against the same host-provided key in the existing root-owned SSH file.
 const authorizeContainerSSH = `
 test -d /home/cage
-sed -i "s/^AllowUsers .*/AllowUsers $work cage-control/" /etc/ssh/sshd_config.d/10-cage.conf
-grep -Fxq "AllowUsers $work cage-control" /etc/ssh/sshd_config.d/10-cage.conf
+sed -i "s/^AllowUsers .*/AllowUsers $work cage-control cage-relay cage-maint/" /etc/ssh/sshd_config.d/10-cage.conf
+grep -Fxq "AllowUsers $work cage-control cage-relay cage-maint" /etc/ssh/sshd_config.d/10-cage.conf
 umask 077
-cat > /etc/ssh/cage_authorized_keys
-chmod 0644 /etc/ssh/cage_authorized_keys
-ssh-keygen -A
-sshd -t
-systemctl reload ssh
+IFS= read -r key
+ssh-keygen -A </dev/null
+cage_reload_control_ssh </dev/null
+keyfile=$(mktemp /etc/ssh/.cage-key.XXXXXX)
+printf '%s\n' "$key" > "$keyfile"
+chmod 0644 "$keyfile"
+mv -fT "$keyfile" /etc/ssh/cage_authorized_keys
+cage_publish_control_keys "$key"
 cat /etc/ssh/ssh_host_ed25519_key.pub
 `
 

@@ -52,7 +52,7 @@ func (s *Server) watchDesktopLogins() {
 				s.watchDesktopLogins()
 			}
 		}()
-		cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", "exec /usr/bin/python3 -I -c "+shellescape.Quote(desktopWatch))
+		cmd := s.link().Command(ctx, "exec /usr/bin/python3 -I -c "+shellescape.Quote(desktopWatch))
 		pipe, err := cmd.StdoutPipe()
 		if err != nil {
 			return

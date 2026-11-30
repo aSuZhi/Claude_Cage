@@ -753,9 +753,7 @@ func limaControlProvision(ctx context.Context) (string, error) {
 	// Use only the validated Lima identity. No keys or command options
 	// are imported from a work-user-writable authorized_keys file.
 	pub := strings.Fields(keys[0].Content)
-	return cage.GuestControlSetup + "\nprintf '%s\\n' " +
-		shellescape.Quote("restrict,pty "+pub[0]+" "+pub[1]) +
-		" > \"$stage/authorized_keys\"\nchmod 0644 \"$stage/authorized_keys\"\nmv -fT \"$stage/authorized_keys\" \"$home/.ssh/authorized_keys\"\n", nil
+	return cage.GuestControlSetup + "\ncage_reload_control_ssh </dev/null\ncage_publish_control_keys " + shellescape.Quote(pub[0]+" "+pub[1]) + "\n", nil
 }
 
 func (l *Lima) Start(ctx context.Context, name string, log io.Writer) error {

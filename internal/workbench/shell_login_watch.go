@@ -76,7 +76,7 @@ func (s *Server) refreshShellLoginWatch() {
 }
 
 func (s *Server) observeShellLogins(ctx, shells context.Context) {
-	cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", "exec /usr/bin/python3 -I -c "+shellescape.Quote(shellLoginWatch))
+	cmd := s.link().Command(ctx, "exec /usr/bin/python3 -I -c "+shellescape.Quote(shellLoginWatch))
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return

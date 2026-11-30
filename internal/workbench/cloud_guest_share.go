@@ -196,7 +196,7 @@ func (s *Server) guestClientShare(w http.ResponseWriter, r *http.Request) {
 	cache := s.preferences.ProjectFileCache
 	s.mu.Unlock()
 	script := "exec sudo -n sshfs -f :/ " + target + ` -o "` + projectShareOptions(nil, cache) + `"`
-	cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", script)
+	cmd := s.link().Command(ctx, script)
 	cmd.Stdout = conn
 	input, err := cmd.StdinPipe()
 	if err != nil {

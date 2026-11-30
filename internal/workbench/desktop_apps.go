@@ -576,7 +576,7 @@ func (s *Server) runDesktopAppSupport(ctx context.Context, t desktopAppTarget) e
 	if err != nil {
 		return err
 	}
-	cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", command)
+	cmd := s.link().Command(ctx, command)
 	cmd.Stdin = strings.NewReader(script)
 	var output bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &output, &output
@@ -596,7 +596,7 @@ func (s *Server) runDesktopApp(ctx context.Context, t desktopAppTarget, action s
 	ctx, cancel := context.WithTimeout(ctx, 100*time.Second)
 	defer cancel()
 	command := fmt.Sprintf("exec /bin/bash -c %s -- %s %s", shellescape.Quote(linuxAppDesktop), t.id, action)
-	cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", command)
+	cmd := s.link().Command(ctx, command)
 	cmd.Stdin = bytes.NewReader(key)
 	var output bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &output, &output

@@ -99,19 +99,34 @@ class TerminalJobTest(unittest.TestCase):
         home = Path(self.temp.name).resolve()
         self.workspace = home / "project"
         self.workspace.mkdir()
-        (home / ".bashrc").write_text("PS1='test-shell> '\n")
+        (home / ".bashrc").write_text('echo unexpected > "$HOME/managed-rc-ran"\n')
         bin_dir = home / "bin"
         bin_dir.mkdir()
         installed = home / "lib/cage-cli-channel"
         installed.mkdir(parents=True)
         self.channel = installed / "fixture.py"
         shutil.copyfile(SOURCE / "cli_channel.py", self.channel)
-        shutil.copyfile(SOURCE / "terminal_job.py", self.channel.with_suffix(".terminal.py"))
+        job = (SOURCE / "terminal_job.py").read_text().replace('rc = ""', "rc = " + repr("PS1='test-shell> '\n"))
+        self.channel.with_suffix(".terminal.py").write_text(job)
         shutil.copyfile(SOURCE / "mobile_cli_identity.py", self.channel.with_suffix(".provider.py"))
         helper = bin_dir / "cage-claude-account"
         shutil.copyfile(SOURCE.parent / "cage" / "claude-account.py", helper)
         helper.chmod(0o700)
         shutil.copyfile(SOURCE.parent / "cage" / "client_runtime.py", bin_dir / "client_runtime.py")
+        runtime = (bin_dir / "client_runtime.py").read_text()
+        source = 'Path("/usr/local/libexec/cage-cli/bin" if sys.platform == "darwin" else "/usr/local/bin")'
+        runtime = runtime.replace(source, "Path(" + repr(str(bin_dir)) + ")")
+        runtime = runtime.replace("if p == p.parent:", "if p == Path(" + repr(str(home)) + ") or p == p.parent:")
+        runtime = runtime.replace("if info.st_uid != 0:", "if info.st_uid != os.getuid():")
+        (bin_dir / "client_runtime.py").write_text(runtime)
+        self.channel.with_suffix(".runtime.py").write_text(runtime)
+        browser = bin_dir / "xdg-open"
+        browser.write_text("#!/bin/sh\nexit 0\n")
+        browser.chmod(0o755)
+        (bin_dir / "cage-open").symlink_to(browser)
+        (bin_dir / "statusline").symlink_to(browser)
+        helper.write_text(helper.read_text().replace('Path("/usr/local/lib/terminal-tools")', "Path("+repr(str(bin_dir))+")")
+                          .replace('"/usr/local/libexec/cage-cli/bin/cage-open"',repr(str(bin_dir/"cage-open"))))
         binary = bin_dir / "claude"
         binary.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, "-I", __file__, "--fixture"]) + ' "$@"\n')
         binary.chmod(0o700)
@@ -123,7 +138,7 @@ class TerminalJobTest(unittest.TestCase):
                         "config": str(home / ".local/share/cage/claude-accounts" / account / "config")}
         request = {"id": connection, "session_id": self.session,
                    "prefix": ["env", "CAGE_CLAUDE_SUBJECT=" + subject, str(helper), "run", account]}
-        self.env = {"HOME": str(home), "PATH": str(bin_dir) + ":/usr/bin:/bin", "TERM": "xterm",
+        self.env = {"HOME": str(home), "PATH": str(bin_dir) + ":/usr/bin:/bin", "TERM": "xterm", "PS1": "test-shell> ",
                     "TMPDIR": str(home), "CAGE_WORKBENCH": "1", "LANG": "C"}
         self.pid, self.master = pty.fork()
         if self.pid == 0:
@@ -243,6 +258,7 @@ class TerminalJobTest(unittest.TestCase):
         os.write(self.master, b"""printf 'status=%d flags=%d mask=%s\\n' "$?" "$(env | grep -c '^CAGE_')" "$(umask)"\n""")
         self.wait_for(b"status=23 flags=0 mask=0027")
         self.assertFalse((self.workspace / "stale-input-executed").exists())
+        self.assertFalse((self.workspace.parent / "managed-rc-ran").exists())
         self.wait_for(b"test-shell> ")
         os.write(self.master, b"claude\n")
         self.wait_for(b"cli-ready=", startup=True)

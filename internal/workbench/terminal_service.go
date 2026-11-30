@@ -417,7 +417,10 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 	if input.Kind == "claude" && !sharedCLILauncher(command) {
 		return nil, errors.New("无法静态核验此终端命令的提供商，请选择 claude 或静态 ccs 配置，或从人工 CLI 显式启动")
 	}
-	script := terminalScript(guestPath(workspace), input.Kind, command)
+	var script string
+	if !managed {
+		script = shellTerminalScript(guestPath(workspace))
+	}
 	var selection claudeSelection
 	var finished func()
 	if managed {
@@ -440,7 +443,7 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 				return nil, err
 			}
 		}
-		if selection.ID != "" || input.loginDraft != nil {
+		if selection.ID != "" || input.loginDraft != nil || login {
 			if componentUpdate {
 				return nil, errGuestUpdateRequired
 			}
@@ -461,7 +464,7 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 			if !login && selection.Subject == "" {
 				return nil, errors.New("Claude 账号状态已变化，请重试")
 			}
-			script = managedClaudeTerminalScript(guestPath(workspace), command, selection.GuestID, selection.Subject, login)
+			script = managedClaudeTerminalScript(guestPath(workspace), selection.GuestID, selection.Subject, login)
 			if login {
 				if input.loginDraft == nil {
 					finished = func() {
@@ -490,12 +493,7 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 			return nil, err
 		}
 	}
-	var cmd *exec.Cmd
-	if conversation != nil {
-		cmd = s.link().controlCommand(s.lifetimeContext(), "-tt", script)
-	} else {
-		cmd = s.sshCommand(s.lifetimeContext(), "-tt", s.sshTarget(), "--", script)
-	}
+	cmd := s.link().terminalCommand(s.lifetimeContext(), managed, script)
 	if input.requestContext != nil {
 		s.account.mu.Lock()
 		if !s.mobileAuthorized(input.requestContext) {
@@ -698,46 +696,23 @@ func claudeSnapshotCommand(id string) string {
 }
 
 func claudeGuestReportCommand(id, subject string) string {
-	command := "exec /usr/local/bin/cage-claude-account snapshot " + id
+	args := []string{"/usr/bin/python3", "-I", "/usr/local/bin/cage-claude-account", "--controlled-v2", "snapshot", id}
 	if subject != "" {
-		command = "exec /usr/local/bin/cage-claude-account usage " + id + " " + shellescape.Quote(subject)
+		args[4] = "usage"
+		args = append(args, subject)
 	}
-	if id == "default" {
-		// Use the same login shell a regular terminal opens, including its
-		// configured API/provider environment. Isolate startup banners from
-		// the JSON output and keep the probe outside every shared project.
-		command = `set -o pipefail; cd "$HOME" && env TERM=xterm-256color COLORTERM=truecolor CAGE_WORKBENCH=1 /bin/bash -lic ` +
-			shellescape.Quote(`printf '\nCAGE_CLAUDE_SNAPSHOT '; `+command) +
-			` | sed -n 's/^CAGE_CLAUDE_SNAPSHOT //p'`
-	}
-	return command
+	return "cd \"$HOME\" && exec " + shellescape.QuoteCommand(args)
 }
 
-func managedClaudeTerminalScript(workspace, command, accountID, subject string, login bool) string {
+func managedClaudeTerminalScript(workspace, accountID, subject string, login bool) string {
 	if login {
-		return "cd \"$HOME\" && exec /usr/local/bin/cage-claude-account login " + shellescape.Quote(accountID)
+		return "cd \"$HOME\" && exec /usr/bin/python3 -I /usr/local/bin/cage-claude-account --controlled-v2 login " + shellescape.Quote(accountID)
 	}
-	// The interactive shell still interprets the user's saved command and
-	// remains useful when Claude exits. The shim scopes subsequent invocations
-	// in this shell to the same official CLI profile.
-	env := `export CAGE_CLAUDE_ACCOUNT_ID=` + shellescape.Quote(accountID) +
-		` CAGE_CLAUDE_SUBJECT=` + shellescape.Quote(subject) + "; "
-	if accountID != "default" {
-		env += `export CLAUDE_CONFIG_DIR="$HOME/.local/share/cage/claude-accounts/$CAGE_CLAUDE_ACCOUNT_ID/config"; `
-	}
-	env += `export PATH="/usr/local/lib/cage-claude-bin:$PATH"; `
-	body := env + `eval "$CAGE_TERMINAL_COMMAND"; unset CAGE_TERMINAL_COMMAND; exec bash -i`
-	return "cd " + shellescape.Quote(workspace) +
-		" && exec env TERM=xterm-256color COLORTERM=truecolor CAGE_WORKBENCH=1 CAGE_TERMINAL_COMMAND=" +
-		shellescape.Quote(command) + " bash -lic " + shellescape.Quote(body)
+	return "cd " + shellescape.Quote(workspace) + " && exec " + shellescape.QuoteCommand([]string{
+		"/usr/bin/env", "TERM=xterm-256color", "COLORTERM=truecolor", "CAGE_WORKBENCH=1", "CAGE_CLAUDE_SUBJECT=" + subject,
+		"/usr/bin/python3", "-I", "/usr/local/bin/cage-claude-account", "--controlled-v2", "run", accountID})
 }
 
-// The saved command is interpreted only by the guest's interactive shell.
-// Reconnecting a viewer never executes it again; exiting Claude leaves a shell.
-func terminalScript(workspace, kind, command string) string {
-	prefix := "cd " + shellescape.Quote(workspace) + " && exec env TERM=xterm-256color COLORTERM=truecolor CAGE_WORKBENCH=1 "
-	if kind != "claude" {
-		return prefix + "bash -l"
-	}
-	return prefix + "CAGE_TERMINAL_COMMAND=" + shellescape.Quote(command) + " bash -lic " + shellescape.Quote("eval \"$CAGE_TERMINAL_COMMAND\"; unset CAGE_TERMINAL_COMMAND; exec bash -il")
+func shellTerminalScript(workspace string) string {
+	return "cd " + shellescape.Quote(workspace) + ` && export TERM=xterm-256color COLORTERM=truecolor CAGE_WORKBENCH=1 && exec "${SHELL:-/bin/zsh}" -il`
 }

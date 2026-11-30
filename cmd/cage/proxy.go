@@ -80,7 +80,8 @@ func changeProxyRuntime(tx managedproxy.RuntimeTransaction, command, profile str
 	p.Revision = managedproxy.NewRuntimeRevision()
 	p.GuestDNS, p.BootstrapDNS = cfg.DNSEndpoints(), cfg.BootstrapEndpoints()
 	cfg.ProxyRevision = p.Revision
-	if err = tx.Save(&p); err != nil {
+	published, err := tx.Publish(&p)
+	if !published {
 		return err
 	}
 	var configUpdate cage.ConfigUpdate
@@ -91,16 +92,16 @@ func changeProxyRuntime(tx managedproxy.RuntimeTransaction, command, profile str
 		// Only the publisher of this envelope can roll the pair back. A
 		// synced gate must stay closed until a fresh check of the old route.
 		closeErr := closeManagedGates(profile)
-		restoreErr := tx.Restore(p, previous)
-		if restoreErr == nil {
-			restoreErr = configUpdate.Restore()
-		}
-		if restoreErr != nil || closeErr != nil {
-			err = fmt.Errorf("代理启动失败，回滚或关闸未能确认；请停止环境并重新应用节点：%w", errors.Join(err, restoreErr, closeErr))
+		err = tx.Rollback(err, p, previous, configUpdate.Restore)
+		if closeErr != nil {
+			err = fmt.Errorf("代理启动失败，关闸未确认；请停止环境并重新应用节点：%w", errors.Join(err, closeErr))
 		} else {
-			err = fmt.Errorf("代理启动失败，已恢复旧配置并关闭网络闸门；请重新启动代理并检测联网：%w", err)
+			err = fmt.Errorf("代理启动失败，网络闸门已关闭；请重新应用节点并检测联网：%w", err)
 		}
 	}()
+	if err != nil {
+		return err
+	}
 	if err = closeManagedGates(profile); err != nil {
 		return err
 	}

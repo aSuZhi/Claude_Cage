@@ -114,7 +114,7 @@ func (s *Server) clipboardCommand(ctx context.Context, operation string, selecti
 	default:
 		return nil, "", errors.New("剪贴板操作无效")
 	}
-	cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", command)
+	cmd := s.link().Command(ctx, command)
 	if operation == "export" {
 		data, _ := json.Marshal(selection.Paths)
 		cmd.Stdin = bytes.NewReader(data)

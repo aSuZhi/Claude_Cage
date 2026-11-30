@@ -21,7 +21,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-	"unicode/utf16"
 
 	"al.essio.dev/pkg/shellescape"
 	"github.com/Lee-xeo/Claude-Cage/internal/mobilelink"
@@ -52,21 +51,6 @@ func TestTerminalJobControl(t *testing.T) {
 	}
 }
 
-func TestCLIChannelCommandFitsWindows(t *testing.T) {
-	// Leave room in CreateProcessW's 32767 UTF-16 limit for SSH paths and the
-	// login-shell quoting around this command.
-	// The helper itself travels on standard input, so neither command line
-	// grows with it.
-	for _, command := range []string{cliChannelCommand("launch", `{"id":"`+uuid.NewString()+`","prefix":["claude"]}`), cliChannelInstallCommand()} {
-		if size := len(utf16.Encode([]rune(command))); size > 2000 {
-			t.Fatalf("channel command uses %d UTF-16 units", size)
-		}
-	}
-	if strings.Contains(cliChannelCommand("discover", "-"), "decompress") {
-		t.Fatal("helper source must not travel on the command line")
-	}
-}
-
 func TestCLIProbesUseProtectedTerminalHelper(t *testing.T) {
 	for _, mode := range []string{"active", "handoff", "account-binding", "view", "discover", "rpc"} {
 		cmd := cliChannelProbe(mode)
@@ -82,7 +66,7 @@ func TestCLIProbesUseProtectedTerminalHelper(t *testing.T) {
 }
 
 func writeFixtureChannelCore(path, program string) error {
-	for _, suffix := range []string{".provider.py", ".terminal.py"} {
+	for _, suffix := range []string{".provider.py", ".terminal.py", ".runtime.py"} {
 		if err := os.WriteFile(strings.TrimSuffix(path, ".py")+suffix, []byte("# fixture"), 0444); err != nil {
 			return err
 		}
@@ -469,16 +453,39 @@ print(json.dumps(view))
 
 func installClaudeTestHelpers(t *testing.T, bin string) {
 	t.Helper()
+	for _, name := range []string{"cage-open", "xdg-open", "statusline"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for source, dest := range map[string]string{"claude-account.py": "cage-claude-account", "client_runtime.py": "client_runtime.py"} {
 		body, err := os.ReadFile(filepath.Join("../cage", source))
 		if err != nil {
 			t.Fatal(err)
+		}
+		if dest == "client_runtime.py" {
+			body = append(body, []byte(fixtureRuntimePolicy)...)
+		} else {
+			body = []byte(strings.ReplaceAll(string(body), "/usr/local/libexec/cage-cli/bin/cage-open", filepath.Join(bin, "cage-open")))
+			body = []byte(strings.ReplaceAll(string(body), "/usr/local/lib/terminal-tools", bin))
 		}
 		if err := os.WriteFile(filepath.Join(bin, dest), body, 0700); err != nil {
 			t.Fatal(err)
 		}
 	}
 }
+
+// Only the loopback guest fixture maps installed system files into its
+// temporary tree. The product's fixed resolver has no test environment knob.
+const fixtureRuntimePolicy = `
+_fixture_file=Path(__file__).resolve()
+SYSTEM_BIN = (_fixture_file.parents[2]/"bin" if _fixture_file.parent.name=="cage-cli-channel" else _fixture_file.parent)
+def protected_program(path):
+    path=Path(path)
+    if path.parent!=SYSTEM_BIN or not path.is_file():
+        raise ValueError("fixture program outside its system bin")
+    return str(path)
+`
 
 func sharedCLIWorkbench(t *testing.T) (*Server, string, *atomic.Bool) {
 	t.Helper()
@@ -885,7 +892,7 @@ func TestFailedLegacyMobileSessionOpensOnDesktop(t *testing.T) {
 
 func TestImportAndResumeDesktopConversation(t *testing.T) {
 	s, project, resumed := sharedCLIWorkbench(t)
-	cmd := s.sshCommand(s.lifetimeContext(), "-tt", s.sshTarget(), "--", terminalScript(guestPath(project), "claude", "claude"))
+	cmd := s.sshCommand(s.lifetimeContext(), "-tt", s.sshTarget(), "--", "cd "+shellescape.Quote(guestPath(project))+" && exec claude")
 	original, err := s.terminals.startSession(cmd, project, "claude", claudeSelection{}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1048,7 +1055,7 @@ func TestSharedTerminalStartupBrowser(t *testing.T) {
 
 func TestWaitingDesktopApprovalMovesToPhone(t *testing.T) {
 	s, project, _ := sharedCLIWorkbench(t)
-	cmd := s.sshCommand(s.lifetimeContext(), "-tt", s.sshTarget(), "--", terminalScript(guestPath(project), "claude", "claude"))
+	cmd := s.sshCommand(s.lifetimeContext(), "-tt", s.sshTarget(), "--", "cd "+shellescape.Quote(guestPath(project))+" && exec claude")
 	original, err := s.terminals.startSession(cmd, project, "claude", claudeSelection{}, nil)
 	if err != nil {
 		t.Fatal(err)

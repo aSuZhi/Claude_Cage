@@ -134,7 +134,7 @@ func (s *Server) startClaudeDesktop() error {
 	s.syncHostToolsConfigNow(s.operationContext())
 	ctx, cancel := context.WithTimeout(s.operationContext(), 55*time.Second)
 	defer cancel()
-	cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", "/usr/local/bin/cage-claude-start")
+	cmd := s.link().Command(ctx, "/usr/local/bin/cage-claude-start")
 	cmd.Stdin = bytes.NewReader(key)
 	cmd.Stdout, cmd.Stderr = s.jobs.execution(), s.jobs.execution()
 	if err = cmd.Run(); err != nil {
@@ -159,7 +159,7 @@ func (s *Server) runDesktopScript(script string, timeout time.Duration) error {
 	if renderErr != nil {
 		return renderErr
 	}
-	cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", command)
+	cmd := s.link().Command(ctx, command)
 	cmd.Stdin = strings.NewReader(script)
 	cmd.Stdout, cmd.Stderr = s.jobs.execution(), s.jobs.execution()
 	if err := cmd.Run(); err != nil {
@@ -333,7 +333,7 @@ func (s *Server) streamDesktopCommand(w http.ResponseWriter, r *http.Request, co
 	defer cancel()
 	// No extra localhost port or public VNC listener on the host. SSH is bound
 	// to this profile's single guest and carries the authenticated RFB session.
-	cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", command)
+	cmd := s.link().Command(ctx, command)
 	reader, err := cmd.StdoutPipe()
 	if err != nil {
 		http.Error(w, "无法连接应用画面", 502)

@@ -306,13 +306,13 @@ func (s *Server) guestObservation(ctx context.Context, input map[string]any) (gu
 	if err != nil {
 		return observation, err
 	}
-	command := "python3 -c " + shellescape.Quote(guestSafetyProbe) + " " + shellescape.Quote(base64.StdEncoding.EncodeToString(data))
+	command := "/usr/bin/python3 -I -c " + shellescape.Quote(guestSafetyProbe) + " " + shellescape.Quote(base64.StdEncoding.EncodeToString(data))
 	started := time.Now()
 	var output []byte
 	if s.safetyProbeControl != nil {
 		output, err = s.safetyProbeControl(ctx, command)
 	} else {
-		output, err = s.guestControl(ctx, "exec bash -lc "+shellescape.Quote(command), "safety-probe")
+		output, err = s.guestControl(ctx, "exec "+command, "safety-probe")
 	}
 	if err != nil {
 		probe := classifyGuestProbeError(ctx, err)

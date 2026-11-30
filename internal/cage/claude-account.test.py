@@ -25,6 +25,44 @@ FIRST = "1" * 24
 SECOND = "2" * 24
 
 
+def install_account_fixture(case):
+    tmp = tempfile.TemporaryDirectory(dir=case.home.parent)
+    case.addCleanup(tmp.cleanup)
+    system = Path(tmp.name).resolve()
+    case.bin = system / "bin"
+    case.bin.mkdir()
+    runtime = source.with_name("client_runtime.py").read_text()
+    runtime = runtime.replace('Path("/usr/local/libexec/cage-cli/bin" if sys.platform == "darwin" else "/usr/local/bin")', f"Path({str(case.bin)!r})")
+    runtime = runtime.replace("if p == p.parent:", "if p == Path(" + repr(str(system)) + ") or p == p.parent:")
+    runtime = runtime.replace("if info.st_uid != 0:", "if info.st_uid != os.getuid():")
+    (case.bin / "client_runtime.py").write_text(runtime)
+    tools = system / "terminal-tools"
+    tools.mkdir()
+    opener = tools / "xdg-open"
+    opener.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, "-I", str(case.bin / "client_runtime.py"), "--account-browser"]) + ' "$@"\n')
+    opener.chmod(0o755)
+    (case.bin / "cage-open").write_text("#!/bin/sh\nexit 0\n")
+    (case.bin / "cage-open").chmod(0o755)
+    installed = case.bin / "account-helper.py"
+    installed.write_text(source.read_text().replace('Path("/usr/local/lib/terminal-tools")','Path('+repr(str(tools))+')')
+                         .replace('OPEN = "/usr/local/libexec/cage-cli/bin/cage-open" if sys.platform == "darwin" else "/usr/local/bin/cage-open"', 'OPEN = '+repr(str(case.bin/"cage-open"))))
+    status = tools / "statusline"
+    status.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable,"-I",str(installed),"--controlled-v2","statusline"]) + ' "$@"\n')
+    status.chmod(0o755)
+    spec = importlib.util.spec_from_file_location("fixture_account", installed)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    swap = patch.multiple(sys.modules[__name__], source=installed, helper=module)
+    swap.start()
+    case.addCleanup(swap.stop)
+    # A PATH search or the old HOME preference would execute this sentinel.
+    decoy = case.home / ".local/bin/claude"
+    decoy.parent.mkdir(parents=True)
+    decoy.write_text('#!/bin/sh\ntouch "$HOME/untrusted-cli-ran"\nexit 98\n')
+    decoy.chmod(0o700)
+    case.addCleanup(lambda: case.assertFalse((case.home / "untrusted-cli-ran").exists()))
+
+
 class ClaudeAccountTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -41,13 +79,14 @@ class ClaudeAccountTests(unittest.TestCase):
         temp_patch = patch.object(tempfile, "tempdir", str(self.home))
         temp_patch.start()
         self.addCleanup(temp_patch.stop)
-        fake = self.home / ".local/bin/claude"
-        fake.parent.mkdir(parents=True)
+        install_account_fixture(self)
+        fake = self.bin / "claude"
         # Emulate the documented status shape of the official CLI. Its response
         # deliberately includes fields that must never cross the guest boundary.
         fake.write_text("""#!/bin/sh
 if [ -n "$TEST_CAPTURE_ENV" ]; then env > "$TEST_CAPTURE_ENV"; fi
 original_settings="$2"
+if [ "$1" = --setting-sources ]; then shift 2; fi
 if [ "$1" = --settings ]; then shift 2; fi
 if [ "$1" = auth ] && [ "$2" = status ]; then
   method=claude.ai; if [ -n "$ANTHROPIC_API_KEY" ]; then method=api_key; fi
@@ -228,7 +267,7 @@ printf '%s\\n' "$@"
 
     def test_duplicate_login_recovery_command_copies_missing_login(self):
         target, source, credential, reading = self.recovery_profiles()
-        fake = self.home / ".local/bin/claude"
+        fake = self.bin / "claude"
         original = fake.read_text()
         fake.write_text(original.replace(
             '  method=claude.ai;',
@@ -461,7 +500,7 @@ printf '%s\\n' "$@"
                     helper.identity("claude", self.env, self.home)
 
     def test_native_argv_has_no_generated_settings_and_still_checks_identity(self):
-        binary = self.home / ".local/bin/claude"
+        binary = self.bin / "claude"
         original = binary.read_text()
         # Keep the fixture's official identity response and capture the exact
         # argument array on the subsequent invocation.
@@ -741,19 +780,21 @@ printf '%s\\n' "$@"
 
     def test_cancel_login_closes_browser_even_when_cli_fails(self):
         env = {**self.env}
-        with patch.dict(os.environ, env, clear=True), patch.object(helper, "OPEN", "/bin/true"), \
+        with patch.dict(os.environ, env, clear=True), patch.object(helper, "OPEN", str(self.bin / "cage-open")), \
                 patch.object(helper.subprocess, "call", side_effect=KeyboardInterrupt), \
                 patch.object(helper.subprocess, "run") as run:
             with self.assertRaises(KeyboardInterrupt):
                 helper.main(["login", FIRST])
-            self.assertEqual(run.call_args.args[0], ["/bin/true", "--login-id", FIRST, "--finish-login"])
+            expected = self.bin.parent / "terminal-tools/xdg-open"
+            self.assertEqual(run.call_args.args[0], [str(expected), "--finish-login"])
+            self.assertEqual(run.call_args.kwargs["env"]["TERMINAL_LOGIN_ID"], FIRST)
 
     def test_login_callback_retains_account_without_passing_controller_flags(self):
-        opener = self.home / "cage-open"
-        opener.write_text('#!/bin/sh\n[ "$1" = --login-id ] || exit 2\nlogin="$2"; shift 2\nprintf "%s:%s\\n" "$login" "$1" >> "$HOME/opened"\n')
+        opener = self.bin / "cage-open"
+        opener.write_text('#!/bin/sh\nif [ "$1" = --login-id ]; then login="$2"; shift 2; else login="$TERMINAL_LOGIN_ID"; fi\nprintf "%s:%s\\n" "$login" "$1" >> "$HOME/opened"\n')
         opener.chmod(0o700)
         capture = self.home / "login-environment"
-        fake = self.home / ".local/bin/claude"
+        fake = self.bin / "claude"
         fake.write_text('#!/bin/sh\nenv > "$TEST_CAPTURE_ENV"\n"$BROWSER" "https://claude.ai/oauth/authorize"\n')
         env = {**self.env, "TEST_CAPTURE_ENV": str(capture)}
         with patch.dict(os.environ, env, clear=True), patch.object(helper, "OPEN", str(opener)):
@@ -762,11 +803,12 @@ printf '%s\\n' "$@"
                          [FIRST + ":https://claude.ai/oauth/authorize", FIRST + ":--finish-login"])
         child_env = dict(line.split("=", 1) for line in capture.read_text().splitlines())
         self.assertFalse(any(key.upper().startswith("CAGE_") for key in child_env))
+        self.assertTrue(Path(child_env["BROWSER"]).is_relative_to(self.bin.parent))
         self.assertNotIn("cage", child_env["BROWSER"].lower())
         self.assertNotIn("cage", child_env["CLAUDE_CONFIG_DIR"].lower())
 
     def install_usage_fixture(self):
-        cli = self.home / ".local/bin/claude"
+        cli = self.bin / "claude"
         cli.write_text("#!" + sys.executable + "\n" + """import json, os, sys
 from pathlib import Path
 home = Path.home()
@@ -880,8 +922,8 @@ class SharedPluginsMcpAndMemoryTests(unittest.TestCase):
         temp_patch = patch.object(tempfile, "tempdir", str(self.home))
         temp_patch.start()
         self.addCleanup(temp_patch.stop)
-        fake = self.home / ".local/bin/claude"
-        fake.parent.mkdir(parents=True)
+        install_account_fixture(self)
+        fake = self.bin / "claude"
         fake.write_text("#!/bin/sh\nexit 0\n")
         fake.chmod(0o700)
         self.env = {"HOME": str(self.home), "PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": str(self.home)}
@@ -1133,15 +1175,15 @@ class SharedPluginsMcpAndMemoryTests(unittest.TestCase):
         self.share(FIRST)
         self.assertEqual(self.read(config / "settings.json"), {})
 
-    def test_status_line_keeps_the_users_command_and_quota_reading(self):
+    def test_account_status_line_does_not_execute_the_users_command(self):
         self.write(self.common / "settings.json", {"statusLine": {"type": "command", "command": "cat > /dev/null; printf mine", "padding": 1}})
         first, config = self.profile(FIRST)
         with patch.object(helper.Path, "cwd", return_value=self.home):
-            self.assertFalse(helper.has_status_line(first))
+            self.assertTrue(helper.has_status_line(first))
             self.assertEqual(helper.status_line("cage-line")["padding"], 1)
             shown = subprocess.run([sys.executable, str(source), "statusline", FIRST], env=self.env, cwd=self.home,
                                    input=json.dumps({"session_id": "s"}), text=True, capture_output=True)
-            self.assertEqual(shown.stdout, "mine")
+            self.assertEqual(shown.stdout.strip(), "Claude")
             self.write(config / "settings.json", {"statusLine": {"type": "command", "command": "own"}})
             self.assertTrue(helper.has_status_line(first))
 

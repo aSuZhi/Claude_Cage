@@ -289,7 +289,7 @@ func (s *Server) pollAllDesktopFiles(ctx context.Context) (map[string]any, error
 	}
 	if !shared {
 		command := "exec /bin/bash --noprofile --norc -c " + shellescape.Quote(script)
-		cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", command)
+		cmd := s.link().Command(ctx, command)
 		cmd.Stderr = &stderr
 		pipe, pipeErr := cmd.StdoutPipe()
 		if pipeErr != nil {
@@ -366,7 +366,7 @@ func (s *Server) guestFilesForDesktop(ctx context.Context, desktopID, target, me
 	}
 	if !shared {
 		command := "exec /bin/bash --noprofile --norc -c " + shellescape.Quote(script)
-		cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", command)
+		cmd := s.link().Command(ctx, command)
 		cmd.Stderr = &stderr
 		cmd.Stdin = body
 		pipe, pipeErr := cmd.StdoutPipe()

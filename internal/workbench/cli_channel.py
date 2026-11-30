@@ -29,7 +29,7 @@ def client_runtime():
     if _runtime is None:
         module = Path(__file__).resolve()
         if module.parent.name == "cage-cli-channel":
-            source = module.parents[2] / "bin/client_runtime.py"
+            source = module.with_suffix(".runtime.py")
         else:
             # Windows ships the runtime next to the channel. Source-tree
             # execution uses the checked-in component in the cage package.
@@ -740,17 +740,19 @@ def provider_policy():
     source = Path(__file__).with_suffix(".provider.py")
     if Path(__file__).name == "cli_channel.py":
         source = Path(__file__).with_name("mobile_cli_identity.py")
-    return runpy.run_path(str(source))
+    return runpy.run_path(str(source),init_globals={"_controller_context":_controller_context})
 
 
 def list_cli_agents(config):
     env = dict(os.environ)
     if config:
         env["CLAUDE_CONFIG_DIR"] = str(config)
+    if not config or Path(config).resolve() == (Path.home() / ".claude").resolve():
+        env.update(client_runtime()["default_provider_data"]())
     policy = provider_policy()
     with policy["interactive_settings_file"]() as snapshot:
         child, flags = policy["interactive_snapshot"](env, _controller_context.get("terminal_ccs_profile"), {}, snapshot, seal=True)
-        binary = _controller_context["CAGE_CLI_BINARY"] if os.name == "nt" else str(Path(__file__).resolve().parents[2] / "bin/claude")
+        binary = client_runtime()["trusted_cli"](_controller_context)
         fds = (snapshot.fileno(),) if flags[-1].startswith("/dev/fd/") else ()
         return subprocess.run([binary, *flags, "agents", "--json"], env=child, pass_fds=fds,
                               capture_output=True, text=True, timeout=10)
@@ -1111,20 +1113,21 @@ def launch(request):
     if prefix[:1] == ["ccs"] and len(prefix) == 2:
         profile = prefix[1]
     managed = len(prefix) == 5 and Path(prefix[2]).name == "cage-claude-account" and prefix[3] == "run"
-    if managed and runpy.run_path(prefix[2]).get("FROZEN_TERMINAL_VERSION") != 1:
+    if managed and (prefix[0] != "env" or not re.fullmatch("CAGE_CLAUDE_SUBJECT=[a-f0-9]{64}",prefix[1]) or
+                    not re.fullmatch("default|[a-f0-9]{24}",prefix[4]) or Path(prefix[2]) != _runtime["SYSTEM_BIN"] / "cage-claude-account" or
+                    runpy.run_path(_runtime["protected_program"](Path(prefix[2]))).get("FROZEN_TERMINAL_VERSION") != 2):
         raise ValueError("请先在工作台同步环境组件，以便核验账号终端的设置快照")
     if profile is not None and (not isinstance(profile, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", profile)):
         raise ValueError("无效的静态 CCS 配置名")
     if os.name != "nt" and not managed and prefix != ["claude"] and prefix != ["ccs", profile]:
         raise ValueError("无法静态核验交互式启动命令")
-    binary = (_controller_context["CAGE_CLI_BINARY"] if os.name == "nt" else
-              str(Path(prefix[2]).with_name("claude")) if managed else
-              str(Path(__file__).resolve().parents[2] / "bin/claude"))
+    binary = _runtime["trusted_cli"](_controller_context)
     argv = channel_command("serve")
     config = {"mcpServers": {connection: {"command": argv[0], "args": argv[1:]}}}
     # Keep the snapshot open through auth, resume detection and the final CLI.
     with policy["interactive_settings_file"]() as snapshot:
-        env, flags = policy["interactive_snapshot"](os.environ, profile, settings, snapshot, seal=True, official=managed)
+        values = os.environ if managed else {**os.environ, **_runtime["default_provider_data"]()}
+        env, flags = policy["interactive_snapshot"](values, profile, settings, snapshot, seal=True, official=managed)
         pass_fds = (snapshot.fileno(),) if flags[-1].startswith("/dev/fd/") else ()
         _, previous = connection_for(session_id, config_directory("default"))
         if request.get("resume"):
@@ -1172,7 +1175,13 @@ def launch_frozen(request, connection, session_id, folder, config, previous, pol
         except (OSError, ValueError):
             state["blocked"] = False
         state["policy_unavailable"] = policy_available is False
-    prefix = [*request["prefix"], "--cage-frozen-interactive"] if managed else [binary]
+    prefix = [binary]
+    if managed:
+        _,subject,helper,mode,account = request["prefix"]
+        prefix = ["/usr/bin/env",subject,sys.executable,"-I",helper,mode,account,"--cage-frozen-interactive"]
+        for name in ("CAGE_LOGIN_OWNER","CAGE_ACCOUNT_BROWSER","CAGE_LOGIN_CONNECTION"):
+            if _controller_context.get(name):
+                env[name] = _controller_context[name]
     args = [*prefix, *flags, "--strict-mcp-config", "--mcp-config", json.dumps(config),
             "--dangerously-load-development-channels", "server:" + connection]
     for directory in request.get("additional_directories", []):

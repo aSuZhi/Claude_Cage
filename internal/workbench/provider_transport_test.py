@@ -32,7 +32,7 @@ class ProviderTransportTests(unittest.TestCase):
                             (cfg / ".ccs").mkdir()
                             (cfg / ".ccs/config.json").write_text(json.dumps({"profiles": {"test": str(settings)}}))
                     ns = runpy.run_path(str(SOURCE))
-                    with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", ["id", *prefix, "--setting-sources", "user", "--session-id", sid]), patch("shutil.which", return_value="fixture"), patch("subprocess.run") as auth, patch("os.execvpe") as fallback, patch("os.execve") as launch:
+                    with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", ["id", *prefix, "--setting-sources", "user", "--session-id", sid]), patch.dict(ns["resolve"].__globals__, cli_runtime=lambda:{"trusted_cli":lambda _:"fixture", "default_provider_data":dict}), patch("subprocess.run") as auth, patch("os.execvpe") as fallback, patch("os.execve") as launch:
                         with self.assertRaises(ns["TransportDenied"]): ns["main"]()
                         self.assertEqual((auth.call_count, fallback.call_count, launch.call_count), (0, 0, 0))
 
@@ -62,7 +62,7 @@ class ProviderTransportTests(unittest.TestCase):
             profile.write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": "https://gateway.invalid", "ANTHROPIC_API_KEY": "fixture"}}))
             (cfg / ".ccs/config.json").write_text(json.dumps({"profiles": {"approved": str(profile)}}))
             info = {"loggedIn": True, "apiProvider": "firstParty", "configDirectory": str(cfg), "authMethod": "api_key", "apiKeySource": "ANTHROPIC_API_KEY"}
-            with patch.dict(os.environ, {"CCS_HOME": d, "CLAUDE_CONFIG_DIR": d}, clear=True), patch.dict(ns["resolve"].__globals__, managed_settings=lambda: []), patch("shutil.which", return_value="fixture-claude"), patch("subprocess.run") as auth:
+            with patch.dict(os.environ, {"CCS_HOME": d, "CLAUDE_CONFIG_DIR": d}, clear=True), patch.dict(ns["resolve"].__globals__, managed_settings=lambda: []), patch.dict(ns["resolve"].__globals__, cli_runtime=lambda:{"trusted_cli":lambda _:"fixture-claude", "default_provider_data":dict}), patch("subprocess.run") as auth:
                 auth.return_value.returncode = 0
                 auth.return_value.stdout = json.dumps(info)
                 binary, flags, child, _ = ns["resolve"](["ccs", "approved"], ["--setting-sources", "user"], snapshot)
@@ -91,7 +91,7 @@ class ProviderTransportTests(unittest.TestCase):
             (home / ".ccs").mkdir()
             (home / ".ccs/config.json").write_text(json.dumps({"profiles": {"work": str(profile)}}))
             ns = linux_channel(home)
-            ns.update(client_runtime=lambda: {"command": lambda *_: ["fixture"], "command_text": lambda *_: "fixture"},
+            ns.update(client_runtime=lambda: {"trusted_cli":lambda _:"fixed", "default_provider_data":dict, "command": lambda *_: ["fixture"], "command_text": lambda *_: "fixture"},
                       migrate_cage_policy=lambda: True)
             for values in ({"ANTHROPIC_BASE_URL": "http://gateway.invalid"}, {},
                            {"ANTHROPIC_BASE_URL": "https://gateway.invalid", "NODE_TLS_REJECT_UNAUTHORIZED": "0"}):

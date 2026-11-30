@@ -399,8 +399,8 @@ func (s *Server) streamGuestNotifications(ctx context.Context, connections []str
 	if err != nil {
 		return err
 	}
-	command := "exec /bin/bash -c " + shellescape.Quote("exec 3>&1 1>&2; exec /bin/bash -lc "+shellescape.Quote("exec 1>&3 3>&-; exec "+shellescape.QuoteCommand([]string{"python3", "-I", "-", string(payload)})))
-	cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", command)
+	command := "exec " + shellescape.QuoteCommand([]string{"/usr/bin/python3", "-I", "-", string(payload)})
+	cmd := s.link().Command(ctx, command)
 	cmd.Stdin = strings.NewReader(cliEventsWatchSource())
 	cmd.WaitDelay = 2 * time.Second
 	stdout, err := cmd.StdoutPipe()

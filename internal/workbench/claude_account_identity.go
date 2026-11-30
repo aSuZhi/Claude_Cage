@@ -193,5 +193,5 @@ func (s *Server) archiveDefaultIfAvailable(ctx context.Context, list *claudeAcco
 }
 
 func (s *Server) archiveGuestLogin(ctx context.Context, source, target, subject string) (claudeGuestSnapshot, error) {
-	return s.readClaudeReportForSubject(ctx, source, subject, "exec /usr/local/bin/cage-claude-account archive-login "+target+" "+source+" "+subject)
+	return s.readClaudeReportForSubject(ctx, source, subject, "exec /usr/bin/python3 -I /usr/local/bin/cage-claude-account --controlled-v2 archive-login "+target+" "+source+" "+subject)
 }

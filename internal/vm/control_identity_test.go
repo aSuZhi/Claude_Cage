@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/pem"
+	"errors"
 	"golang.org/x/crypto/ssh"
 	"os"
 	"path/filepath"
@@ -76,6 +78,63 @@ func TestLimaConcurrentInitialIdentity(t *testing.T) {
 	}
 }
 
+func TestLimaRejectsUnusableIdentityWithoutReplacingIt(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("LIMA_HOME", home)
+	dir := filepath.Join(home, "_config")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privatePath := filepath.Join(dir, "user")
+	publicPath := privatePath + ".pub"
+	for _, kind := range []string{"encrypted", "damaged-seed", "large-private", "large-public"} {
+		t.Run(kind, func(t *testing.T) {
+			material := bytes.Clone(priv)
+			if kind == "damaged-seed" {
+				material[0] ^= 1
+			}
+			block, err := ssh.MarshalPrivateKey(ed25519.PrivateKey(material), "test")
+			if kind == "encrypted" {
+				block, err = ssh.MarshalPrivateKeyWithPassphrase(priv, "test", []byte("fixture passphrase"))
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			secret := pem.EncodeToMemory(block)
+			key := ssh.MarshalAuthorizedKey(public)
+			if kind == "large-private" {
+				secret = append(secret, bytes.Repeat([]byte(" "), 65536)...)
+			}
+			if kind == "large-public" {
+				key = append(key, bytes.Repeat([]byte(" "), 65536)...)
+			}
+			if err := os.WriteFile(privatePath, secret, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(publicPath, key, 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, err = sshutil.DefaultPubKeys(t.Context(), false)
+			var pass *ssh.PassphraseMissingError
+			if err == nil || kind == "encrypted" && (!errors.As(err, &pass) || !strings.Contains(err.Error(), "unattended")) {
+				t.Fatal(kind, err)
+			}
+			got, err := os.ReadFile(privatePath)
+			if err != nil || !bytes.Equal(got, secret) {
+				t.Fatal("private identity was changed", err)
+			}
+		})
+	}
+}
+
 func TestControlBootProvisionUpgradesExistingLimaConfig(t *testing.T) {
 	t.Setenv("LIMA_HOME", t.TempDir())
 	script, err := limaControlProvision(t.Context())
@@ -88,7 +147,7 @@ func TestControlBootProvisionUpgradesExistingLimaConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	key := strings.Fields(string(public))
-	if !strings.HasPrefix(script, cage.GuestControlSetup) || !strings.Contains(script, "restrict,pty "+key[0]+" "+key[1]) {
+	if !strings.HasPrefix(script, cage.GuestControlSetup) || !strings.Contains(script, "cage_publish_control_keys ") || !strings.Contains(script, key[0]+" "+key[1]) {
 		t.Fatal("boot script does not bind the profile identity")
 	}
 	before := []byte("provision:\n- mode: system\n  script: preserve-other-service\n")

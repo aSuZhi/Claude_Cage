@@ -48,7 +48,7 @@ func (s *Server) audio(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "音频创建配置无效", http.StatusConflict)
 		return
 	}
-	cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", command)
+	cmd := s.link().Command(ctx, command)
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
 		http.Error(w, "声音连接未能建立", http.StatusBadGateway)

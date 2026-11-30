@@ -3,6 +3,7 @@ import contextlib
 import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import runpy
 import select
@@ -220,14 +221,20 @@ class TerminalJob:
 
 def fallback_shell(channel, request, status):
     runtime = channel["client_runtime"]()
-    clean = runtime["environment"](os.environ)
+    clean = runtime["environment"](os.environ, managed=True)
     prefix = request["prefix"]
     # Keep the private account binding local to the command the user invokes.
     # A manually restarted CLI reads its account history without attaching the
     # previous channel. Reopening from the sidebar creates the mobile connection.
-    rc = 'if [ -r ~/.bashrc ]; then . ~/.bashrc; fi\n'
+    rc = ""
     if len(prefix) == 5 and Path(prefix[2]).name == "cage-claude-account" and prefix[3] == "run":
-        rc += 'unalias claude 2>/dev/null\nclaude() { command ' + shlex.join(prefix) + ' "$@"; }\n'
+        _, subject, helper, mode, account = prefix
+        if (prefix[0] != "env" or not re.fullmatch("CAGE_CLAUDE_SUBJECT=[a-f0-9]{64}", subject)
+                or Path(helper) != runtime["SYSTEM_BIN"] / "cage-claude-account" or not re.fullmatch("default|[a-f0-9]{24}", account)):
+            raise ValueError("Invalid managed shell binding")
+        launch = ["/usr/bin/env", subject, sys.executable, "-I", runtime["protected_program"](Path(helper)),
+                  "--controlled-v2", mode, account]
+        rc += 'claude() { command ' + shlex.join(launch) + ' "$@"; }\n'
     elif request.get("config"):
         rc += "export CLAUDE_CONFIG_DIR=" + shlex.quote(runtime["path"](request["config"])) + "\n"
     rc += "(exit " + str(status) + ")\n"
@@ -235,7 +242,7 @@ def fallback_shell(channel, request, status):
         stream.write("exec " + str(stream.fileno()) + "<&-\n" + rc)
         stream.seek(0)
         os.set_inheritable(stream.fileno(), True)
-        os.execve("/bin/bash", ["bash", "--rcfile", "/dev/fd/" + str(stream.fileno()), "-i"], clean)
+        os.execve("/bin/bash", ["bash", "--noprofile", "--rcfile", "/dev/fd/" + str(stream.fileno()), "-i"], clean)
 
 
 def main():

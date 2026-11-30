@@ -256,7 +256,7 @@ func (s *Server) listSubmittedDrafts(ctx context.Context) ([]pluginDraftSubmissi
 	}
 	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	cmd := s.sshCommand(runCtx, "-T", s.sshTarget(), "--", "sh -c "+shellQuote(guestListSubmissionsScript)+" sh "+shellQuote(guestSubmissionRoot))
+	cmd := s.link().Command(runCtx, "sh -c "+shellQuote(guestListSubmissionsScript)+" sh "+shellQuote(guestSubmissionRoot))
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, true, err
@@ -326,7 +326,7 @@ func (s *Server) fetchSubmittedDraftToDir(ctx context.Context, id, dstDir string
 	}
 	runCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	cmd := s.sshCommand(runCtx, "-T", s.sshTarget(), "--",
+	cmd := s.link().Command(runCtx,
 		"sh -c "+shellQuote(guestTarSubmissionScript)+" sh "+shellQuote(guestSubmissionRoot)+" "+shellQuote(id))
 	out, err := cmd.Output()
 	if err != nil {
@@ -348,7 +348,7 @@ func (s *Server) discardSubmittedDraft(ctx context.Context, id string) error {
 	}
 	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	cmd := s.sshCommand(runCtx, "-T", s.sshTarget(), "--",
+	cmd := s.link().Command(runCtx,
 		"sh -c "+shellQuote(guestDiscardSubmissionScript)+" sh "+shellQuote(guestSubmissionRoot)+" "+shellQuote(id))
 	return cmd.Run()
 }

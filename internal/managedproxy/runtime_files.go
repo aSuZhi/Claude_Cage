@@ -3,6 +3,7 @@ package managedproxy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"net"
 	"os"
@@ -76,9 +77,31 @@ func WithRuntimeTransaction(profile string, run func(RuntimeTransaction) error) 
 	return runtimeLock(profile, func() error { return run(RuntimeTransaction{profile}) })
 }
 
-func (tx RuntimeTransaction) Save(candidate *Store) error { return candidate.save(tx.profile) }
+func (tx RuntimeTransaction) Save(candidate *Store) error {
+	_, err := candidate.publish(tx.profile)
+	return err
+}
+
+// Publish retains the CAS identity even when the rename succeeded and its
+// directory sync did not. Only a published candidate may be rolled back.
+func (tx RuntimeTransaction) Publish(candidate *Store) (bool, error) {
+	return candidate.publish(tx.profile)
+}
 func (tx RuntimeTransaction) Restore(candidate, previous Store) error {
-	return sourcesFile(tx.profile).RestoreEnvelopeIfCurrent(previous.wireEnvelope, candidate.wireDigest())
+	_, err := sourcesFile(tx.profile).RestoreEnvelopeIfCurrent(previous.wireEnvelope, candidate.wireDigest())
+	return err
+}
+
+// Rollback restores the main reference only if the prior envelope is visible.
+func (tx RuntimeTransaction) Rollback(cause error, candidate, previous Store, restoreConfig func() error) error {
+	replaced, err := sourcesFile(tx.profile).RestoreEnvelopeIfCurrent(previous.wireEnvelope, candidate.wireDigest())
+	if (err == nil || replaced) && restoreConfig != nil {
+		err = errors.Join(err, restoreConfig())
+	}
+	if err != nil {
+		return fmt.Errorf("代理配置持久化或回滚仍未确认：%w", errors.Join(cause, err))
+	}
+	return fmt.Errorf("代理配置已确认回滚：%w", cause)
 }
 
 func (tx RuntimeTransaction) Start(ctx context.Context, s Store) error {

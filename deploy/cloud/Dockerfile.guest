@@ -29,7 +29,7 @@ RUN sed -i "s#http://deb.debian.org#${DEBIAN_MIRROR}#g" /etc/apt/sources.list.d/
     && printf '%s\n' 'PermitRootLogin no' 'PasswordAuthentication no' \
        'KbdInteractiveAuthentication no' 'AuthenticationMethods publickey' \
        'AuthorizedKeysFile /etc/ssh/cage_authorized_keys' 'AllowTcpForwarding yes' \
-       'GatewayPorts no' 'X11Forwarding no' 'AllowUsers cage cage-control' \
+       'GatewayPorts no' 'X11Forwarding no' 'AllowUsers cage cage-control cage-relay cage-maint' \
        > /etc/ssh/sshd_config.d/10-cage.conf \
     && printf '[Service]\nExecStartPre=\nExecStartPre=/usr/bin/ssh-keygen -A\nExecStartPre=/usr/sbin/sshd -t\n' \
        > /etc/systemd/system/ssh.service.d/10-cage-hostkeys.conf \
@@ -41,6 +41,8 @@ RUN sed -i "s#http://deb.debian.org#${DEBIAN_MIRROR}#g" /etc/apt/sources.list.d/
 
 COPY guest-control.sh /usr/local/lib/cage-control-setup
 RUN /bin/sh /usr/local/lib/cage-control-setup
+COPY account-network.sh account-relay.py /usr/local/lib/cage-control/
+RUN chmod 0444 /usr/local/lib/cage-control/account-network.sh /usr/local/lib/cage-control/account-relay.py
 
 # PID 1 owns its services. Container stop must let systemd stop them in order.
 # Persistent files remain in the same container until an explicit migration.

@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -308,8 +309,7 @@ func (c *GateClient) request(ctx context.Context, command *gateCommand) (GateSta
 	req.Header.Set("Authorization", "Bearer "+c.record.Token)
 	resp, err := client.Do(req)
 	if err != nil {
-		var op *net.OpError
-		if errors.As(err, &op) && op.Op == "dial" && (errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED)) {
+		if offlineGateDial(err) {
 			return state, ErrGateOffline
 		}
 		return state, errors.New("无法连接 VM 外网络门槛控制器")
@@ -329,6 +329,15 @@ func (c *GateClient) request(ctx context.Context, command *gateCommand) (GateSta
 		return GateStatus{}, errors.New("网络门槛状态不属于当前运行实例")
 	}
 	return state, nil
+}
+
+func offlineGateDial(err error) bool {
+	var op *net.OpError
+	if !errors.As(err, &op) || op.Op != "dial" {
+		return false
+	}
+	return errors.Is(op.Err, os.ErrNotExist) || errors.Is(op.Err, syscall.ECONNREFUSED) ||
+		(runtime.GOOS == "windows" && errors.Is(op.Err, syscall.Errno(10061))) // WSAECONNREFUSED for AF_UNIX.
 }
 
 func (c *GateClient) Status(ctx context.Context) (GateStatus, error) { return c.request(ctx, nil) }

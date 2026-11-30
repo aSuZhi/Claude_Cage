@@ -428,15 +428,13 @@ func runMaintenanceScript(ctx context.Context, configPath string, cfg cage.Confi
 	defer stop()
 	s := &Server{profile: profile}
 	forward := fmt.Sprintf("127.0.0.1:%d:%s", maintenancePort, listener.Addr().String())
-	command := "sudo systemd-run --quiet --pipe --wait --collect --unit=cage-maintenance-operation --property=User=cage --property=RuntimeMaxSec=infinity --property=KillMode=control-group --setenv=HOME=/home/cage "
-	command = cfg.GuestProfile.Linux(command) + "--working-directory=" + shellescape.Quote(guestPath(s.environmentDir())) + " /bin/bash -se"
-	cmd := s.sshCommandWithForwarding(ctx, "-o", "ExitOnForwardFailure=yes", "-R", forward, "-T", s.sshTarget(), "--", command)
+	cmd := s.sshCommandWithForwarding(ctx, "-o", "ExitOnForwardFailure=yes", "-R", forward, "-T", "-l", "cage-maint", s.sshTarget(), "--", "maintenance")
 	// The Debian preparer may upgrade APT before the requested installer runs.
 	// Its first transaction sees only the approved distribution snapshot.
 	prepare := cage.VerifiedAPTPrelude() + "\napp_repository=" + shellescape.Quote(opts.aptRepository) +
 		"\napp_fingerprint=" + shellescape.Quote(opts.aptFingerprint) +
 		"\ntrap cage_cleanup_verified_apt EXIT\ncage_check_apt_sources debian\n" + cage.DebianPrepareScript
-	cmd.Stdin = strings.NewReader(maintenanceScriptWithAPTScope(prepare+"\n(\n"+script+"\n)\n", proxy.token, containerenv.Configured(profile), opts.allowedAPTAppID))
+	cmd.Stdin = strings.NewReader("cd -- " + shellescape.Quote(guestPath(s.environmentDir())) + "\n" + maintenanceScriptWithAPTScope(prepare+"\n(\n"+script+"\n)\n", proxy.token, containerenv.Configured(profile), opts.allowedAPTAppID))
 	var output failureOutput
 	cmd.Stdout = output.writer(stdout)
 	cmd.Stderr = output.writer(safeStderr)

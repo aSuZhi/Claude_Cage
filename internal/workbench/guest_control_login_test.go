@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"al.essio.dev/pkg/shellescape"
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
@@ -34,9 +35,15 @@ func TestCLIControlLoginSkipsWorkUserStartup(t *testing.T) {
 		t.Fatal(err)
 	}
 	ledger := filepath.Join(home, "login-ledger")
-	if err := os.WriteFile(filepath.Join(home, ".zshenv"), []byte("echo loaded >> \"$HOME/login-ledger\"\nexport CAGE_FIXTURE_DIRTY=1\n"), 0600); err != nil {
+	for _, rc := range []string{".zshenv", ".bash_profile", ".bashrc", ".profile"} {
+		if err := os.WriteFile(filepath.Join(home, rc), []byte("echo loaded >> \"$HOME/login-ledger\"\nexport CAGE_FIXTURE_DIRTY=1\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(home, "report"), []byte("#!/bin/sh\ntest -z \"$CAGE_FIXTURE_DIRTY\" && printf 'account-%s' \"$1\"\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
+	const entry = "/usr/bin/python3 -I /usr/local/bin/cage-claude-account --controlled-v2"
 	// Run the shipped login and worker scripts. Only the uid transition and
 	// root-owned paths are mapped to the current OS user and temporary files.
 	dispatch := func(name, delimiter string) string {
@@ -84,13 +91,25 @@ func TestCLIControlLoginSkipsWorkUserStartup(t *testing.T) {
 				cmd = exec.Command(sh, "-c", `. "$HOME/.zshenv"; :`)
 			}
 		case "cage-control":
-			cmd = exec.Command(sh, login, "-c", `test -z "$CAGE_FIXTURE_DIRTY" && printf clean`)
+			payload := `test -z "$CAGE_FIXTURE_DIRTY" && printf clean`
+			if strings.Contains(remote, entry) {
+				payload = strings.Replace(remote, entry, `/bin/sh "$HOME/report"`, 1)
+			}
+			cmd = exec.Command(sh, login, "-c", payload)
 		default:
 			return 1
 		}
 		cmd.Dir = home
 		cmd.Env = append(os.Environ(), "HOME="+filepath.ToSlash(home), "ZDOTDIR="+filepath.ToSlash(home), "CAGE_FIXTURE_DIRTY=outside")
 		result, err := cmd.CombinedOutput()
+		if user == "cage-control" && strings.Contains(remote, entry) {
+			if err != nil {
+				t.Errorf("account dispatch: %s %v", result, err)
+				return 1
+			}
+			ch.Write(result)
+			return 0
+		}
 		if err != nil || user == "cage-control" && string(result) != "clean" {
 			t.Errorf("login dispatcher %s: %s %v", user, result, err)
 			return 1
@@ -135,7 +154,7 @@ func TestCLIControlLoginSkipsWorkUserStartup(t *testing.T) {
 		}
 		return 1
 	})
-	if err := s.link().Command(t.Context(), ":").Run(); err != nil {
+	if err := s.sshCommand(t.Context(), "-T", s.sshTarget(), "--", ":").Run(); err != nil {
 		t.Fatal(err)
 	}
 	if data, err := os.ReadFile(ledger); err != nil || len(data) == 0 {
@@ -143,6 +162,20 @@ func TestCLIControlLoginSkipsWorkUserStartup(t *testing.T) {
 	}
 	if err := os.Remove(ledger); err != nil {
 		t.Fatal(err)
+	}
+	id := strings.Repeat("a", 24)
+	for _, tc := range []struct {
+		mode string
+		cmd  *exec.Cmd
+	}{
+		{"login", s.link().terminalCommand(t.Context(), true, managedClaudeTerminalScript(filepath.ToSlash(home), id, "", true))},
+		{"run", s.link().terminalCommand(t.Context(), true, managedClaudeTerminalScript(filepath.ToSlash(home), id, strings.Repeat("1", 64), false))},
+		{"snapshot", s.link().Command(t.Context(), claudeSnapshotCommand("default"))},
+		{"usage", s.link().Command(t.Context(), claudeGuestReportCommand("default", strings.Repeat("1", 64)))},
+	} {
+		if out, err := tc.cmd.Output(); err != nil || strings.TrimSpace(string(out)) != "account-"+tc.mode {
+			t.Fatal("managed operation went through a login profile", tc.mode, string(out), err)
+		}
 	}
 	for _, oneShot := range []bool{false, true} {
 		if oneShot {
@@ -164,5 +197,20 @@ func TestCLIControlLoginSkipsWorkUserStartup(t *testing.T) {
 	}
 	if _, err := os.Stat(ledger); !os.IsNotExist(err) {
 		t.Fatal("control login sourced the work user's .zshenv", err)
+	}
+}
+
+func TestCLIChannelCommandFitsWindows(t *testing.T) {
+	// Leave room in CreateProcessW's 32767 UTF-16 limit for SSH paths and the
+	// login-shell quoting around this command.
+	// The helper itself travels on standard input, so neither command line
+	// grows with it.
+	for _, command := range []string{cliChannelCommand("launch", `{"id":"`+"00000000-0000-4000-8000-000000000000"+`","prefix":["claude"]}`), cliChannelInstallCommand()} {
+		if size := len(utf16.Encode([]rune(command))); size > 2000 {
+			t.Fatalf("channel command uses %d UTF-16 units", size)
+		}
+	}
+	if strings.Contains(cliChannelCommand("discover", "-"), "decompress") {
+		t.Fatal("helper source must not travel on the command line")
 	}
 }

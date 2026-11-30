@@ -83,13 +83,25 @@ func (g *guestLink) ssh(ctx context.Context, forwarding bool, args ...string) *e
 }
 
 func (g *guestLink) Command(ctx context.Context, remote string) *exec.Cmd {
-	return g.ssh(ctx, false, "-T", g.place.sshTarget(), "--", remote)
+	return g.controlCommand(ctx, "-T", remote)
 }
 
 // Control SSH authenticates to a separate system account with a root-owned
 // home and login shell. The dispatcher drops to the work UID without a login.
 func (g *guestLink) controlCommand(ctx context.Context, terminal, remote string) *exec.Cmd {
 	return g.ssh(ctx, false, terminal, "-l", "cage-control", g.place.sshTarget(), "--", remote)
+}
+
+func (g *guestLink) terminalCommand(ctx context.Context, managed bool, script string) *exec.Cmd {
+	if managed {
+		return g.controlCommand(ctx, "-tt", script)
+	}
+	return g.ssh(ctx, false, "-tt", g.place.sshTarget(), "--", script)
+}
+
+func (g *guestLink) accountRelayCommand(ctx context.Context, id, nonce, target, auth string) *exec.Cmd {
+	forward := "/run/cage-relay-forward/" + nonce + ":" + target
+	return g.ssh(ctx, true, "-T", "-l", "cage-relay", "-o", "ExitOnForwardFailure=yes", "-R", forward, g.place.sshTarget(), "--", "account-relay "+id+" "+nonce+" "+auth)
 }
 
 func (g *guestLink) Run(ctx context.Context, script string) ([]byte, error) {

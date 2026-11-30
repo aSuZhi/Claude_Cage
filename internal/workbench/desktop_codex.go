@@ -23,29 +23,27 @@ var desktopCodexHelper string
 
 // The host owns each project's grant. A tool invocation cannot supply a path,
 // choose another account, or select a Codex thread. The adapter is installed
-// in the guest user's private directory, outside every shared repository.
+// in the root-owned channel directory. Only its sockets and state use HOME.
 func (s *Server) desktopCodexRPC(ctx context.Context, mode string, input, output any) error {
 	ctx, cancel := context.WithTimeout(ctx, 18*time.Second)
 	defer cancel()
-	const bootstrap = `import hashlib,os,pathlib,sys,tempfile
-p=pathlib.Path.home()/".local/share/project-collaboration/connector.py"
-if sys.argv[1]=="install":
- data=sys.stdin.buffer.read(65537)
- if hashlib.sha256(data).hexdigest()!=sys.argv[2]: sys.exit(1)
- p.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
- with tempfile.NamedTemporaryFile(dir=p.parent,delete=False) as f:
-  f.write(data)
- os.replace(f.name,p)
- sys.exit(0)
-if not p.is_file() or hashlib.sha256(p.read_bytes()).hexdigest()!=sys.argv[2]: sys.exit(1)
-os.execv(sys.executable,[sys.executable,"-I",str(p),sys.argv[1]])`
-	script := shellescape.QuoteCommand([]string{"python3", "-I", "-c", bootstrap, mode, fmt.Sprintf("%x", sha256.Sum256([]byte(desktopCodexHelper)))})
-	data := []byte(desktopCodexHelper)
-	if mode != "install" {
-		var err error
-		if data, err = json.Marshal(input); err != nil {
-			return err
-		}
+	if mode == "install" {
+		return s.installCLIChannel(ctx)
+	}
+	// The connector registered in the CLI must remain immutable even when
+	// the CLI later invokes it independently of this RPC.
+	path := terminalChannelDirectory + "/desktop-codex.py"
+	bootstrap := `import hashlib,pathlib,stat,sys,runpy
+` + cliChannelOwnershipCheck + `
+p=pathlib.Path(sys.argv[1])
+if not all(protected(d,stat.S_ISDIR) for d in (p.parent.parent.parent,p.parent.parent,p.parent)):sys.exit(1)
+if not protected(p,stat.S_ISREG) or hashlib.sha256(p.read_bytes()).hexdigest()!=sys.argv[3]:sys.exit(1)
+sys.argv=sys.argv[1:3]
+runpy.run_path(str(p),run_name="__main__")`
+	script := shellescape.QuoteCommand([]string{"/usr/bin/python3", "-I", "-c", bootstrap, path, mode, fmt.Sprintf("%x", sha256.Sum256([]byte(desktopCodexHelper)))})
+	data, err := json.Marshal(input)
+	if err != nil {
+		return err
 	}
 	unavailable := errors.New("Desktop Code connector unavailable")
 	var buf bytes.Buffer
@@ -58,7 +56,7 @@ os.execv(sys.executable,[sys.executable,"-I",str(p),sys.argv[1]])`
 		}
 		buf.Write(reply.stdout)
 	} else {
-		cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", script)
+		cmd := s.link().Command(ctx, script)
 		cmd.Stdin = bytes.NewReader(data)
 		cmd.Stdout = &boundedStatusWriter{buffer: &buf, remaining: 1 << 20}
 		cmd.WaitDelay = 2 * time.Second

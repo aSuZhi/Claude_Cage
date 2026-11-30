@@ -250,20 +250,20 @@ func (s Store) wireDigest() [32]byte {
 	return sha256.Sum256(s.wireEnvelope)
 }
 
-func (s *Store) save(profile string) error {
+func (s *Store) publish(profile string) (bool, error) {
 	b, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer clear(b)
 	if len(b) > maxStoreSize {
-		return errors.New("代理来源配置总大小超过 32 MiB，请减少来源或节点；原配置已保留")
+		return false, errors.New("代理来源配置总大小超过 32 MiB，请减少来源或节点；原配置已保留")
 	}
 	wire, err := sourcesFile(profile).SaveEnvelopeIfCurrent(b, s.wireDigest())
-	if err == nil {
-		s.wireEnvelope = wire
+	if wire.Replaced {
+		s.wireEnvelope = wire.Wire
 	}
-	return err
+	return wire.Replaced, err
 }
 func (s Store) Endpoint() string { return fmt.Sprintf("socks5://cage:%s@127.0.0.1:%d", s.Auth, s.Port) }
 func (s Store) Find(id string) (Node, bool) {

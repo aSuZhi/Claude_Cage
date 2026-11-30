@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"al.essio.dev/pkg/shellescape"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
 	"github.com/google/uuid"
 )
@@ -43,7 +44,7 @@ func resumeChannelRequest(record *mobileRecord) map[string]any {
 // guest by digest. Command lines then stay small on every host: Windows limits
 // CreateProcessW to 32767 UTF-16 units, including the ssh.exe arguments.
 var cliChannelBundle = sync.OnceValue(func() []byte {
-	helper, _ := json.Marshal([]string{cliChannelHelper, terminalJobHelper, mobileCLIIdentity})
+	helper, _ := json.Marshal([]string{cliChannelHelper, terminalJobHelper, mobileCLIIdentity, cage.ClientRuntimeHelper, desktopCodexHelper})
 	var compressed bytes.Buffer
 	writer, _ := gzip.NewWriterLevel(&compressed, gzip.BestCompression)
 	_, _ = writer.Write(helper)
@@ -60,7 +61,7 @@ const cliChannelMissing = 75
 var cliChannelTimeout = 15 * time.Second
 
 func cliChannelDigest() string {
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(cliChannelHelper+terminalJobHelper+mobileCLIIdentity+cliResumePrompt+claudeAccountResumePrompt)))
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(cliChannelHelper+terminalJobHelper+mobileCLIIdentity+cage.ClientRuntimeHelper+desktopCodexHelper+cliResumePrompt+claudeAccountResumePrompt)))
 }
 
 const terminalChannelDirectory = "/usr/local/lib/cage-cli-channel"
@@ -90,8 +91,8 @@ d.mkdir(exist_ok=True,mode=0o755)
 if not protected(d,stat.S_ISDIR):sys.exit(2)
 os.chmod(d,0o755)
 p=d/"%s.py"
-core,job,provider=json.loads(gzip.decompress(b))
-for target,source in [(p.with_suffix(".terminal.py"),job),(p.with_suffix(".provider.py"),provider),(p,core)]:
+core,job,provider,runtime,connector=json.loads(gzip.decompress(b))
+for target,source in [(d/"desktop-codex.py",connector),(p.with_suffix(".terminal.py"),job),(p.with_suffix(".provider.py"),provider),(p.with_suffix(".runtime.py"),runtime),(p,core)]:
  if not target.is_symlink() and target.is_file():
   st=target.stat()
   if st.st_uid==os.geteuid() and stat.S_IMODE(st.st_mode)==0o444 and st.st_size==len(source.encode()) and target.read_bytes()==source.encode():continue
@@ -204,7 +205,7 @@ p=pathlib.Path(sys.argv[1])
 d=p.parent
 try:
  if not all(protected(path,stat.S_ISDIR) for path in (d.parent.parent,d.parent,d)):sys.exit(2)
- if not all(protected(path,stat.S_ISREG) for path in (p,p.with_suffix(".provider.py"),p.with_suffix(".terminal.py"))):sys.exit(2)
+ if not all(protected(path,stat.S_ISREG) for path in (p,p.with_suffix(".provider.py"),p.with_suffix(".terminal.py"),p.with_suffix(".runtime.py"))):sys.exit(2)
 except FileNotFoundError:sys.exit(` + fmt.Sprint(cliChannelMissing) + `)
 sys.argv=sys.argv[1:]
 runpy.run_path(str(p),run_name="__main__")`

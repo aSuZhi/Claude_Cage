@@ -88,7 +88,7 @@ func (s *Server) installTailnet(register bool) error {
 	if err != nil {
 		return err
 	}
-	cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", "/bin/bash -c "+shellescape.Quote(script))
+	cmd := s.link().Command(ctx, "/bin/bash -c "+shellescape.Quote(script))
 	cmd.Stdin = reader
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard

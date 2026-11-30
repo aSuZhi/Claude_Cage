@@ -1,6 +1,7 @@
 """Keep controller state outside the environment passed to external programs."""
 import hashlib
 import json
+import re
 import os
 from pathlib import Path
 import runpy
@@ -23,6 +24,168 @@ _remote_windows = os.name == "nt" and _context.get("CAGE_REMOTE_APP_CONTAINER") 
 # Python 3.13's Windows 0700 ACL omits the package SID. Inherit the existing
 # package-private ACL instead; this does not grant access to any other identity.
 PRIVATE_MODE = 0o777 if _remote_windows else 0o700
+
+
+# These are installation locations, never entries from the work user's PATH.
+SYSTEM_BIN = Path("/usr/local/libexec/cage-cli/bin" if sys.platform == "darwin" else "/usr/local/bin")
+SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
+
+
+def protected_program(path):
+    if not path.is_absolute():
+        raise ValueError("Expected an absolute system path")
+
+    def verified(p, links=0):
+        if links > 32:
+            raise ValueError("Invalid system program link")
+        if p == p.parent:
+            return p
+        parent = verified(p.parent, links)
+        current = parent / p.name
+        info = current.lstat()
+        if info.st_uid != 0:
+            raise ValueError("System program must be owned by root")
+        if stat.S_ISLNK(info.st_mode):
+            return verified(parent / os.readlink(current), links + 1)
+        if info.st_mode & 0o022:
+            raise ValueError("System program must not be writable by other users")
+        return current
+
+    candidate = verified(path)
+    if not candidate.is_file() or not os.access(candidate, os.X_OK):
+        raise ValueError("System program is not executable")
+    # Preserve argv[0] for trusted multi-call entry points (notably cage-open).
+    return str(path)
+
+
+def trusted_cli(context):
+    if os.name != "nt":
+        return protected_program(SYSTEM_BIN / "claude")
+    value = context.get("CAGE_CLI_BINARY")
+    if not isinstance(value, str) or not value:
+        raise ValueError("Controller CLI path is missing")
+    path = Path(value)
+    if (not path.is_absolute() or not re.fullmatch("[a-zA-Z]:", path.drive) or ".." in path.parts
+            or path.suffix.lower() != ".exe" or any(":" in part for part in path.parts[1:])):
+        raise ValueError("Invalid controller CLI path")
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError("Expected a regular controller CLI executable")
+    return str(path)
+
+
+def cli_search_path():
+    if os.name != "nt":
+        return SYSTEM_PATH
+    import ctypes
+    directory = ctypes.create_unicode_buffer(32768)
+    if not 0 < ctypes.windll.kernel32.GetSystemDirectoryW(directory, len(directory)) < len(directory):
+        raise ValueError("System directory unavailable")
+    return directory.value
+
+
+# Accept only literal dotenv assignments. Unsupported shell syntax makes the
+# provider unknown. Never substitute a command, source a file, or import PATH.
+_PROVIDER_DATA = {"CLAUDE_CONFIG_DIR", "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY",
+                  "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK",
+                  "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_GATEWAY",
+                  "ANTHROPIC_PROFILE", "ANTHROPIC_CONFIG_DIR", "ANTHROPIC_FEDERATION_RULE_ID",
+                  "NODE_TLS_REJECT_UNAUTHORIZED"}
+
+
+def _read_provider_file(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return b""
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 1 << 20:
+            raise ValueError("Invalid provider configuration file")
+        raw = stream.read((1 << 20) + 1)
+    if len(raw) > 1 << 20 or b"\x00" in raw:
+        raise ValueError("Invalid provider configuration file")
+    return raw
+
+
+def _literal_provider_environment(text):
+    # Cage's env writer uses adjacent quoted literals, including multiline
+    # single quotes. Accept comments only between records or after a space.
+    blank = re.compile(r"[ \t]*(?:#[^\n]*)?(?:\n|\Z)")
+    assignment = re.compile(r"[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z_0-9]*)=")
+    part = re.compile(r"""'([^']*)'|"([^"\\]*)"|([^\s'"\\;&|<>()]+)""")
+    result = {}
+    pos = 0
+    while pos < len(text):
+        empty = blank.match(text, pos)
+        if empty:
+            pos = empty.end()
+            continue
+        record = assignment.match(text, pos)
+        if not record:
+            raise ValueError("Expected a literal provider assignment")
+        key = record[1]
+        pos = record.end()
+        parts = []
+        while token := part.match(text, pos):
+            single, double, bare = token.groups()
+            if single is not None:
+                literal = single
+            else:
+                literal = double if double is not None else bare
+                if key == "CLAUDE_CONFIG_DIR" and not parts:
+                    prefixes = ("$HOME", "${HOME}") if double is not None else ("$HOME", "${HOME}", "~")
+                    for prefix in prefixes:
+                        if literal == prefix or literal.startswith(prefix + "/"):
+                            literal = str(Path.home()) + literal[len(prefix):]
+                            break
+                if "$" in literal or "`" in literal or bare and literal.startswith("~"):
+                    raise ValueError("Dynamic provider environment is not supported")
+            parts.append(literal)
+            pos = token.end()
+        if pos < len(text):
+            if text[pos] not in " \t\n" or not (end := blank.match(text, pos)):
+                raise ValueError("Unexpected command in provider environment")
+            pos = end.end()
+        if key in _PROVIDER_DATA:
+            result[key] = "".join(parts)
+    return result
+
+
+def default_provider_data():
+    if os.name == "nt":
+        return {}
+    raw = _read_provider_file(Path.home() / ".agent-vm.env")
+    values = _literal_provider_environment(raw.decode("utf-8").replace("\r\n", "\n"))
+    settings = _read_provider_file(Path.home() / ".claude/settings.json")
+    if settings:
+        conf = json.loads(settings)
+        if not isinstance(conf, dict) or not isinstance(conf.get("env", {}), dict):
+            raise ValueError("Invalid provider settings")
+        if any(conf.get(k) for k in ("apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "otelHeadersHelper")):
+            raise ValueError("Dynamic provider identity cannot be verified as data")
+        for key, value in conf.get("env", {}).items():
+            if key in _PROVIDER_DATA:
+                if not isinstance(value, str):
+                    raise ValueError("Invalid provider setting")
+                if key in values and values[key] != value:
+                    raise ValueError("Conflicting provider settings")
+                values[key] = value
+    if any(ord(c) < 32 or ord(c) == 127 for value in values.values() for c in value):
+        raise ValueError("Invalid provider setting")
+    endpoint = values.get("ANTHROPIC_BASE_URL")
+    if endpoint:
+        url = urlsplit(endpoint)
+        if (url.scheme != "https" or not url.hostname or url.port == 0 or url.username is not None or
+                url.password is not None or url.netloc.endswith(":") or "\\" in endpoint or "?" in endpoint or "#" in endpoint or
+                any(ord(c) <= 32 or ord(c) == 127 for c in endpoint)):
+            raise ValueError("Unapproved provider transport")
+    if values.get("NODE_TLS_REJECT_UNAUTHORIZED") == "0":
+        raise ValueError("Unapproved provider transport")
+    directory = values.get("CLAUDE_CONFIG_DIR")
+    if directory and not Path(directory).is_absolute():
+        raise ValueError("Expected absolute Claude configuration directory")
+    return values
 
 
 class RuntimePathConflict(ValueError):
@@ -185,19 +348,32 @@ def command_text(script, args=()):
     return subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
 
 
-def environment(values):
+def environment(values, *, managed=False):
     clean = {key: value for key, value in values.items() if not key.upper().startswith("CAGE_")}
     clean["DISABLE_AUTOUPDATER"] = "1"
-    if "PATH" in clean:
+    if managed:
+        # Applies to the account CLI, its post-exit shell and secondary system
+        # tools. A caller's loader hooks must not survive a fixed binary path.
+        denied = {"BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "PROMPT_COMMAND", "CDPATH",
+                  "NODE_OPTIONS", "NODE_PATH", "BROWSER", "TERMINAL_LOGIN_ID", "TERMINAL_ACCOUNT_ID",
+                  "TERMINAL_ROUTE_ID", "TERMINAL_LOGIN_CONNECTION"}
+        clean = {key: value for key, value in clean.items()
+                 if key.upper() not in denied and not key.upper().startswith(("LD_", "DYLD_", "PYTHON", "BASH_FUNC_"))}
+        clean["PATH"] = cli_search_path()
+        if os.name == "nt":
+            clean["NoDefaultCurrentDirectoryInExePath"] = "1"
+        else:
+            clean["SHELL"] = "/bin/sh"
+    elif "PATH" in clean:
         clean["PATH"] = os.pathsep.join(path(entry) if entry else entry for entry in clean["PATH"].split(os.pathsep))
     for key in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_GIT_BASH_PATH", "XDG_RUNTIME_DIR", "XAUTHORITY"):
         if clean.get(key):
             clean[key] = path(clean[key])
     browser = clean.get("BROWSER", "")
     connection = values.get("CAGE_LOGIN_CONNECTION")
-    if connection and not browser and os.name != "nt":
+    if not managed and connection and not browser and os.name != "nt":
         browser = "/usr/local/libexec/cage-cli/bin/cage-open" if sys.platform == "darwin" else "/usr/local/bin/cage-open"
-    if browser and (connection or "cage" in browser.lower()) and Path(browser).is_file():
+    if not managed and browser and (connection or "cage" in browser.lower()) and Path(browser).is_file():
         clean["BROWSER"] = launcher(browser, executable=True, login_config=clean.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
     for key, prefix in (("PULSE_SERVER", "unix:"), ("IBUS_ADDRESS", "unix:path=")):
         value = clean.get(key, "")
@@ -272,5 +448,34 @@ class CodexMailbox:
             return {"ok": True}
 
 
+def account_browser(args, env):
+    if len(args) != 1:
+        raise ValueError("Invalid browser request")
+    owner = env.get("TERMINAL_ACCOUNT_ID", "")
+    login = env.get("TERMINAL_LOGIN_ID", "")
+    route = env.get("TERMINAL_ROUTE_ID", "")
+    if any(not re.fullmatch("[0-9a-f]{24}", value) for value in (owner, login, route) if value):
+        raise ValueError("Invalid account browser binding")
+    opener = SYSTEM_BIN / "cage-open"
+    if route:
+        opener = Path("/usr/local/lib/account-routes") / route / "open"
+    argv = (["--account-id", owner] if owner else []) + (["--login-id", login] if login else [])
+    if env.get("TERMINAL_LOGIN_CONNECTION") and not login:
+        config = Path(env.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+        record_login_open(config, env["TERMINAL_LOGIN_CONNECTION"], args)
+    program = protected_program(opener)
+    os.execve(program, [program, *argv, *args], {**env,"PATH":cli_search_path()})
+
+
 if __name__ == "__main__":
-    os.execvpe(sys.argv[1], sys.argv[1:], environment(os.environ))
+    if sys.argv[1:2] == ["--account-browser"]:
+        account_browser(sys.argv[2:], os.environ)
+    elif sys.argv[1:2] == ["--official-cli"]:
+        program = trusted_cli(_context)
+        env = environment({**os.environ, **default_provider_data()}, managed=True)
+        args = sys.argv[2:]
+        if args[:1] == ["auth"]:
+            args = ["--setting-sources", "", "--settings", '{"disableAllHooks":true}', *args]
+        os.execve(program, [program, *args], env)
+    else:
+        os.execvpe(sys.argv[1], sys.argv[1:], environment(os.environ))

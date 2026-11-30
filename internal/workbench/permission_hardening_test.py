@@ -44,6 +44,7 @@ def linux_channel(home):
           "__builtins__": {**vars(builtins), "__import__": guest_import}}
     exec(compile(source.read_bytes(), str(source), "exec"), ns)
     ns["ROOT"] = home / "state" / "channels"
+    ns["client_runtime"] = lambda: {"trusted_cli":lambda _:str(home/"bin/claude"),"default_provider_data":dict}
     return ns
 
 
@@ -56,6 +57,7 @@ class PermissionHardeningTests(unittest.TestCase):
             script = system / "lib/cage-cli-channel" / ("a" * 64 + ".py")
             script.parent.mkdir(parents=True)
             channel["__file__"] = str(script)
+            channel["client_runtime"] = lambda: {"trusted_cli": lambda _: str(system.resolve()/"bin/claude"),"default_provider_data":dict}
             provider = script.with_suffix(".provider.py")
             provider.write_text(
                 "import tempfile\ninteractive_settings_file = tempfile.TemporaryFile\n"
@@ -125,8 +127,8 @@ class PermissionHardeningTests(unittest.TestCase):
             ns = linux_channel(home)
             history_root = ns["ROOT"].parent / "cli-account-switches"
             account_helper = home / "cage-claude-account"
-            account_helper.write_text("FROZEN_TERMINAL_VERSION = 1\ndef profile(name): return name\ndef has_status_line(_): return True\n", encoding="utf8")
-            ns.update(client_runtime=lambda: {"command_text": lambda *_: "fixture",
+            account_helper.write_text("FROZEN_TERMINAL_VERSION = 2\ndef profile(name): return name\ndef has_status_line(_): return True\n", encoding="utf8")
+            ns.update(client_runtime=lambda: {"trusted_cli":lambda _:str(home/"claude"), "SYSTEM_BIN":home, "protected_program":str, "command_text": lambda *_: "fixture",
                 "command": lambda *_: ["fixture"], "path": str, "environment": dict},
                 migrate_cage_policy=lambda: True, process_birth=lambda _: "fixture",
                 subprocess=types.SimpleNamespace(run=Mock(return_value=types.SimpleNamespace(returncode=0,stdout="[]"))),
@@ -149,7 +151,7 @@ class PermissionHardeningTests(unittest.TestCase):
                         req.update(switch_id=connection, resume_transcript=str(history), continue_after_switch=True)
                     ns["launch"](req)
                     cmd = ns["os"].execvpe.call_args.args[1]
-                    self.assertEqual(cmd[:5], prefix)
+                    self.assertEqual(cmd[:8], ["/usr/bin/env",prefix[1],sys.executable,"-I",prefix[2],"run",account,"--cage-frozen-interactive"])
                     self.assertEqual(cmd[cmd.index("--permission-mode")+1], "manual" if resumed else mode)
                     self.assertEqual(cmd.count("--permission-mode"), 1)
                     self.assertIn("--allow-dangerously-skip-permissions", cmd)

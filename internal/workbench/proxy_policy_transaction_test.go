@@ -6,9 +6,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/Lee-xeo/Claude-Cage/internal/durable"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -146,5 +148,103 @@ func TestExitPolicyFailureRestoresPublishedPair(t *testing.T) {
 	winner := read(storePath)
 	if err := s.saveExitPolicyConfig(old, old, nil); !errors.Is(err, host.ErrStoreChanged) || !bytes.Equal(winner, read(storePath)) {
 		t.Fatal("same-revision stale update overwrote winner", err)
+	}
+}
+
+func TestConfigRollsBackAfterUnconfirmedSourceRestore(t *testing.T) {
+	s := testServer(t)
+	old, err := loadConfig(s.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(path string) []byte {
+		t.Helper()
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	path := filepath.Join(managedproxy.Dir(s.profile), "sources.json")
+	before, config := read(path), read(s.configPath)
+	next := old
+	next.ExitPolicy = cage.ExitPolicy{Mode: "static", Scope: "country", IP: "192.0.2.2"}.Normalized()
+	syncDir := durable.SyncDir
+	t.Cleanup(func() { durable.SyncDir = syncDir })
+	fault := errors.New("rollback sync failed")
+	err = s.saveExitPolicyConfig(old, next, func() error {
+		durable.SyncDir = func(dir string) error {
+			if dir == filepath.Dir(path) {
+				return fault
+			}
+			return syncDir(dir)
+		}
+		return errors.New("final settings write refused")
+	})
+	if !errors.Is(err, fault) || !strings.Contains(err.Error(), "未确认") || !bytes.Equal(before, read(path)) || !bytes.Equal(config, read(s.configPath)) {
+		t.Fatal("partial restore was not classified or config was left behind", err)
+	}
+}
+
+func TestWorkbenchSourcePublishedBeforeSyncFailure(t *testing.T) {
+	for _, path := range []string{"settings", "activation"} {
+		t.Run(path, func(t *testing.T) {
+			s := testServer(t)
+			storePath := filepath.Join(managedproxy.Dir(s.profile), "sources.json")
+			read := func(path string) []byte {
+				t.Helper()
+				b, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return b
+			}
+			wire, main := read(storePath), read(s.configPath)
+			cfg, err := loadConfig(s.configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := managedproxy.Load(s.profile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			syncDir := durable.SyncDir
+			t.Cleanup(func() { durable.SyncDir = syncDir })
+			fault := errors.New("published store flush failed")
+			flushes := 0
+			durable.SyncDir = func(dir string) error {
+				if dir == filepath.Dir(storePath) {
+					flushes++
+					if flushes == 1 {
+						if bytes.Equal(read(storePath), wire) {
+							t.Fatal("candidate not published before injected failure")
+						}
+						return fault
+					}
+				}
+				return syncDir(dir)
+			}
+			if path == "settings" {
+				next := cfg
+				next.ExitPolicy.IP = "192.0.2.1"
+				err = s.saveExitPolicyConfig(cfg, next, func() error { t.Fatal("settings committed past failed sync"); return nil })
+			} else {
+				validate, start := validateProxyCore, startProxyCore
+				t.Cleanup(func() { validateProxyCore, startProxyCore = validate, start })
+				validateProxyCore = func(context.Context, string, managedproxy.Store) error { return nil }
+				startProxyCore = func(managedproxy.RuntimeTransaction, context.Context, managedproxy.Store) error {
+					t.Fatal("started past failed sync")
+					return nil
+				}
+				err = s.applyProxy(p, cfg, nil, false)
+			}
+			if !errors.Is(err, fault) || !strings.Contains(err.Error(), "已确认回滚") || flushes != 2 ||
+				!bytes.Equal(read(storePath), wire) || !bytes.Equal(read(s.configPath), main) {
+				t.Fatal("inconsistent rollback", flushes, err)
+			}
+			if _, err := cage.Load(s.configPath); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

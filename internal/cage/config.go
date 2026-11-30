@@ -3,6 +3,7 @@ package cage
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"github.com/Lee-xeo/Claude-Cage/internal/host"
@@ -127,7 +128,11 @@ func writeConfigReference(path string, c Config) error {
 }
 
 func replaceConfigBytes(path string, c Config, raw []byte) error {
-	return host.ReplacePrivate(path, raw, func(check []byte) error {
+	_, err := replaceConfigBytesWithResult(path, c, raw)
+	return err
+}
+func replaceConfigBytesWithResult(path string, c Config, raw []byte) (bool, error) {
+	return host.ReplacePrivateWithResult(path, raw, func(check []byte) error {
 		copy, err := decodeConfig(check)
 		if err != nil || copy.ProxyURL != c.ProxyURL || copy.ProxyRevision != c.ProxyRevision {
 			return errors.New("主配置写入核验失败")
@@ -135,11 +140,11 @@ func replaceConfigBytes(path string, c Config, raw []byte) error {
 		return nil
 	})
 }
-func Load(path string) (Config, error) { return loadConfigFile(path, false) }
+func Load(path string) (Config, error) { return loadConfigFile(path, false, nil) }
 
 // Only the node manager may repair a split commit. It already revoked the
 // old route before updating its source store. Never resolve a stale revision.
-func LoadForProxyRepair(path string) (Config, error) { return loadConfigFile(path, true) }
+func LoadForProxyRepair(path string) (Config, error) { return loadConfigFile(path, true, nil) }
 
 func readConfigBytes(path string) ([]byte, error) {
 	f, err := host.OpenSharedRead(path)
@@ -158,13 +163,16 @@ func readConfigBytes(path string) ([]byte, error) {
 	return raw, nil
 }
 
-func loadConfigFile(path string, repair bool) (Config, error) {
+func loadConfigFile(path string, repair bool, digest *[32]byte) (Config, error) {
 	read := func() (Config, error) {
 		raw, err := readConfigBytes(path)
 		if err != nil {
 			return Config{}, err
 		}
 		defer clear(raw)
+		if digest != nil {
+			*digest = sha256.Sum256(raw)
+		}
 		return decodeConfig(raw)
 	}
 	c, err := read()
@@ -203,6 +211,10 @@ func loadConfigFile(path string, repair bool) (Config, error) {
 				return errors.New("旧代理凭据或版本与受保护来源库不一致，原配置已保留")
 			}
 			if err = writeConfigReference(path, disk); err != nil {
+				return err
+			}
+			if digest != nil {
+				c, err = read()
 				return err
 			}
 			c = disk

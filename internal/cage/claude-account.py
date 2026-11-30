@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -I
 """Launch the official guest CLI and export only its subscription status fields."""
 import runpy
 from datetime import datetime
@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -35,7 +36,7 @@ if os.name == "nt":
 else:
     import fcntl
 
-SHIM = "/usr/local/lib/cage-claude-bin"
+BROWSER_BIN = Path("/usr/local/lib/terminal-tools")
 OPEN = "/usr/local/libexec/cage-cli/bin/cage-open" if sys.platform == "darwin" else "/usr/local/bin/cage-open"
 HELPER = "/usr/local/bin/cage-claude-account"
 DEFAULT = "default"
@@ -80,12 +81,10 @@ def config_directory(base):
 
 def cli_environment(base):
     env = dict(os.environ, DISABLE_AUTOUPDATER="1")
-    # Executing the real binary must never recurse into the terminal's claude shim.
-    path = [p for p in env.get("PATH", os.defpath).split(os.pathsep) if p and p != SHIM]
-    env["PATH"] = os.pathsep.join([str(Path.home() / ".local/bin"), *path])
-    if sys.platform == "darwin" and Path("/usr/local/libexec/cage-cli/bin/claude").is_file():
-        env["PATH"] = "/usr/local/libexec/cage-cli/bin:/usr/local/bin:" + env["PATH"]
+    if env.get("NODE_TLS_REJECT_UNAUTHORIZED") == "0":
+        raise ValueError("Unapproved CLI transport")
     if base.name == DEFAULT:
+        env.update(_runtime["default_provider_data"]())
         # Let Claude resolve its normal ~/.claude.json and ~/.claude itself.
         # Preserve provider variables: an API-authenticated shell is not a
         # signed-in default subscription, even if a previous login exists.
@@ -96,19 +95,36 @@ def cli_environment(base):
         inherited = env.get("CLAUDE_CONFIG_DIR")
         if inherited and Path(inherited).resolve() == (Path.home() / ".claude").resolve():
             del env["CLAUDE_CONFIG_DIR"]
-        return _runtime["environment"](env)
+        return _runtime["environment"](env, managed=True)
     env["CLAUDE_CONFIG_DIR"] = str(config_directory(base))
     for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
                  "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
-                 "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_GATEWAY"):
+                 "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_GATEWAY", "ANTHROPIC_PROFILE", "ANTHROPIC_CONFIG_DIR",
+                 "ANTHROPIC_FEDERATION_RULE_ID"):
         env.pop(name, None)
-    return _runtime["environment"](env)
+    return _runtime["environment"](env, managed=True)
 
 
-def identity(binary, env, cwd, settings=(), timeout=10, pass_fds=()):
+def default_subscription_environment(env):
+    default = Path.home() / ".claude"
+    directory = Path(env.get("CLAUDE_CONFIG_DIR") or default)
+    alternatives = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+                    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+                    "CLAUDE_CODE_USE_GATEWAY", "ANTHROPIC_PROFILE", "ANTHROPIC_CONFIG_DIR",
+                    "ANTHROPIC_FEDERATION_RULE_ID")
+    return (directory.resolve() == default.resolve()
+            and env.get("ANTHROPIC_BASE_URL", "").rstrip("/") in ("", "https://api.anthropic.com")
+            and not any(env.get(key) for key in alternatives)
+            and env.get("NODE_TLS_REJECT_UNAUTHORIZED") != "0")
+
+
+AUTH_SETTINGS = ["--setting-sources", "", "--settings", '{"disableAllHooks":true}']
+
+
+def identity(binary, env, cwd, settings=None, timeout=10, pass_fds=()):
     sink = subprocess.PIPE if _controller_context.get("CAGE_REMOTE_APP_CONTAINER") == "1" else subprocess.DEVNULL
     try:
-        result = subprocess.run([_runtime["path"](binary), *settings, "auth", "status"], cwd=cwd, env=env, timeout=timeout,
+        result = subprocess.run([binary, *(AUTH_SETTINGS if settings is None else settings), "auth", "status"], cwd=cwd, env=env, timeout=timeout,
                                 stdin=sink, stdout=subprocess.PIPE, stderr=sink, pass_fds=pass_fds)
     except subprocess.TimeoutExpired as error:
         raise SubscriptionStatusTimeout("Subscription status timed out") from error
@@ -154,7 +170,10 @@ def recover_login(binary, target, source_id, expected, *, archive=False):
             return current
         if archive or subject(current) is not None:
             return {"logged_in": False}
-    authenticated = identity(binary, cli_environment(source), Path.home())
+    source_env = cli_environment(source)
+    if source_id == DEFAULT and not default_subscription_environment(source_env):
+        return {"logged_in": False}
+    authenticated = identity(binary, source_env, Path.home())
     if not expected or subject(authenticated) != expected:
         return {"logged_in": False}
     credential = config_directory(source) / ".credentials.json"
@@ -174,7 +193,7 @@ def recover_login(binary, target, source_id, expected, *, archive=False):
         # The controller allocated this fresh directory and publishes its ID
         # only after verification. O_EXCL protects concurrent file creation.
         if source.name == DEFAULT:
-            source_directory = cli_environment(source).get("CLAUDE_CONFIG_DIR")
+            source_directory = source_env.get("CLAUDE_CONFIG_DIR")
             if source_directory and Path(source_directory).resolve() != config_directory(source).resolve():
                 raise ValueError("default subscription uses a different directory")
         metadata = (Path.home() if source.name == DEFAULT else config_directory(source)) / ".claude.json"
@@ -435,7 +454,7 @@ def changed_identity():
 
 
 def invoke_usage(binary, env, cwd, options, timeout):
-    command = [_runtime["path"](binary), *options, "-p", "--input-format", "stream-json", "--verbose", "--output-format", "stream-json",
+    command = [binary, *options, "-p", "--input-format", "stream-json", "--verbose", "--output-format", "stream-json",
                "--no-session-persistence", "--strict-mcp-config", "--tools", ""]
     request = {"type": "control_request", "request_id": "quota", "request": {"subtype": "get_usage", "skip_behaviors": True}}
     result = subprocess.run(command, cwd=cwd, env=env, timeout=timeout, input=(json.dumps(request) + "\n").encode(),
@@ -452,7 +471,7 @@ def query_usage(binary, env, base, expected):
     started = int(time.time())
     status = "error"
     summary = {}
-    options = ["--setting-sources", "user", "--settings", '{"disableAllHooks":true}']
+    options = AUTH_SETTINGS
     with tempfile.TemporaryDirectory(prefix="cage-claude-usage-") as cwd:
         try:
             summary = identity(binary, env, cwd, options, timeout=4)
@@ -507,9 +526,7 @@ def has_status_line(base):
             settings = json_file(path)
             if not isinstance(settings, dict) or settings.get("allowManagedHooksOnly"):
                 return True
-            # Cage's status line runs the shared command itself (user_status_line),
-            # so quota readings continue without hiding the user's own line.
-            if "statusLine" in settings and not (path == common and user_status_line() is not None):
+            if "statusLine" in settings:
                 return True
         except (OSError, ValueError):
             return True
@@ -1815,10 +1832,12 @@ def launch_files_in_use():
                 command_lines.append((entry / "cmdline").read_bytes().split(b"\0"))
             except OSError:
                 continue
+    elif os.name == "nt":
+        return None
     else:
         # No /proc (macOS): read every process's arguments from ps instead.
         try:
-            listing = subprocess.run(["ps", "-axww", "-o", "command="], capture_output=True, timeout=10, check=True).stdout
+            listing = subprocess.run(["/bin/ps", "-axww", "-o", "command="], capture_output=True, timeout=10, check=True).stdout
         except (OSError, subprocess.SubprocessError):
             # Cannot tell which files are in use: report that, never "none".
             return None
@@ -2527,7 +2546,8 @@ def merged_hooks(shared, supplied):
 def shared_launch_arguments_locked(base, args, settings_fd):
     directory = Path.cwd().resolve()
     try:
-        git = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        git_path = str(Path(_runtime["cli_search_path"]()) / "git.exe") if os.name == "nt" else "/usr/bin/git"
+        git = subprocess.run([git_path, "rev-parse", "--path-format=absolute", "--git-common-dir"],
                              cwd=directory, capture_output=True, text=True, timeout=2)
         if git.returncode == 0:
             common_git = Path(git.stdout.strip())
@@ -2626,7 +2646,7 @@ def shared_launch_arguments_locked(base, args, settings_fd):
     return ["--settings", _runtime["path"](path), *result]
 
 
-FROZEN_TERMINAL_VERSION = 1
+FROZEN_TERMINAL_VERSION = 2
 
 
 def main(args, *, mobile_settings_fd=None, verify_mobile=None):
@@ -2680,20 +2700,15 @@ def main(args, *, mobile_settings_fd=None, verify_mobile=None):
     elif mode == "statusline":
         base.mkdir(mode=PRIVATE_MODE, parents=True, exist_ok=True)
     env = cli_environment(base)
-    if account_id == DEFAULT:
-        directory = env.get("CLAUDE_CONFIG_DIR") or str(config_directory(base))
-        endpoint = env.get("ANTHROPIC_BASE_URL", "").rstrip("/")
-        if Path(directory).resolve() != config_directory(base).resolve() or endpoint not in ("", "https://api.anthropic.com"):
-            if mode in ("snapshot", "usage"):
-                print(json.dumps(changed_identity() if mode == "usage" else {"logged_in": False}))
-                return 0
-            raise ValueError("not the default subscription configuration")
-    binary = os.environ.get("CAGE_CLI_BINARY") if os.name == "nt" else shutil.which("claude", path=env["PATH"])
-    if frozen_interactive:
-        binary = str(Path(__file__).with_name("claude"))
-        env["PATH"] = "/usr/local/bin:/usr/bin:/bin"
-    if not binary:
-        raise ClaudeCLINotInstalled("Claude is not installed")
+    if account_id == DEFAULT and not default_subscription_environment(env):
+        if mode in ("snapshot", "usage"):
+            print(json.dumps(changed_identity() if mode == "usage" else {"logged_in": False}))
+            return 0
+        raise ValueError("Not the default subscription configuration")
+    try:
+        binary = _runtime["trusted_cli"](_controller_context)
+    except FileNotFoundError:
+        raise ClaudeCLINotInstalled("Claude is not installed") from None
     if mode == "archive-login":
         # Only authentication follows a user who signs into a different account.
         if len(rest) != 2 or base.name == DEFAULT or base.name == rest[0]:
@@ -2711,6 +2726,10 @@ def main(args, *, mobile_settings_fd=None, verify_mobile=None):
         print(json.dumps(query_usage(binary, env, base, rest[0])))
         return 0
     expected = _controller_context.get("CAGE_CLAUDE_SUBJECT")
+    if mode == "statusline" and rest:
+        if len(rest) != 1 or not re.fullmatch("[a-f0-9]{64}", rest[0]):
+            raise ValueError("Invalid status identity")
+        expected = rest[0]
     if mode == "statusline":
         raw = sys.stdin.buffer.read((1 << 20) + 1)
         if len(raw) <= 1 << 20:
@@ -2720,17 +2739,7 @@ def main(args, *, mobile_settings_fd=None, verify_mobile=None):
                 payload = None
             if isinstance(payload, dict):
                 save_usage(base, payload, expected, lambda: subject(identity(binary, env, Path.cwd())))
-        line = user_status_line()
-        if line is None:
-            print("Claude")
-            return 0
-        # Draw the user's own status line from the same input, as the CLI would.
-        try:
-            shown = subprocess.run(line["command"], shell=True, input=raw, stdout=subprocess.PIPE,
-                                   stderr=subprocess.DEVNULL, timeout=10).stdout
-        except (OSError, subprocess.SubprocessError):
-            shown = b""
-        sys.stdout.buffer.write(shown)
+        print("Claude")
         return 0
     if mode == "snapshot":
         summary = identity(binary, env, Path.home())
@@ -2740,21 +2749,27 @@ def main(args, *, mobile_settings_fd=None, verify_mobile=None):
         print(json.dumps(summary))
         return 0
     owner = _controller_context.get("CAGE_LOGIN_OWNER", "")
-    owner_args = ["--account-id", owner] if re.fullmatch("[0-9a-f]{24}", owner) else []
     scoped = _controller_context.get("CAGE_ACCOUNT_BROWSER")
+    browser_needed = mode == "login" or (mode in ("run", "native") and
+                     (owner or scoped or _controller_context.get("CAGE_LOGIN_CONNECTION") or sys.platform == "darwin"))
+    if os.name != "nt" and browser_needed:
+        if re.fullmatch("[0-9a-f]{24}", owner):
+            env["TERMINAL_ACCOUNT_ID"] = owner
+        if scoped:
+            match = re.fullmatch(r"/usr/local/lib/account-routes/([a-f0-9]{24})/open", scoped)
+            if not match:
+                raise ValueError("Invalid account browser")
+            env["TERMINAL_ROUTE_ID"] = match[1]
+        if mode == "login":
+            env["TERMINAL_LOGIN_ID"] = account_id
+        if connection := _controller_context.get("CAGE_LOGIN_CONNECTION"):
+            env["TERMINAL_LOGIN_CONNECTION"] = connection
+        if sys.platform == "darwin":
+            _runtime["protected_program"](Path(OPEN))
+        env["BROWSER"] = _runtime["protected_program"](BROWSER_BIN / "xdg-open")
+        if mode == "login" and sys.platform.startswith("linux"):
+            env["PATH"] = str(BROWSER_BIN) + os.pathsep + _runtime["cli_search_path"]()
     if mode == "login":
-        opener_dir = None
-        if os.name != "nt":
-            launcher_path = _runtime["launcher"](scoped or OPEN, executable=True, arguments=[*owner_args, "--login-id", account_id])
-            env["BROWSER"] = launcher_path
-            if sys.platform != "darwin":
-                # Claude Code on Linux may invoke xdg-open directly instead of $BROWSER.
-                # Put a neutral xdg-open shim first on PATH so it forwards --login-id
-                # (and --account-id) to /login-open rather than falling back to /new.
-                opener_dir = tempfile.mkdtemp(prefix="xdg-")
-                os.chmod(opener_dir, PRIVATE_MODE)
-                os.symlink(launcher_path, Path(opener_dir) / "xdg-open")
-                env["PATH"] = opener_dir + (os.pathsep + env["PATH"] if env.get("PATH") else "")
         # Set the handler before spawning so SSH/window closure also disposes
         # the ephemeral browser and its cookies.
         def interrupted(_signum, _frame):
@@ -2764,23 +2779,25 @@ def main(args, *, mobile_settings_fd=None, verify_mobile=None):
         signal.signal(signal.SIGTERM, interrupted)
         try:
             (base / "quota.json").unlink(missing_ok=True)
-            return subprocess.call([_runtime["path"](binary), "auth", "login", *([] if os.name == "nt" else ["--claudeai"])], cwd=Path.home(), env=env)
+            return subprocess.call([binary, *AUTH_SETTINGS, "auth", "login", *([] if os.name == "nt" else ["--claudeai"])], cwd=Path.home(), env=env)
         finally:
-            if opener_dir:
-                shutil.rmtree(opener_dir, ignore_errors=True)
             if os.name != "nt":
-                finish = [scoped or OPEN, *owner_args, "--login-id", account_id, "--finish-login"]
-                subprocess.run(finish, env=os.environ, timeout=8, check=False,
+                finish = [env["BROWSER"], "--finish-login"]
+                subprocess.run(finish, env=env, timeout=8, check=False,
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if mode in ("run", "native"):
-        if os.name != "nt" and (owner_args or scoped or sys.platform == "darwin"):
-            env["BROWSER"] = _runtime["launcher"](scoped or OPEN, executable=True, arguments=owner_args, login_config=config_directory(base))
         # Like Desktop, the native CLI must see the account's shared defaults
         # through its profile even for subcommands that accept no extra flags.
         shared_profile_resources(base, desktop=(mode == "native"))
         if mode == "run" and not frozen_interactive:
             if not settings_flags(rest) and not has_status_line(base):
-                rest = ["--settings", json.dumps({"statusLine": status_line(_runtime["command_text"](__file__, ["statusline", account_id]))}), *rest]
+                if os.name != "nt":
+                    callback = [_runtime["protected_program"](BROWSER_BIN / "statusline")]
+                else:
+                    callback = [sys.executable, "-I", str(Path(__file__).resolve()), "--controlled-v2", "statusline"]
+                callback += [account_id, *([expected] if expected else [])]
+                text = subprocess.list2cmdline(callback) if os.name == "nt" else shlex.join(callback)
+                rest = ["--settings", json.dumps({"statusLine": status_line(text)}), *rest]
             rest = shared_launch_arguments(base, rest, mobile_settings_fd)
             rest = shared_mcp_arguments(base, rest)
         # Profile/project settings can override inherited authentication. Check
@@ -2797,6 +2814,8 @@ def main(args, *, mobile_settings_fd=None, verify_mobile=None):
         if not auth_action and (not expected or subject(reading) != expected):
             print("此项目未使用所选 Claude 订阅。请检查项目配置和账号登录状态。", file=sys.stderr)
             return 1
+        if auth_action:
+            rest = [*AUTH_SETTINGS, *rest]
         if frozen_interactive:
             os.lseek(terminal_fd, 0, os.SEEK_SET)
         if mobile_settings_fd is not None:
@@ -2806,14 +2825,18 @@ def main(args, *, mobile_settings_fd=None, verify_mobile=None):
         # in the shared project using the user's usual umask.
         os.umask(original_umask)
         if os.name == "nt":
-            return subprocess.call([_runtime["path"](binary), *rest], env=env)
+            return subprocess.call([binary, *rest], env=env)
         os.execve(binary, [binary, *rest], env)
     raise ValueError("unknown operation")
 
 
 def macos_open(args):
-    login = _controller_context.get("CAGE_CLAUDE_LOGIN", "")
-    account = ""
+    if os.environ.get("TERMINAL_LOGIN_CONNECTION") and not os.environ.get("TERMINAL_LOGIN_ID"):
+        _runtime["record_login_open"](Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"),os.environ["TERMINAL_LOGIN_CONNECTION"],args)
+    login = os.environ.get("TERMINAL_LOGIN_ID") or _controller_context.get("CAGE_CLAUDE_LOGIN","")
+    account = os.environ.get("TERMINAL_ACCOUNT_ID","")
+    if account and not re.fullmatch("[a-f0-9]{24}", account):
+        return 2
     while len(args) >= 3:
         flag, value, *args = args
         if not re.fullmatch("[a-f0-9]{24}", value):
@@ -2858,6 +2881,8 @@ def macos_open(args):
 
 def entrypoint(args):
     try:
+        if args[:1] == ["--controlled-v2"]:
+            args = args[1:]
         return macos_open(args) if sys.platform == "darwin" and Path(sys.argv[0]).name == "cage-open" else main(args)
     except KeyboardInterrupt:
         return 130

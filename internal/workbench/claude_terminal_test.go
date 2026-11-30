@@ -17,28 +17,10 @@ import (
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 )
 
-func TestClaudeTerminalRunsSavedCommandOnceAndReturnsToShell(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("guest Bash integration runs on Unix")
-	}
-	dir := filepath.Join(t.TempDir(), "project with ' quotes")
-	if err := os.Mkdir(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	command := `printf '%s\n' 'argument with spaces; $(not-executed)' >> command-result`
-	cmd := exec.Command("bash", "-c", terminalScript(dir, "claude", command))
-	cmd.Env = append(os.Environ(), "HOME="+t.TempDir())
-	cmd.Stdin = strings.NewReader("printf shell-returned > shell-result\nexit\n")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("%v: %s", err, out)
-	}
-	b, err := os.ReadFile(filepath.Join(dir, "command-result"))
-	if err != nil || string(b) != "argument with spaces; $(not-executed)\n" {
-		t.Fatalf("startup command quoting/repetition: %q, %v", b, err)
-	}
-	b, err = os.ReadFile(filepath.Join(dir, "shell-result"))
-	if err != nil || string(b) != "shell-returned" {
-		t.Fatalf("terminal did not return to shell: %q, %v", b, err)
+func TestOrdinaryTerminalUsesWorkLoginShell(t *testing.T) {
+	script := shellTerminalScript("/project")
+	if !strings.Contains(script, `exec "${SHELL:-/bin/zsh}" -il`) {
+		t.Fatal(script)
 	}
 }
 
@@ -103,26 +85,16 @@ func TestClaudeLoginOutputNeverEntersReconnectHistory(t *testing.T) {
 	}
 }
 
-func TestManagedTerminalPreservesTheSelectedProfileInTheGuestShell(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("guest Bash integration runs on Unix")
-	}
-	home := t.TempDir()
-	const managed = "111111111111111111111111"
-	for _, tc := range []struct{ guestID, want string }{
-		{"default", home + "/custom-config"},
-		{managed, home + "/.local/share/cage/claude-accounts/" + managed + "/config"},
-	} {
-		work := t.TempDir()
-		cmd := exec.Command("bash", "-c", managedClaudeTerminalScript(work, `printf '%s' "$CLAUDE_CONFIG_DIR/$CAGE_CLAUDE_ACCOUNT_ID/$CAGE_CLAUDE_SUBJECT" > observed`, tc.guestID, "expected", false))
-		cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "CLAUDE_CONFIG_DIR=" + home + "/custom-config"}
-		cmd.Stdin = strings.NewReader("exit\n")
-		if b, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("guest launch: %v: %s", err, b)
+func TestManagedTerminalUsesFixedAccountHelper(t *testing.T) {
+	id := strings.Repeat("1", 24)
+	for _, login := range []bool{false, true} {
+		script := managedClaudeTerminalScript("/project", id, "expected", login)
+		want := "run " + id
+		if login {
+			want = "login " + id
 		}
-		b, err := os.ReadFile(filepath.Join(work, "observed"))
-		if err != nil || string(b) != tc.want+"/"+tc.guestID+"/expected" {
-			t.Fatalf("profile override or subject lost: %s, %v", b, err)
+		if !strings.Contains(script, "/usr/bin/python3 -I /usr/local/bin/cage-claude-account --controlled-v2 "+want) || strings.Contains(script, "bash") || strings.Contains(script, "eval") {
+			t.Fatal(script)
 		}
 	}
 }
@@ -146,7 +118,7 @@ func TestClaudeTerminalSourceSurvivesAdoptingAnIndependentProfile(t *testing.T) 
 	}
 }
 
-func TestDefaultClaudeProbeUsesRegularLoginEnvironment(t *testing.T) {
+func TestDefaultClaudeProbeSkipsLoginEnvironment(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("guest Bash integration runs on Unix")
 	}
@@ -158,13 +130,13 @@ func TestDefaultClaudeProbeUsesRegularLoginEnvironment(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, "show-environment"), []byte("#!/bin/sh\nprintf '%s' \"$CAGE_FIXTURE_AUTH|$PWD|$1|$2\"\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	script := strings.Replace(claudeSnapshotCommand("default"), "/usr/local/bin/cage-claude-account", `"$HOME/show-environment"`, 1)
+	script := strings.Replace(claudeSnapshotCommand("default"), "/usr/bin/python3 -I /usr/local/bin/cage-claude-account --controlled-v2", `"$HOME/show-environment"`, 1)
 	cmd := exec.Command("bash", "-c", script)
 	cmd.Dir = t.TempDir()
 	cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH")}
 	b, err := cmd.Output()
 	realHome, _ := filepath.EvalSymlinks(home)
-	if err != nil || (string(b) != "shell-route|"+home+"|snapshot|default" && string(b) != "shell-route|"+realHome+"|snapshot|default") {
+	if err != nil || (string(b) != "|"+home+"|snapshot|default" && string(b) != "|"+realHome+"|snapshot|default") {
 		t.Fatalf("login env or guest JSON stream changed: %q, %v", b, err)
 	}
 }
@@ -214,7 +186,7 @@ func TestGuestPermissionAndWorkspacePluginContracts(t *testing.T) {
 	if err != nil {
 		t.Skip("Python 3 unavailable")
 	}
-	for _, script := range []string{"permission_hardening_test.py", "provider_transport_test.py"} {
+	for _, script := range []string{"permission_hardening_test.py", "provider_transport_test.py", "account_control_test.py"} {
 		cmd := exec.Command(python, "-I", "-B", script)
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("%s: %v\n%s", script, err, output)

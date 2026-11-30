@@ -62,7 +62,10 @@ func (s *Server) saveExitPolicyConfig(expected, next cage.Config, finish func() 
 				candidate.ExitPolicies = make(map[string]cage.ExitPolicy)
 			}
 			candidate.ExitPolicies[candidate.Selected] = next.ExitPolicy
-			if err := tx.Save(&candidate); err != nil {
+			if replaced, err := tx.Publish(&candidate); err != nil {
+				if replaced {
+					return tx.Rollback(err, candidate, previous, nil)
+				}
 				return err
 			}
 		}
@@ -74,9 +77,7 @@ func (s *Server) saveExitPolicyConfig(expected, next cage.Config, finish func() 
 			return nil
 		}
 		if managed {
-			if restoreErr := tx.Restore(candidate, previous); restoreErr != nil {
-				return errors.Join(err, restoreErr)
-			}
+			return tx.Rollback(err, candidate, previous, update.Restore)
 		}
 		// A directory sync can fail after the atomic replacement.
 		return errors.Join(err, update.Restore())

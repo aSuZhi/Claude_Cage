@@ -15,6 +15,8 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+
+	"github.com/Lee-xeo/Claude-Cage/internal/durable"
 )
 
 func TestSystemProtectorPurposeAndIntegrity(t *testing.T) {
@@ -236,5 +238,38 @@ func TestSecretFileConcurrentCAS(t *testing.T) {
 	b, err := f.Read()
 	if err != nil || !bytes.HasPrefix(b, []byte("writer-")) {
 		t.Fatal("winner lost", err)
+	}
+}
+
+func TestEnvelopeUpdateReportsOnlyActualPublication(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.json")
+	rejected := errors.New("fixture rejected")
+	file := SecretFile{Path: path, Purpose: "test.publication", Limit: 1024, Validate: func(b []byte) error {
+		if !bytes.Equal(b, []byte("approved")) {
+			return rejected
+		}
+		return nil
+	}}
+	if update, err := file.SaveEnvelopeIfCurrent([]byte("invalid"), [32]byte{}); !errors.Is(err, rejected) || update.Replaced || update.Wire != nil {
+		t.Fatal("pre-publication failure returned a receipt", err)
+	}
+	sync := durable.SyncDir
+	t.Cleanup(func() { durable.SyncDir = sync })
+	fault := errors.New("fixture directory flush")
+	durable.SyncDir = func(string) error { return fault }
+	update, err := file.SaveEnvelopeIfCurrent([]byte("approved"), [32]byte{})
+	if !errors.Is(err, fault) || !update.Replaced || len(update.Wire) == 0 {
+		t.Fatal("lost post-rename receipt", err)
+	}
+	published, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(update.Wire, published) {
+		t.Fatal("wrong receipt", err)
+	}
+	opened, err := file.Open(update.Wire)
+	if err != nil || string(opened) != "approved" {
+		t.Fatal("invalid published envelope", err)
+	}
+	if stale, err := file.SaveEnvelopeIfCurrent([]byte("approved"), [32]byte{}); !errors.Is(err, ErrStoreChanged) || stale.Replaced || stale.Wire != nil {
+		t.Fatal("stale writer returned a receipt", err)
 	}
 }

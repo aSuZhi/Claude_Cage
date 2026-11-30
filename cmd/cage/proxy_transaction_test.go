@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/durable"
 	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 )
 
@@ -17,7 +18,7 @@ func TestProxyStartCommitsOnlyAfterCoreStarts(t *testing.T) {
 	detect, start := proxyPhysicalInterface, startManagedCore
 	t.Cleanup(func() { proxyPhysicalInterface, startManagedCore = detect, start })
 	proxyPhysicalInterface = func(context.Context) (string, error) { return "fixture-uplink", nil }
-	for _, stage := range []string{"enumerate", "sync", "start", "success"} {
+	for _, stage := range []string{"source-flush", "rollback-flush", "enumerate", "sync", "start", "success"} {
 		t.Run(stage, func(t *testing.T) {
 			profile := t.TempDir()
 			path := filepath.Join(profile, "config.json")
@@ -90,7 +91,30 @@ func TestProxyStartCommitsOnlyAfterCoreStarts(t *testing.T) {
 				}
 				return nil
 			}
+			flushFailure := errors.New("injected source directory flush failure")
+			flushes := 0
+			if stage == "source-flush" || stage == "rollback-flush" {
+				syncDir := durable.SyncDir
+				t.Cleanup(func() { durable.SyncDir = syncDir })
+				durable.SyncDir = func(dir string) error {
+					if dir == managedproxy.Dir(profile) {
+						flushes++
+						if bytes.Equal(wire, read(storePath)) != (flushes == 2) {
+							t.Fatal("directory sync did not follow the actual rename", flushes)
+						}
+						if flushes == 1 || stage == "rollback-flush" {
+							return flushFailure
+						}
+					}
+					return syncDir(dir)
+				}
+			}
 			err = proxyCommand("proxy-start", profile, cfg)
+			if flushes != 0 {
+				if flushes != 2 || !errors.Is(err, flushFailure) || strings.Contains(err.Error(), "已确认回滚") != (stage == "source-flush") {
+					t.Fatal("wrong publication/rollback result", flushes, err)
+				}
+			}
 			if stage == "success" {
 				if err != nil || !started || bytes.Equal(wire, read(storePath)) {
 					t.Fatal("start did not commit", err)

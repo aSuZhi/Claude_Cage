@@ -14,7 +14,7 @@ import unittest
                      "requires Linux network namespaces and iproute2")
 class AccountHostToolsTest(unittest.TestCase):
     def test_existing_account_reconnects_when_host_tools_restart(self):
-        relay = Path(__file__).with_name("account-relay.py")
+        relay = Path(__file__).resolve().parent.parent / "cage/account-relay.py"
         with tempfile.TemporaryDirectory() as directory:
             endpoint = Path(directory) / "tools.sock"
             # The relay starts before host tools, in its own network namespace.

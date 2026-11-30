@@ -8,12 +8,14 @@ import os
 from pathlib import Path
 import runpy
 import secrets
-import shutil
 import subprocess
 import sys
 import tempfile
 import uuid
 from urllib.parse import urlsplit
+
+
+_controller_context = {**os.environ, **globals().get("_controller_context", {})}
 
 
 class Unverified(Exception):
@@ -293,12 +295,15 @@ def freeze_settings(env, settings, snapshot, channel_settings=None):
     settings_env = settings.get("env", {})
     if not isinstance(settings_env, dict) or not all(isinstance(v, str) for v in settings_env.values()):
         raise Unverified()
+    if any(k.upper() in {"PATH", "BASH_ENV", "ENV", "BROWSER", "NODE_OPTIONS", "NODE_PATH", "SHELLOPTS"}
+           or k.upper().startswith(("LD_", "DYLD_", "PYTHON", "BASH_FUNC_")) for k in settings_env):
+        raise TransportDenied()
     validate_provider_transport({**env, **settings_env})
     if "DISABLE_AUTOUPDATER" in settings_env:
         settings_env["DISABLE_AUTOUPDATER"] = "1"
     # Managed policies and dynamically minted credentials can change the
     # destination without a stable identity that this launcher can observe.
-    if settings.get("apiKeyHelper") or (config / "remote-settings.json").exists():
+    if any(settings.get(key) for key in ("apiKeyHelper","awsAuthRefresh","awsCredentialExport","otelHeadersHelper")) or (config / "remote-settings.json").exists():
         raise Unverified()
     policies = managed_settings()
     route_env, route_settings = route_values(env), route_values(settings_env)
@@ -344,12 +349,22 @@ def replace_settings(args, flags):
     return [*args[:position], *flags, *args[position + 2:]]
 
 
+def cli_runtime():
+    module = Path(__file__).resolve()
+    if module.name.endswith(".provider.py") and module.parent.name == "cage-cli-channel":
+        source = module.with_name(module.name.removesuffix(".provider.py") + ".runtime.py")
+    else:
+        source = module.with_name("client_runtime.py")
+        if sys.platform == "darwin" and not source.is_file():
+            source = module.parent.parent / "client_runtime.py"
+    return runpy.run_path(str(source))
+
+
 def resolve(prefix, args, snapshot):
-    binary = str(Path(__file__).resolve().parents[2] / "bin/claude") if os.name == "posix" else shutil.which("claude")
-    if not binary:
-        raise Unverified()
-    env, settings = dict(os.environ, DISABLE_AUTOUPDATER="1"), {}
-    validate_provider_transport(env)
+    runtime = cli_runtime()
+    binary = runtime["trusted_cli"](_controller_context)
+    values = {**os.environ, **runtime["default_provider_data"]()}
+    env, settings = terminal_environment(values), {}
     if prefix[0] == "ccs":
         settings = static_ccs_settings(prefix[1])
     return resolve_actual_context(binary, prefix, args, env, settings, snapshot)
@@ -394,7 +409,14 @@ def resolve_actual_context(binary, prefix, args, env, settings, snapshot):
 def official_turn(helper_path, account, args, snapshot, sid, resume, verify_only=False):
     # Use the installed helper's account directory, sanitized environment and
     # subject check for both the ordinary subscription and managed profiles.
-    helper = runpy.run_path(helper_path)
+    runtime = cli_runtime()
+    expected = runtime["SYSTEM_BIN"] / "cage-claude-account" if os.name != "nt" else Path(_controller_context["CAGE_CLI_ACCOUNT_HELPER"])
+    if not expected.is_absolute() or Path(helper_path) != expected:
+        raise Unverified()
+    helper = runpy.run_path(runtime["protected_program"](expected) if os.name != "nt" else str(expected),
+                            init_globals={"_controller_context": _controller_context})
+    if helper.get("FROZEN_TERMINAL_VERSION") != 2:
+        raise Unverified()
     env = helper["cli_environment"](helper["profile"](account))
     config, settings, route_env, route_settings, flags, policies = freeze_settings(env, {}, snapshot)
     harmless_env = {"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",

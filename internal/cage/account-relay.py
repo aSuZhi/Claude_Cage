@@ -198,8 +198,8 @@ async def dns_tcp(reader, writer):
 async def main():
     global AUTH_HEADER
     if STDIN_AUTH:
-        token = sys.stdin.buffer.readline().decode("ascii").strip()
-        if not token:
+        token = sys.stdin.buffer.readline(66).decode("ascii").removesuffix("\n")
+        if len(token) != 64 or any(c not in "0123456789abcdef" for c in token):
             raise ValueError("missing relay authorization")
         AUTH_HEADER = f"Proxy-Authorization: Bearer {token}\r\n".encode("ascii")
     loop = asyncio.get_running_loop()

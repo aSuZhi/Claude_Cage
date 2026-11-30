@@ -63,11 +63,12 @@ with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME":
     def helper_main(args, *, mobile_settings_fd, verify_mobile):
         verify_mobile({"plan": "pro"})
         return 0
-    helper = {"profile": lambda account: account, "cli_environment": lambda base: dict(os.environ), "main": helper_main}
+    helper = {"FROZEN_TERMINAL_VERSION":2, "profile": lambda account: account, "cli_environment": lambda base: dict(os.environ), "main": helper_main}
     def turn(resume):
         with tempfile.TemporaryFile() as snapshot, patch.object(ns["runpy"], "run_path", return_value=helper):
             args = ["--setting-sources", "user", "--resume" if resume else "--session-id", sid]
-            ns["official_turn"]("unused", "default", args, snapshot, sid, resume)
+            ns["cli_runtime"] = lambda: {"SYSTEM_BIN": home, "protected_program": str}
+            ns["official_turn"](str(home/"cage-claude-account"), "default", args, snapshot, sid, resume)
     turn(False)
     turn(True)
     binding = json.loads((home / ".local/share/cage/mobile-cli-identities" / sid).read_text())
@@ -230,6 +231,14 @@ fi
 			if err := os.WriteFile(module, []byte(mobileCLIIdentity), 0444); err != nil {
 				t.Fatal(err)
 			}
+			installClaudeTestHelpers(t, bin)
+			fixtureRuntime, err := os.ReadFile(filepath.Join(bin, "client_runtime.py"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(strings.TrimSuffix(module, ".provider.py")+".runtime.py", fixtureRuntime, 0444); err != nil {
+				t.Fatal(err)
+			}
 			runner := cliconversation.Runner{Command: func(ctx context.Context, workspace string, args []string) (*exec.Cmd, error) {
 				cmdline := mobileIdentityCommand(prefix, args)
 				for i, arg := range cmdline {
@@ -239,10 +248,7 @@ fi
 				}
 				if official {
 					// The fixture runs the same helper source that Cage installs inside its VM.
-					helper, err := filepath.Abs("../cage/claude-account.py")
-					if err != nil {
-						return nil, err
-					}
+					helper := filepath.Join(bin, "cage-claude-account")
 					for i := range cmdline {
 						if cmdline[i] == "/usr/local/bin/cage-claude-account" {
 							cmdline[i] = helper
@@ -254,10 +260,15 @@ fi
 				cmd.Env = []string{"HOME=" + home, "CCS_HOME=" + home, "PATH=" + path, "CLAUDE_CONFIG_DIR=" + configDir,
 					"DISABLE_AUTOUPDATER=1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
 					"HTTP_PROXY=" + proxyURL, "HTTPS_PROXY=" + proxyURL, "NO_PROXY=127.0.0.1,localhost"}
+				// The production environment intentionally drops arbitrary process variables.
+				// Put this fixture's CA and mutation controls in its private test launcher.
+				prelude := "export NODE_EXTRA_CA_CERTS=" + shellescape.Quote(certFile) + " SSL_CERT_FILE=" + shellescape.Quote(certFile) + "\n"
 				if swapAfterAuth {
-					cmd.Env = append(cmd.Env, "TEST_ROUTE_SOURCE="+swapSource, "TEST_ROUTE_TARGET="+settings)
+					prelude += "export TEST_ROUTE_SOURCE=" + shellescape.Quote(swapSource) + " TEST_ROUTE_TARGET=" + shellescape.Quote(settings) + "\n"
 				}
-				cmd.Env = append(cmd.Env, "NODE_EXTRA_CA_CERTS="+certFile, "SSL_CERT_FILE="+certFile)
+				if err := os.WriteFile(filepath.Join(bin, "claude"), []byte(strings.Replace(shim, "#!/bin/sh\n", "#!/bin/sh\n"+prelude, 1)), 0700); err != nil {
+					return nil, err
+				}
 				if official {
 					env := map[string]string{}
 					if base != a.URL {

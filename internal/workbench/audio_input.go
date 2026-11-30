@@ -73,7 +73,7 @@ func (s *Server) audioInput(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", command)
+	cmd := s.link().Command(ctx, command)
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
 		http.Error(w, "麦克风连接未能建立", http.StatusBadGateway)

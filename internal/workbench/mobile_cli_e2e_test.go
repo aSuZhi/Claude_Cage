@@ -33,6 +33,8 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+const fixtureBundleLine = "core,job,provider,runtime,connector=json.loads(gzip.decompress(b))"
+
 // Redirect the protected guest prefix only in the test transport. Requests
 // sent inside an already open shared connection need the same fixture mapping.
 func fixtureChannelServer(t *testing.T, home string) string {
@@ -44,6 +46,7 @@ func fixtureChannelServer(t *testing.T, home string) string {
 		terminalChannelDirectory, filepath.Join(home, "lib", "cage-cli-channel"),
 		"/usr/bin/sudo -n /usr/bin/python3", "/usr/bin/python3",
 		"st.st_uid==0", fmt.Sprintf("st.st_uid==%d", os.Getuid()))
+	rewrite += fmt.Sprintf("        script = script.replace(%q,%q)\n", fixtureBundleLine, fixtureBundleLine+"\nruntime+=bytes.fromhex(\""+fmt.Sprintf("%x", fixtureRuntimePolicy)+"\").decode()")
 	return strings.Replace(guestSessionServer, "        child = subprocess.Popen", rewrite+"        child = subprocess.Popen", 1)
 }
 
@@ -155,6 +158,7 @@ func mobileTestSSHRewrite(t *testing.T, s *Server, home string, env []string, re
 							in.Command = strings.ReplaceAll(in.Command, terminalChannelDirectory, filepath.Join(home, "lib", "cage-cli-channel"))
 							in.Command = strings.ReplaceAll(in.Command, "/usr/bin/sudo -n /usr/bin/python3", "/usr/bin/python3")
 							in.Command = strings.ReplaceAll(in.Command, "st.st_uid==0", fmt.Sprintf("st.st_uid==%d", os.Getuid()))
+							in.Command = strings.ReplaceAll(in.Command, fixtureBundleLine, fixtureBundleLine+"\nruntime+=bytes.fromhex(\""+fmt.Sprintf("%x", fixtureRuntimePolicy)+"\").decode()")
 							in.Command = strings.Replace(in.Command, shellescape.Quote(guestSessionServer), shellescape.Quote(fixtureServer), 1)
 							if rewrite != nil {
 								in.Command = rewrite(in.Command)
@@ -306,9 +310,7 @@ func newMobileCLIWorkbench(t *testing.T) (*Server, *mobilelink.Workbench, string
 	if err = os.Mkdir(bin, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err = os.WriteFile(filepath.Join(bin, "claude"), []byte("#!/bin/sh\nexec "+shellescape.Quote(binary)+" --bare \"$@\"\n"), 0700); err != nil {
-		t.Fatal(err)
-	}
+
 	if err = os.WriteFile(filepath.Join(home, ".bash_profile"), []byte("export PATH="+shellescape.Quote(bin)+":/usr/bin:/bin\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -316,6 +318,10 @@ func newMobileCLIWorkbench(t *testing.T) (*Server, *mobilelink.Workbench, string
 	model := mobileTestModel(t, &resumed)
 	t.Cleanup(model.Close)
 	model, caFile := mobileTestTLS(t, model)
+	fixtureCLI := "#!/bin/sh\nexport NODE_EXTRA_CA_CERTS=" + shellescape.Quote(caFile) + " SSL_CERT_FILE=" + shellescape.Quote(caFile) + "\nexec " + shellescape.Quote(binary) + " --bare \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte(fixtureCLI), 0700); err != nil {
+		t.Fatal(err)
+	}
 	mobileTestSSH(t, s, home, []string{"HOME=" + home, "NODE_EXTRA_CA_CERTS=" + caFile, "SSL_CERT_FILE=" + caFile, "PATH=" + bin + ":/usr/bin:/bin", "CLAUDE_CONFIG_DIR=" + filepath.Join(home, "config"),
 		"ANTHROPIC_API_KEY=sk-ant-local-fixture", "ANTHROPIC_BASE_URL=" + model.URL, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "DISABLE_AUTOUPDATER=1",
 		"HTTPS_PROXY=http://127.0.0.1:1", "HTTP_PROXY=http://127.0.0.1:1", "NO_PROXY=127.0.0.1,localhost", "LANG=en_US.UTF-8"})

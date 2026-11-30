@@ -7,7 +7,7 @@ test "$(id -u)" = 0
 # Lima exports its creation-time user even for VMs made on an older host.
 # The container engine provisions the image's work account at UID 1000.
 work=${LIMA_CIDATA_USER:-$(id -nu 1000)}
-case "$work" in ''|-*|*[!a-zA-Z0-9_-]*|cage-control) echo 'Invalid work account' >&2; exit 1;; esac
+case "$work" in ''|-*|*[!a-zA-Z0-9_-]*|cage-control|cage-relay|cage-maint) echo 'Invalid work account' >&2; exit 1;; esac
 test "$(id -u "$work")" -gt 0
 base=/usr/local/lib/cage-control
 home=/var/lib/cage-control
@@ -17,7 +17,7 @@ protected_directory() {
     exit 1
   }
 }
-for parent in /usr /usr/local /usr/local/lib /var /var/lib; do protected_directory "$parent"; done
+for parent in /usr /usr/local /usr/local/bin /usr/local/lib /var /var/lib /run; do protected_directory "$parent"; done
 for dir in "$base" "$home" "$home/.ssh"; do
   if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then install -d -o root -g root -m 0755 "$dir"; fi
   protected_directory "$dir"
@@ -59,3 +59,152 @@ printf 'cage-control ALL=(%s) NOPASSWD: %s/worker\n' "$work" "$base" > "$stage/s
 chmod 0440 "$stage/sudoers"
 visudo -cf "$stage/sudoers" >/dev/null
 install -o root -g root -m 0440 "$stage/sudoers" /etc/sudoers.d/cage-control
+
+# The server enforces forwarding policy independently of the host command line.
+# Remote streamlocal sockets run with the relay UID; the namespace launcher
+# accepts only a socket under its private forward directory.
+cat > "$stage/cage-relay" <<'CAGE_RELAY_LOGIN'
+#!/bin/sh
+set -efu
+[ "$#" = 2 ] && [ "$1" = -c ] && [ "$2" = account-relay ] || exit 64
+# Only data from the original SSH request is split. Never evaluate it.
+IFS=' '
+set -- ${SSH_ORIGINAL_COMMAND:-}
+[ "$#" = 4 ] && [ "$1" = account-relay ] || exit 64
+exec /usr/bin/sudo -n -- /usr/local/lib/cage-control/start-relay "$2" "$3" "$4"
+CAGE_RELAY_LOGIN
+cat > "$stage/start-relay" <<'CAGE_RELAY_START'
+#!/bin/bash -p
+set -euf
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+[[ $# == 3 && $1 =~ ^[0-9a-f]{24}$ && $2 =~ ^[0-9a-f]{24}$ ]] || exit 64
+case "$3" in plain) auth=();; bearer) auth=(--stdin-auth);; *) exit 64;; esac
+socket=/run/cage-relay-forward/$2
+[[ ! -L $socket && -S $socket && $(stat -c %u "$socket") == "$(id -u cage-relay)" ]] || exit 65
+/bin/bash --noprofile --norc -p /usr/local/lib/cage-control/account-network.sh "$1" </dev/null
+exec /usr/sbin/ip netns exec "net-$1" /usr/bin/setpriv --reuid=cage-relay --regid=cage-relay --init-groups --no-new-privs \
+  /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -I /usr/local/lib/cage-control/account-relay.py \
+  "$socket" "/run/account-routes/$1/browser.sock" /run/host-tools/mcp.sock 18962 "${auth[@]}"
+CAGE_RELAY_START
+cat > "$stage/cage-maint" <<'CAGE_MAINT_LOGIN'
+#!/bin/sh
+set -eu
+[ "$#" = 2 ] && [ "$1" = -c ] && [ "$2" = maintenance ] && [ "${SSH_ORIGINAL_COMMAND:-}" = maintenance ] || exit 64
+exec /usr/bin/sudo -n -- /usr/local/lib/cage-control/start-maintenance
+CAGE_MAINT_LOGIN
+cat > "$stage/start-maintenance" <<'CAGE_MAINT_START'
+#!/bin/sh
+set -eu
+[ "$#" = 0 ] || exit 64
+IFS= read -r work < /usr/local/lib/cage-control/work-user
+home=$(/usr/bin/getent passwd "$work" | /usr/bin/cut -d: -f6)
+exec /usr/bin/systemd-run --quiet --pipe --wait --collect --unit=cage-maintenance-operation --property="User=$work" --property=RuntimeMaxSec=infinity --property=KillMode=control-group --setenv="HOME=$home" --working-directory="$home" /bin/bash --noprofile --norc -p -se
+CAGE_MAINT_START
+for name in cage-relay start-relay cage-maint start-maintenance; do
+  chmod 0555 "$stage/$name"; mv -fT "$stage/$name" "$base/$name"
+done
+for role in cage-relay cage-maint; do
+  role_home="/var/lib/$role"
+  for dir in "$role_home" "$role_home/.ssh"; do
+    if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then install -d -o root -g root -m 0755 "$dir"; fi
+    protected_directory "$dir"
+  done
+  if ! getent passwd "$role" >/dev/null; then
+    useradd --system --user-group --no-create-home --home-dir "$role_home" --shell "$base/$role" --password '*' "$role"
+  fi
+  test "$(getent passwd "$role" | cut -d: -f6-7)" = "$role_home:$base/$role"
+  test "$(id -u "$role")" -gt 0 && test "$(id -u "$role")" -lt 1000
+done
+install -d -o cage-relay -g cage-relay -m 0700 /run/cage-relay-forward
+printf '%s\n' 'cage-relay ALL=(root) NOPASSWD: /usr/local/lib/cage-control/start-relay' \
+  'cage-maint ALL=(root) NOPASSWD: /usr/local/lib/cage-control/start-maintenance ""' > "$stage/forwarders"
+chmod 0440 "$stage/forwarders"
+visudo -cf "$stage/forwarders" >/dev/null
+install -m 0440 "$stage/forwarders" /etc/sudoers.d/cage-forwarders
+cat > "$stage/ssh-policy" <<'CAGE_SSH_POLICY'
+Match User cage-control,cage-relay,cage-maint
+    AuthorizedKeysFile %h/.ssh/authorized_keys
+    AuthenticationMethods publickey
+    AuthorizedKeysCommand none
+    PubkeyAcceptedAlgorithms -*-cert-v01@openssh.com
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    PermitUserRC no
+    PermitOpen none
+    AllowAgentForwarding no
+    X11Forwarding no
+    PermitTunnel no
+    GatewayPorts no
+Match User cage-control
+    DisableForwarding yes
+Match User cage-relay
+    ForceCommand account-relay
+    PermitTTY no
+    AllowTcpForwarding no
+    AllowStreamLocalForwarding remote
+Match User cage-maint
+    ForceCommand maintenance
+    PermitTTY no
+    AllowTcpForwarding remote
+    AllowStreamLocalForwarding no
+    PermitListen 127.0.0.1:18961
+CAGE_SSH_POLICY
+install -m 0644 "$stage/ssh-policy" /etc/ssh/cage-forwarders.conf
+if ! grep -Fxq 'Include /etc/ssh/cage-forwarders.conf' /etc/ssh/sshd_config; then
+  printf '\nMatch all\nInclude /etc/ssh/cage-forwarders.conf\n' >> /etc/ssh/sshd_config
+fi
+
+cage_publish_control_keys() {
+  key=$1
+  for role in cage-control cage-relay cage-maint; do
+    case "$role" in
+      cage-control) options=restrict,pty;;
+      cage-relay) options=restrict,port-forwarding;;
+      cage-maint) options='restrict,port-forwarding,permitlisten="127.0.0.1:18961"';;
+    esac
+    dest="/var/lib/$role/.ssh"
+    tmp=$(mktemp "$dest/.authorized.XXXXXX")
+    printf '%s %s\n' "$options" "$key" > "$tmp"
+    chmod 0644 "$tmp"
+    mv -fT "$tmp" "$dest/authorized_keys"
+  done
+}
+
+
+# Verify sshd's effective Match rules before enabling this profile's keys.
+# An earlier vendor rule must not silently grant broader forwarding.
+cat > "$stage/check-ssh-policy" <<'CAGE_CHECK_SSH'
+#!/bin/sh
+set -eu
+stage=$(mktemp -d /run/cage-ssh-check.XXXXXX)
+trap 'rm -rf "$stage"' EXIT
+  /usr/sbin/sshd -t
+  for role in cage-control cage-relay cage-maint; do
+    /usr/sbin/sshd -T -C "user=$role,host=localhost,addr=127.0.0.1" > "$stage/effective"
+    grep -Fxq 'authorizedkeysfile %h/.ssh/authorized_keys' "$stage/effective" ||
+      grep -Fxq "authorizedkeysfile /var/lib/$role/.ssh/authorized_keys" "$stage/effective"
+    grep -Fxq 'permituserrc no' "$stage/effective"
+    case "$role" in
+      cage-control)
+        grep -Fxq 'disableforwarding yes' "$stage/effective";;
+      cage-relay)
+        grep -Fxq 'forcecommand account-relay' "$stage/effective"
+        grep -Fxq 'permittty no' "$stage/effective"
+        grep -Fxq 'allowtcpforwarding no' "$stage/effective"
+        grep -Fxq 'allowstreamlocalforwarding remote' "$stage/effective";;
+      cage-maint)
+        grep -Fxq 'forcecommand maintenance' "$stage/effective"
+        grep -Fxq 'permittty no' "$stage/effective"
+        grep -Fxq 'allowtcpforwarding remote' "$stage/effective"
+        grep -Fxq 'allowstreamlocalforwarding no' "$stage/effective"
+        grep -Fxq 'permitlisten 127.0.0.1:18961' "$stage/effective";;
+    esac
+  done
+CAGE_CHECK_SSH
+chmod 0555 "$stage/check-ssh-policy"
+mv -fT "$stage/check-ssh-policy" "$base/check-ssh-policy"
+
+cage_reload_control_ssh() {
+  /usr/local/lib/cage-control/check-ssh-policy
+  systemctl reload ssh
+}
