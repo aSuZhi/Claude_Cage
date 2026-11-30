@@ -18,7 +18,11 @@ func TestGuestStartMissingToolRecovery(t *testing.T) {
 				}
 			}
 			// Simulate installed commands without running guest services on the host.
-			script := `command() {
+			script := `getent() {
+  [[ "$1" == passwd && "$2" == cage-control ]] || return 2
+  printf '%s\n' 'cage-control:x:998:998::/var/lib/cage-control:/usr/local/lib/cage-control/login'
+}
+command() {
   if [[ "$1" == -v ]]; then [[ "$2" != "$MISSING_TOOL" ]]; else builtin command "$@"; fi
 }
 sudo() { echo 'unexpected privileged action' >&2; exit 91; }
@@ -38,5 +42,19 @@ sudo() { echo 'unexpected privileged action' >&2; exit 91; }
 				t.Errorf("missing tool has no in-place recovery: %s", out)
 			}
 		})
+	}
+}
+
+func TestGuestStartRequiresProvisionedControlLogin(t *testing.T) {
+	for _, entry := range []string{"", "cage-control:x:998:998::/home/cage:/usr/bin/zsh"} {
+		script := `getent() { printf '%s\n' "$FIXTURE_PASSWD"; }
+sudo() { echo unexpected-privileged-action; exit 91; }
+` + guestStart
+		cmd := exec.Command("bash", "-c", script)
+		cmd.Env = append(os.Environ(), "FIXTURE_PASSWD="+entry)
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "protected SSH control account") || strings.Contains(string(out), "unexpected-privileged-action") {
+			t.Fatalf("unprovisioned control login: %s %v", out, err)
+		}
 	}
 }

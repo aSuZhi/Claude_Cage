@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -259,6 +260,9 @@ func StartGateControl(configPath, instanceDir string, gate *EgressGate) (func(),
 	return stop, nil
 }
 
+// ErrGateOffline means the instance has no listening control endpoint.
+var ErrGateOffline = errors.New("VM 外网络门槛控制器未运行")
+
 type GateClient struct{ record gateRecord }
 
 func OpenGateClient(instanceDir string) (*GateClient, error) {
@@ -304,6 +308,10 @@ func (c *GateClient) request(ctx context.Context, command *gateCommand) (GateSta
 	req.Header.Set("Authorization", "Bearer "+c.record.Token)
 	resp, err := client.Do(req)
 	if err != nil {
+		var op *net.OpError
+		if errors.As(err, &op) && op.Op == "dial" && (errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED)) {
+			return state, ErrGateOffline
+		}
 		return state, errors.New("无法连接 VM 外网络门槛控制器")
 	}
 	defer resp.Body.Close()

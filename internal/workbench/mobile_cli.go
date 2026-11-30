@@ -93,7 +93,7 @@ func (s *Server) mobileRunner(prefix []string, accountID string) cliconversation
 				return nil, err
 			}
 		}
-		return s.sshCommand(ctx, "-T", s.sshTarget(), "--", command), nil
+		return s.link().controlCommand(ctx, "-T", command), nil
 	}}
 }
 

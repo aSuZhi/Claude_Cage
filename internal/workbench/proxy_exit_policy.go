@@ -1,7 +1,12 @@
 package workbench
 
 import (
+	"errors"
+	"maps"
+	"reflect"
+
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 )
 
@@ -33,27 +38,47 @@ func selectProxyExitPolicy(next *managedproxy.Store, previous managedproxy.Store
 	return policy
 }
 
-// Save a user-confirmed or first-use binding with the applied final exit. If the
-// node store cannot be saved, restore the active configuration as well.
-func (s *Server) saveExitPolicyConfig(cfg cage.Config) error {
-	old, err := loadConfig(s.configPath)
-	if err != nil {
-		return err
-	}
-	p, err := managedproxy.Applied(s.profile, cfg.ProxyURL, cfg.ProxyRevision)
-	if err != nil {
-		return err
-	}
-	if p.ExitPolicies == nil {
-		p.ExitPolicies = map[string]cage.ExitPolicy{}
-	}
-	p.ExitPolicies[p.Selected] = cfg.ExitPolicy
-	if err := writePrivate(s.configPath, cfg); err != nil {
-		return err
-	}
-	if err := p.Save(s.profile); err != nil {
-		_ = writePrivate(s.configPath, old)
-		return err
-	}
-	return nil
+// Commit the settings against the configuration that was actually probed.
+// The optional final writes (DNS and preferences) share the rollback boundary.
+func (s *Server) saveExitPolicyConfig(expected, next cage.Config, finish func() error) error {
+	return managedproxy.WithRuntimeTransaction(s.profile, func(tx managedproxy.RuntimeTransaction) error {
+		current, err := loadConfig(s.configPath)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(current, expected) || next.ProxyURL != current.ProxyURL || next.ProxyRevision != current.ProxyRevision {
+			return host.ErrStoreChanged
+		}
+		var previous, candidate managedproxy.Store
+		managed := current.ProxyRevision != ""
+		if managed {
+			previous, err = managedproxy.Applied(s.profile, current.ProxyURL, current.ProxyRevision)
+			if err != nil {
+				return err
+			}
+			candidate = previous
+			candidate.ExitPolicies = maps.Clone(previous.ExitPolicies)
+			if candidate.ExitPolicies == nil {
+				candidate.ExitPolicies = make(map[string]cage.ExitPolicy)
+			}
+			candidate.ExitPolicies[candidate.Selected] = next.ExitPolicy
+			if err := tx.Save(&candidate); err != nil {
+				return err
+			}
+		}
+		update, err := cage.SaveConfigIfCurrent(s.configPath, current, next)
+		if err == nil && finish != nil {
+			err = finish()
+		}
+		if err == nil {
+			return nil
+		}
+		if managed {
+			if restoreErr := tx.Restore(candidate, previous); restoreErr != nil {
+				return errors.Join(err, restoreErr)
+			}
+		}
+		// A directory sync can fail after the atomic replacement.
+		return errors.Join(err, update.Restore())
+	})
 }

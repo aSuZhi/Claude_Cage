@@ -50,8 +50,9 @@ func TestProxySelectionKeepsExitBindingsWithTheirNodes(t *testing.T) {
 	bind := func(ip string) {
 		t.Helper()
 		c, _ := loadConfig(s.configPath)
+		previous := c
 		c.ExitPolicy = c.ExitPolicy.BindMissing(cage.ExitLocation{IP: ip, CountryCode: "US"})
-		if err := s.saveExitPolicyConfig(c); err != nil {
+		if err := s.saveExitPolicyConfig(previous, c, nil); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -96,7 +96,10 @@ func TestTailnetPluginIsRegisteredOnce(t *testing.T) {
 	if w := request(s, "GET", "/api/tailscale", "", "", true); w.Code != 200 || !strings.Contains(w.Body.String(), `"installed":false`) {
 		t.Fatalf("not installed: %d %s", w.Code, w.Body.String())
 	}
-	if changed, err := s.ensureTailnetPlugin(); err != nil || !changed {
+	if changed, err := s.ensureTailnetPlugin(false); err != nil || changed || s.hostGrantStore().allowed(hostGrantPlugin+tailnetPlugin, []string{"network"}) {
+		t.Fatal("maintenance registered or granted an unapproved plugin", err)
+	}
+	if changed, err := s.ensureTailnetPlugin(true); err != nil || !changed {
 		t.Fatalf("register: %t %v", changed, err)
 	}
 	manifest, err := hostbridge.LoadManifest(s.tailnetPluginDir())
@@ -110,7 +113,7 @@ func TestTailnetPluginIsRegisteredOnce(t *testing.T) {
 	if err := s.hostGrantStore().revoke(hostGrantPlugin + tailnetPlugin); err != nil {
 		t.Fatal(err)
 	}
-	if changed, err := s.ensureTailnetPlugin(); err != nil || changed {
+	if changed, err := s.ensureTailnetPlugin(true); err != nil || changed {
 		t.Fatalf("registered again: %t %v", changed, err)
 	}
 	if s.hostGrantStore().allowed(hostGrantPlugin+tailnetPlugin, manifest.Permissions) {

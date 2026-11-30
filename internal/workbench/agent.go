@@ -64,7 +64,6 @@ func AgentOperations() []AgentOperation {
 	// Include the production Settings schema inside the patch field.
 	patchSchema := agentPatchSchema()
 	ops[len(ops)-1].InputSchema["properties"].(map[string]any)["patch"] = patchSchema
-	post("settings.restore", "Restore the saved previous settings and restart the environment; inspect status and obtain permission to interrupt work first", "/api/restore", object(nil))
 	get("proxy.status", "List source and node IDs without subscription URLs or node secrets", "/api/proxy")
 	proxy := from(proxyInput{})
 	// The operation name already selects the action.
@@ -122,7 +121,7 @@ func AgentOperations() []AgentOperation {
 	post("mobile.pair", "Generate a phone pairing invitation", "/api/mobile-pair", object(map[string]string{"admin": "string", "relay": "string"}))
 	add("mobile.remove", "Remove one paired device by id, or all paired devices when id is omitted", "DELETE", "/api/mobile-pair", object(map[string]string{"id": "string"}))
 	get("tailscale.get", "Read guest private-network state", "/api/tailscale")
-	for _, action := range []string{"install", "connect", "login", "disconnect", "logout", "control-server", "add-key", "remove-key"} {
+	for _, action := range []string{"connect", "login", "disconnect", "logout", "control-server", "add-key", "remove-key"} {
 		schema := object(nil)
 		if action == "add-key" || action == "remove-key" {
 			schema = object(map[string]string{"key": "string"})

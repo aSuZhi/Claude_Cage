@@ -99,24 +99,35 @@ func SaveConfig(path string, c Config) error {
 		return err
 	}
 	return host.WithPrivateLock(path+".lock", func() error {
-		if strings.HasPrefix(disk.ProxyURL, proxyReference) {
-			p, err := proxySecrets.Load(filepath.Dir(path))
-			if err != nil {
-				return err
-			}
-			if disk.ProxyURL != managedReference(p.Port) || (c.ProxyURL != disk.ProxyURL && c.ProxyURL != p.Endpoint()) || c.ProxyRevision == "" || c.ProxyRevision != p.Revision {
-				return errors.New("代理引用未匹配受保护来源库，请重新应用")
-			}
+		if err := checkConfigReference(path, c, disk); err != nil {
+			return err
 		}
 		return writeConfigReference(path, disk)
 	})
 }
+func checkConfigReference(path string, c, disk Config) error {
+	if strings.HasPrefix(disk.ProxyURL, proxyReference) {
+		p, err := proxySecrets.Load(filepath.Dir(path))
+		if err != nil {
+			return err
+		}
+		if disk.ProxyURL != managedReference(p.Port) || (c.ProxyURL != disk.ProxyURL && c.ProxyURL != p.Endpoint()) || c.ProxyRevision == "" || c.ProxyRevision != p.Revision {
+			return errors.New("代理引用未匹配受保护来源库，请重新应用")
+		}
+	}
+	return nil
+}
+
 func writeConfigReference(path string, c Config) error {
 	b, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return err
 	}
-	return host.ReplacePrivate(path, append(b, '\n'), func(check []byte) error {
+	return replaceConfigBytes(path, c, append(b, '\n'))
+}
+
+func replaceConfigBytes(path string, c Config, raw []byte) error {
+	return host.ReplacePrivate(path, raw, func(check []byte) error {
 		copy, err := decodeConfig(check)
 		if err != nil || copy.ProxyURL != c.ProxyURL || copy.ProxyRevision != c.ProxyRevision {
 			return errors.New("主配置写入核验失败")
@@ -130,21 +141,30 @@ func Load(path string) (Config, error) { return loadConfigFile(path, false) }
 // old route before updating its source store. Never resolve a stale revision.
 func LoadForProxyRepair(path string) (Config, error) { return loadConfigFile(path, true) }
 
+func readConfigBytes(path string) ([]byte, error) {
+	f, err := host.OpenSharedRead(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, (64<<10)+1))
+	if err == nil && len(raw) > 64<<10 {
+		err = errors.New("cage configuration too large")
+	}
+	if err != nil {
+		clear(raw)
+		return nil, err
+	}
+	return raw, nil
+}
+
 func loadConfigFile(path string, repair bool) (Config, error) {
 	read := func() (Config, error) {
-		f, err := host.OpenSharedRead(path)
-		if err != nil {
-			return Config{}, err
-		}
-		defer f.Close()
-		raw, err := io.ReadAll(io.LimitReader(f, (64<<10)+1))
+		raw, err := readConfigBytes(path)
 		if err != nil {
 			return Config{}, err
 		}
 		defer clear(raw)
-		if len(raw) > 64<<10 {
-			return Config{}, errors.New("cage configuration too large")
-		}
 		return decodeConfig(raw)
 	}
 	c, err := read()

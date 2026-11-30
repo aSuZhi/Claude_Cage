@@ -304,6 +304,10 @@ func exprs(s Settings) ([]string, error) {
 	if s.SSHLocalPort != nil {
 		e = append(e, fmt.Sprintf(".ssh.localPort = %d", *s.SSHLocalPort))
 	}
+	if s.controlProvision != "" {
+		// Replace our own per-boot system provision on both new and existing VMs.
+		e = append(e, `.provision = ((.provision // []) | map(select((.script // "") | test("^#!/bin/sh\n# Cage control SSH\n") | not))) + [{"mode":"system","script":`+strconv.Quote(s.controlProvision)+`}]`)
+	}
 	if s.noEphemeralPorts {
 		// guestIP 0.0.0.0, not required to be: an ignore rule on Lima's
 		// default 127.0.0.1 leaves the listeners on 0.0.0.0 forwarded.
@@ -741,6 +745,19 @@ func withLog(log io.Writer, fn func() error) error {
 	return fn()
 }
 
+func limaControlProvision(ctx context.Context) (string, error) {
+	keys, err := sshutil.DefaultPubKeys(ctx, false)
+	if err != nil {
+		return "", err
+	}
+	// Use only the validated Lima identity. No keys or command options
+	// are imported from a work-user-writable authorized_keys file.
+	pub := strings.Fields(keys[0].Content)
+	return cage.GuestControlSetup + "\nprintf '%s\\n' " +
+		shellescape.Quote("restrict,pty "+pub[0]+" "+pub[1]) +
+		" > \"$stage/authorized_keys\"\nchmod 0644 \"$stage/authorized_keys\"\nmv -fT \"$stage/authorized_keys\" \"$home/.ssh/authorized_keys\"\n", nil
+}
+
 func (l *Lima) Start(ctx context.Context, name string, log io.Writer) error {
 	share, err := l.prepare()
 	if err != nil {
@@ -760,6 +777,12 @@ func (l *Lima) Start(ctx context.Context, name string, log io.Writer) error {
 	// it is there already.
 	settings := Settings{noEphemeralPorts: true}
 	if configPath := os.Getenv(cage.ConfigEnv); configPath != "" {
+		if *inst.Config.OS == limatype.LINUX {
+			settings.controlProvision, err = limaControlProvision(ctx)
+			if err != nil {
+				return err
+			}
+		}
 		allocation, loadErr := cage.LoadResourceAllocation(configPath)
 		if loadErr != nil {
 			return loadErr

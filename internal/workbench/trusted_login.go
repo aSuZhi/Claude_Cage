@@ -43,8 +43,7 @@ func (s *Server) nativeCookie(r *http.Request, role string) bool {
 }
 
 func (s *Server) hasNativeSettingsGrant(r *http.Request) bool {
-	return r.URL.Path == "/api/settings" && requestInitiator(r) != jobInitiatorAgent &&
-		len(r.Header.Values("X-Cage-Untrusted-Settings")) == 0 && (s.nativeCookie(r, "desktop") || s.nativeCookie(r, "remote-desktop"))
+	return r.URL.Path == "/api/settings" && nativeWriteRequest(r) && (s.nativeCookie(r, "desktop") || s.nativeCookie(r, "remote-desktop"))
 }
 
 func (s *Server) hasLocalNativeView(r *http.Request) bool {
@@ -56,10 +55,14 @@ func (s *Server) hasRemoteDesktopView(r *http.Request) bool {
 	return s.nativeCookie(r, "remote-desktop")
 }
 
-// hasPluginControlView reports whether r comes from the local desktop window or
-// an SSH-authenticated desktop client gateway.
-func (s *Server) hasPluginControlView(r *http.Request) bool {
-	return s.hasTrustedView(r) || s.hasRemoteDesktopView(r)
+// The gateway and workload both check the caller before a desktop credential
+// can authorize a change on its behalf.
+func nativeWriteRequest(r *http.Request) bool {
+	return requestInitiator(r) != jobInitiatorAgent && len(r.Header.Values("X-Cage-Untrusted-Settings")) == 0
+}
+
+func (s *Server) hasNativeControlView(r *http.Request) bool {
+	return nativeWriteRequest(r) && (s.hasLocalNativeView(r) || s.hasRemoteDesktopView(r))
 }
 
 func validTrustedID(id string) bool {

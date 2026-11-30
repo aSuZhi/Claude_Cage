@@ -313,7 +313,7 @@ func (s *Server) reattachClientPluginBridge(bridge *hostbridge.Bridge) {
 // remoteClientPluginBridge accepts an SSH-authenticated desktop client upgrade
 // that exposes selected client-side host plugins to the remote Claude bridge.
 func (s *Server) remoteClientPluginBridge(w http.ResponseWriter, r *http.Request) {
-	if !s.hasRemoteDesktopView(r) {
+	if !nativeWriteRequest(r) || !s.hasRemoteDesktopView(r) {
 		http.Error(w, "需要远程桌面客户端身份", http.StatusForbidden)
 		return
 	}

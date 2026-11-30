@@ -42,6 +42,40 @@ command_not_found_handler() { return 127; }
 		{"script-failure", "printf before-failure\nexit 7\n", "", true},
 	}
 
+	s := testServer(t)
+	guestLoginFixture(t, s, func(user, command string, ch ssh.Channel) uint32 {
+		shell := zsh
+		if user == "cage-control" {
+			shell = "/bin/bash"
+		}
+		cmd := exec.Command(shell, "-c", command)
+		cmd.Dir, cmd.Env = home, []string{"HOME=" + home, "ZDOTDIR=" + home, "PATH=/usr/bin:/bin"}
+		cmd.Stdout, cmd.Stderr = ch, ch.Stderr()
+		if err := cmd.Run(); err != nil {
+			var exit *exec.ExitError
+			if errors.As(err, &exit) {
+				return uint32(exit.ExitCode())
+			}
+			return 1
+		}
+		return 0
+	})
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			out, err := s.guest(ctx, tc.script)
+			if (err != nil) != tc.fail || string(out) != tc.output {
+				t.Fatalf("guest returned %q, %v", out, err)
+			}
+		})
+	}
+}
+
+// Run the real SSH client against a loopback server. The guest login
+// dispatcher is selected from the SSH user actually authenticated.
+func guestLoginFixture(t *testing.T, s *Server, serve func(user, command string, ch ssh.Channel) uint32) {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -57,75 +91,58 @@ command_not_found_handler() { return 127; }
 	}
 	config := &ssh.ServerConfig{NoClientAuth: true}
 	config.AddHostKey(signer)
-	// Exercise the production SSH command and stdout handling. Only the
-	// remote machine is replaced by a local server running a real zsh.
 	go func() {
-		for range cases {
+		for {
 			conn, err := listener.Accept()
 			if err != nil {
 				return
 			}
-			server, channels, requests, err := ssh.NewServerConn(conn, config)
-			if err != nil {
-				conn.Close()
-				continue
-			}
-			go ssh.DiscardRequests(requests)
-			for incoming := range channels {
-				channel, requests, err := incoming.Accept()
+			go func() {
+				defer conn.Close()
+				server, channels, requests, err := ssh.NewServerConn(conn, config)
 				if err != nil {
-					break
+					return
 				}
-				for request := range requests {
-					if request.Type != "exec" {
-						request.Reply(false, nil)
-						continue
-					}
-					var command struct{ Command string }
-					if err := ssh.Unmarshal(request.Payload, &command); err != nil {
-						request.Reply(false, nil)
+				go ssh.DiscardRequests(requests)
+				for incoming := range channels {
+					channel, requests, err := incoming.Accept()
+					if err != nil {
 						break
 					}
-					request.Reply(true, nil)
-					cmd := exec.Command(zsh, "-c", command.Command)
-					cmd.Dir = home
-					cmd.Env = []string{"HOME=" + home, "ZDOTDIR=" + home, "PATH=/usr/bin:/bin"}
-					cmd.Stdin, cmd.Stdout, cmd.Stderr = channel, channel, channel.Stderr()
-					status := uint32(0)
-					if err := cmd.Run(); err != nil {
-						status = 1
-						var exit *exec.ExitError
-						if errors.As(err, &exit) {
-							status = uint32(exit.ExitCode())
+					for request := range requests {
+						if request.Type != "exec" {
+							request.Reply(false, nil)
+							continue
 						}
+						var command struct{ Command string }
+						if err := ssh.Unmarshal(request.Payload, &command); err != nil {
+							request.Reply(false, nil)
+							break
+						}
+						request.Reply(true, nil)
+						status := serve(server.User(), command.Command, channel)
+						channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
+						break
 					}
-					channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
-					break
+					channel.Close()
+					// Let the client consume exit-status and close its transport.
+					// Closing the TCP connection here can turn success into SSH 255.
 				}
-				channel.Close()
-				// Let the client consume exit-status and close its transport.
-				// Closing the TCP connection here can turn success into SSH 255.
-			}
-			server.Close()
+				server.Close()
+			}()
 		}
 	}()
-	s := testServer(t)
 	dir := filepath.Join(s.profile, "state", "lima", cage.InstanceName(s.profile, s.environmentDir()))
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	clientConfig := fmt.Sprintf("Host *\n HostName 127.0.0.1\n Port %d\n User cage\n StrictHostKeyChecking no\n UserKnownHostsFile %s\n", listener.Addr().(*net.TCPAddr).Port, os.DevNull)
-	if err := os.WriteFile(filepath.Join(dir, "ssh.config"), []byte(clientConfig), 0600); err != nil {
+	port := listener.Addr().(*net.TCPAddr).Port
+	known := filepath.Join(dir, "known_hosts")
+	if err := os.WriteFile(known, append([]byte(fmt.Sprintf("[127.0.0.1]:%d ", port)), ssh.MarshalAuthorizedKey(signer.PublicKey())...), 0600); err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			out, err := s.guest(ctx, tc.script)
-			if (err != nil) != tc.fail || string(out) != tc.output {
-				t.Fatalf("guest returned %q, %v", out, err)
-			}
-		})
+	clientConfig := fmt.Sprintf("Host *\n HostName 127.0.0.1\n Port %d\n User cage\n StrictHostKeyChecking yes\n UserKnownHostsFile %q\n", port, filepath.ToSlash(known))
+	if err := os.WriteFile(filepath.Join(dir, "ssh.config"), []byte(clientConfig), 0600); err != nil {
+		t.Fatal(err)
 	}
 }

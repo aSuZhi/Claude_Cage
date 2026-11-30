@@ -130,3 +130,38 @@ func TestNetworkMonitorRetiresOnlyTheObservedLegacyRuntime(t *testing.T) {
 		}
 	}
 }
+
+func TestRetirementRechecksIdentityAndRouteUnderLock(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		s, gate := interfaceMonitorServer(t)
+		grantTestGate(t, gate)
+		path := filepath.Join(managedproxy.Dir(s.profile), "config.yaml")
+		stale := []byte("interface-name: en0\nproxies: [{name: legacy, type: socks5, server: localhost, port: 10808}]\n")
+		if err := managedproxy.Write(path, stale); err != nil {
+			t.Fatal(err)
+		}
+		seen, err := managedproxy.ObserveRuntime(s.profile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		healthy := []byte("interface-name: en0\nproxies: [{name: current, type: socks5, server: 192.0.2.1, port: 1080}]\n")
+		done := make(chan error, 1)
+		err = managedproxy.WithRuntimeTransaction(s.profile, func(managedproxy.RuntimeTransaction) error {
+			go func() { done <- s.retireObservedProxyCore(seen) }()
+			if replace {
+				return managedproxy.Write(path, healthy)
+			}
+			return os.WriteFile(path, healthy, 0600)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = <-done; err != nil {
+			t.Fatal(err)
+		}
+		contents, err := os.ReadFile(path)
+		if string(contents) != string(healthy) || err != nil || gate.Status().Mode != cage.GateOpen || s.proxyNetworkLost {
+			t.Fatal("healthy generation was retired", replace, err)
+		}
+	}
+}

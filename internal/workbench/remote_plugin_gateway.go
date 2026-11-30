@@ -63,7 +63,7 @@ func (svc *remotePluginSessionServices) close() {
 	}
 }
 
-func (g *remoteGateway) ensureRemotePluginServices(session *remotehost.Session, hostName, profileDir string) *remotePluginSessionServices {
+func (g *remoteGateway) remotePluginServices(session *remotehost.Session, hostName, profileDir string, start bool) *remotePluginSessionServices {
 	if session == nil {
 		return nil
 	}
@@ -72,6 +72,10 @@ func (g *remoteGateway) ensureRemotePluginServices(session *remotehost.Session, 
 		svc := g.pluginServices
 		g.mu.Unlock()
 		return svc
+	}
+	if !start {
+		g.mu.Unlock()
+		return nil
 	}
 	old := g.pluginServices
 	ask := g.approvalAsk
@@ -123,29 +127,40 @@ func (s *Server) activeRemotePluginSession(connectionID string) (*remotehost.Ses
 // clientPluginsRequest handles local client endpoints for remote plugin sync
 // status/triggers and reverse-bridged local host plugins.
 func (s *Server) clientPluginsRequest(w http.ResponseWriter, r *http.Request, path string) {
+	native := nativeWriteRequest(r) && s.hasLocalNativeView(r)
+	if r.Method == http.MethodPost && !native {
+		http.Error(w, "请在本机 Cage 窗口管理插件", http.StatusForbidden)
+		return
+	}
 	session, hostName, err := s.activeRemotePluginSession(requestConnection(r))
 	if err != nil {
 		http.Error(w, "工作环境已切换，请重新选择远程主机", http.StatusConflict)
 		return
 	}
-	svc := s.remote.ensureRemotePluginServices(session, hostName, s.hostViewProfile())
+	svc := s.remote.remotePluginServices(session, hostName, s.hostViewProfile(), native)
+	if svc == nil {
+		if r.Method != http.MethodGet || (path != "plugins/sync" && path != "plugins/bridge") {
+			http.NotFound(w, r)
+			return
+		}
+		// Starting this service also installs plugins on the remote. A plain
+		// status request can inspect an existing session without starting it.
+		if path == "plugins/sync" {
+			jsonReply(w, clientPluginSyncStatus{State: "idle"})
+		} else {
+			jsonReply(w, clientBridgeStatus{Supported: session.Manifest.Capabilities["client_plugin_bridge"]})
+		}
+		return
+	}
 	switch {
 	case path == "plugins/sync" && r.Method == http.MethodGet:
 		jsonReply(w, svc.syncer.snapshot())
 	case path == "plugins/sync" && r.Method == http.MethodPost:
-		if !s.hasTrustedView(r) {
-			http.Error(w, "请在本机 Cage 窗口同步插件", http.StatusForbidden)
-			return
-		}
 		svc.syncer.requestSync()
 		jsonReply(w, svc.syncer.snapshot())
 	case path == "plugins/bridge" && r.Method == http.MethodGet:
 		jsonReply(w, svc.bridge.snapshot())
 	case path == "plugins/bridge" && r.Method == http.MethodPost:
-		if !s.hasTrustedView(r) {
-			http.Error(w, "请在本机 Cage 窗口共享本机插件", http.StatusForbidden)
-			return
-		}
 		var in struct {
 			Plugin string `json:"plugin"`
 			Shared bool   `json:"shared"`

@@ -27,6 +27,11 @@ const tailnetProgram = "/usr/local/bin/tailnet"
 const tailnetFormerProgram = "/usr/local/bin/cage-tailnet"
 
 func (s *Server) refreshInstalledTailnet() error {
+	// Maintenance can update a registered plugin, but cannot reinstate one
+	// the user removed or grant permissions for a legacy guest binary.
+	if !s.tailnetPluginInstalled() {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(s.operationContext(), 15*time.Second)
 	defer cancel()
 	installed, err := s.guest(ctx, "if test -x "+tailnetProgram+" || test -x "+tailnetFormerProgram+"; then printf installed; fi")
@@ -34,14 +39,14 @@ func (s *Server) refreshInstalledTailnet() error {
 		return err
 	}
 	if strings.TrimSpace(string(installed)) == "installed" {
-		return s.installTailnet()
+		return s.installTailnet(false)
 	}
 	return nil
 }
 
 // installTailnetNow installs Tailscale at the user's request and starts it.
 func (s *Server) installTailnetNow() error {
-	if err := s.installTailnet(); err != nil {
+	if err := s.installTailnet(true); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -53,7 +58,7 @@ func (s *Server) installTailnetNow() error {
 	return nil
 }
 
-func (s *Server) installTailnet() error {
+func (s *Server) installTailnet(register bool) error {
 	if !s.vmRunning() {
 		return errors.New("请先启动 Cage 环境")
 	}
@@ -97,7 +102,7 @@ func (s *Server) installTailnet() error {
 	// installation the user asked for, after the environment's components
 	// are back for an update of them.
 	s.closeHostTools()
-	if _, err := s.ensureTailnetPlugin(); err != nil {
+	if _, err := s.ensureTailnetPlugin(register); err != nil {
 		return errors.New("Tailscale 已安装，但未能登记为插件：" + err.Error())
 	}
 	return nil

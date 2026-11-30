@@ -1018,15 +1018,29 @@ func (s *Server) retireLocalProxyCore() error {
 	if !managedproxy.IsRetiredRoute(err) {
 		return nil
 	}
-	_ = s.closeProxyGate(err.Error())
-	if err := managedproxy.StopObservedRuntime(s.profile, file); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	s.proxyNetworkLost = true
-	s.proxyInterfaceLost, s.proxyInterfaceError = false, ""
-	s.mu.Unlock()
-	return nil
+	return s.retireObservedProxyCore(file)
+}
+
+func (s *Server) retireObservedProxyCore(file managedproxy.RuntimeObservation) error {
+	return managedproxy.WithRuntimeTransaction(s.profile, func(tx managedproxy.RuntimeTransaction) error {
+		matches, err := tx.MatchesRuntime(file)
+		if err != nil || !matches {
+			return err
+		}
+		_, reason := managedproxy.BoundInterface(filepath.Join(managedproxy.Dir(s.profile), "config.yaml"))
+		if !managedproxy.IsRetiredRoute(reason) {
+			return reason
+		}
+		closeErr := s.closeProxyGate(reason.Error())
+		if err := tx.Stop(); err != nil {
+			return errors.Join(closeErr, err)
+		}
+		s.mu.Lock()
+		s.proxyNetworkLost = true
+		s.proxyInterfaceLost, s.proxyInterfaceError = false, ""
+		s.mu.Unlock()
+		return closeErr
+	})
 }
 
 const proxyNotReadyReason = "内置代理未就绪；外网保持关闭"

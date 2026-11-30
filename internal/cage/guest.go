@@ -241,6 +241,12 @@ var editorTheme string
 //go:embed guest-theme.py
 var GuestThemeScript string
 
+// GuestControlSetup is installed through a root-owned boot channel before
+// any SSH control request, including on older persistent guests.
+//
+//go:embed guest-control.sh
+var GuestControlSetup string
+
 //go:embed guest-start.sh
 var guestStart string
 

@@ -114,7 +114,7 @@ func ObserveRuntime(profile string) (RuntimeObservation, error) {
 	if !info.Mode().IsRegular() || !ownedByCurrentUser(path, info) {
 		return RuntimeObservation{}, errors.New("无法核验代理运行配置的所有者")
 	}
-	f, err := os.Open(path)
+	f, err := host.OpenSharedRead(path)
 	if err != nil {
 		return RuntimeObservation{}, err
 	}
@@ -128,29 +128,26 @@ func ObserveRuntime(profile string) (RuntimeObservation, error) {
 	}
 	return RuntimeObservation{file: captured}, nil
 }
-func StopObservedRuntime(profile string, seen RuntimeObservation) error {
+func (tx RuntimeTransaction) MatchesRuntime(seen RuntimeObservation) (bool, error) {
 	if seen.file == nil {
-		return errors.New("缺少代理运行配置标识")
+		return false, errors.New("缺少代理运行配置标识")
 	}
-	return retireRuntime(profile, seen.file)
+	current, err := ObserveRuntime(tx.profile)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	return err == nil && os.SameFile(seen.file, current.file), err
 }
-func retireRuntime(profile string, seen os.FileInfo) error {
-	return runtimeLock(profile, func() error {
-		if seen != nil {
-			current, err := os.Lstat(filepath.Join(Dir(profile), "config.yaml"))
-			if os.IsNotExist(err) {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			if !os.SameFile(seen, current) {
-				return nil
-			}
+func StopObservedRuntime(profile string, seen RuntimeObservation) error {
+	return WithRuntimeTransaction(profile, func(tx RuntimeTransaction) error {
+		matches, err := tx.MatchesRuntime(seen)
+		if err != nil || !matches {
+			return err
 		}
-		return (RuntimeTransaction{profile}).Stop()
+		return tx.Stop()
 	})
 }
+
 func sweepExitedRuntime(profile string) {
 	_ = runtimeLock(profile, func() error { return cleanInactiveRuntime(context.Background(), profile) })
 }

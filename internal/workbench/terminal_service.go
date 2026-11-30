@@ -490,7 +490,12 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 			return nil, err
 		}
 	}
-	cmd := s.sshCommand(s.lifetimeContext(), "-tt", s.sshTarget(), "--", script)
+	var cmd *exec.Cmd
+	if conversation != nil {
+		cmd = s.link().controlCommand(s.lifetimeContext(), "-tt", script)
+	} else {
+		cmd = s.sshCommand(s.lifetimeContext(), "-tt", s.sshTarget(), "--", script)
+	}
 	if input.requestContext != nil {
 		s.account.mu.Lock()
 		if !s.mobileAuthorized(input.requestContext) {

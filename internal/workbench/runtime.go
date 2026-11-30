@@ -479,8 +479,9 @@ func (s *Server) startEnvironmentDisk(syncTimezone, rebuild bool) error {
 	if cfg.ExitPolicy.NeedsBinding() && loc.IP != "" && !s.vmRunning() {
 		bound := cfg.ExitPolicy.BindMissing(loc.exitLocation())
 		if bound != cfg.ExitPolicy {
+			previous := cfg
 			cfg.ExitPolicy = bound
-			if err = s.saveExitPolicyConfig(cfg); err != nil {
+			if err = s.saveExitPolicyConfig(previous, cfg, nil); err != nil {
 				return err
 			}
 		}
@@ -753,46 +754,38 @@ func (s *Server) applySettings(v savedProfile, validate, saveStaticDraft bool, c
 			}
 		}()
 	}
-	if v.Config.RequireManagedProxy(s.profile) == nil {
-		err = s.saveExitPolicyConfig(v.Config)
-	} else {
-		err = writePrivate(s.configPath, v.Config)
-	}
-	if err == nil {
-		// Older versions reject unknown configuration fields, so the extra
-		// resolvers live in their own file beside the configuration.
-		if err = cage.SaveDNSOptions(s.configPath, v.Config.DNS); err != nil {
-			_ = writePrivate(s.configPath, old)
+	var token string
+	var ready, locationWithdrawn bool
+	err = s.saveExitPolicyConfig(old, v.Config, func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if checkPreferences != nil {
+			if err := checkPreferences(v.Preferences, s.preferences); err != nil {
+				return err
+			}
 		}
-	}
+		if err := cage.SaveDNSOptions(s.configPath, v.Config.DNS); err != nil {
+			return err
+		}
+		if err := writePrivate(filepath.Join(s.profile, "workbench.json"), v.Preferences); err != nil {
+			return errors.Join(err, cage.SaveDNSOptions(s.configPath, old.DNS))
+		}
+		loginPrefsCommitted = true
+		s.preferences = v.Preferences
+		locationWithdrawn = oldPrefs.LocationIPInfoFallback && !v.Preferences.LocationIPInfoFallback
+		if locationWithdrawn {
+			s.location = nil
+			clear(s.locations)
+		}
+		token, ready = s.credentials.Token, s.ready
+		if oldPrefs.MobileRelay != v.Preferences.MobileRelay {
+			s.changePhoneRelay(v.Preferences.MobileRelay)
+		}
+		return nil
+	})
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	if checkPreferences != nil {
-		err = checkPreferences(v.Preferences, s.preferences)
-	}
-	if err == nil {
-		err = writePrivate(filepath.Join(s.profile, "workbench.json"), v.Preferences)
-	}
-	if err != nil {
-		s.mu.Unlock()
-		_ = writePrivate(s.configPath, old)
-		_ = cage.SaveDNSOptions(s.configPath, old.DNS)
-		return err
-	}
-	loginPrefsCommitted = true
-	s.preferences = v.Preferences
-	locationWithdrawn := oldPrefs.LocationIPInfoFallback && !v.Preferences.LocationIPInfoFallback
-	if locationWithdrawn {
-		s.location = nil
-		clear(s.locations)
-	}
-	token, ready := s.credentials.Token, s.ready
-	if oldPrefs.MobileRelay != v.Preferences.MobileRelay {
-		s.changePhoneRelay(v.Preferences.MobileRelay)
-	}
-	s.mu.Unlock()
 	s.jobs.execution().settingsSaved()
 	if locationWithdrawn {
 		if err := s.closeProxyGate("已撤回出口定位授权，外网保持关闭"); err != nil {

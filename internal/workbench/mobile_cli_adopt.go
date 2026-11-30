@@ -57,7 +57,7 @@ func (s *Server) promoteMobileConversation(ctx context.Context, id string) error
 		if err != nil {
 			return err
 		}
-		cmd := s.sshCommand(check, "-T", s.sshTarget(), "--", command)
+		cmd := s.link().controlCommand(check, "-T", command)
 		cmd.Stderr = io.Discard
 		cmd.WaitDelay = 2 * time.Second
 		out, err := cmd.Output()

@@ -53,7 +53,7 @@ func (s *Server) hostIsHeadless() bool {
 // getHostPluginSync returns the installed plugin inventory and host platform
 // capabilities so a connected desktop client can compute an incremental sync.
 func (s *Server) getHostPluginSync(w http.ResponseWriter, r *http.Request) {
-	if !s.hasPluginControlView(r) {
+	if !(s.hasTrustedView(r) || s.hasRemoteDesktopView(r)) {
 		http.Error(w, "请通过受信任的 Cage 桌面窗口同步插件", http.StatusForbidden)
 		return
 	}
@@ -94,7 +94,7 @@ func (s *Server) getHostPluginSync(w http.ResponseWriter, r *http.Request) {
 // SSH-authenticated desktop client and installs or upgrades it without
 // modifying grants, settings or secrets.
 func (s *Server) syncHostPlugin(w http.ResponseWriter, r *http.Request) {
-	if !s.hasPluginControlView(r) {
+	if !s.hasNativeControlView(r) {
 		http.Error(w, "请通过受信任的 Cage 桌面窗口同步插件", http.StatusForbidden)
 		return
 	}

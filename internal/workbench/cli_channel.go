@@ -115,7 +115,7 @@ func (s *Server) installCLIChannel(ctx context.Context) error {
 	}
 	if !sent {
 		command := "exec /bin/sh -c " + shellescape.Quote(script)
-		cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", command)
+		cmd := s.link().controlCommand(ctx, "-T", command)
 		cmd.Stdin = bytes.NewReader(bundle)
 		cmd.WaitDelay = 2 * time.Second
 		err = cmd.Run()
@@ -253,7 +253,7 @@ func (s *Server) runCLIChannel(parent context.Context, mode string, input any, o
 				transportLost = errors.Is(err, errGuestSessionEnded)
 			}
 		} else {
-			cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", "exec /bin/sh -c "+shellescape.Quote(script))
+			cmd := s.link().controlCommand(ctx, "-T", "exec /bin/sh -c "+shellescape.Quote(script))
 			cmd.Stdin = bytes.NewReader(data)
 			cmd.Stderr = &stderr
 			cmd.WaitDelay = 2 * time.Second

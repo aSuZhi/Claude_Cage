@@ -224,7 +224,19 @@ func TestPrepareUpdateWaitsForRoutineProbeAndPreservesActiveWork(t *testing.T) {
 				_ = unlockController(lock)
 				close(shutdownDone)
 			}
-			server := httptest.NewServer(s.handler())
+			released := make(chan struct{})
+			var stableAttempts atomic.Int32
+			handler := s.handler()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/handoff" {
+					select {
+					case <-released:
+						stableAttempts.Add(1)
+					default:
+					}
+				}
+				handler.ServeHTTP(w, r)
+			}))
 			defer server.Close()
 			_, portString, _ := net.SplitHostPort(server.Listener.Addr().String())
 			port, _ := strconv.Atoi(portString)
@@ -238,7 +250,6 @@ func TestPrepareUpdateWaitsForRoutineProbeAndPreservesActiveWork(t *testing.T) {
 			// The first handoff reaches a real occupied operation lock. A
 			// routine probe releases it without creating a user job or VM.
 			s.op.Lock()
-			released := make(chan struct{})
 			go func() {
 				time.Sleep(100 * time.Millisecond)
 				s.op.Unlock()
@@ -257,6 +268,9 @@ func TestPrepareUpdateWaitsForRoutineProbeAndPreservesActiveWork(t *testing.T) {
 				t.Fatal(err)
 			}
 			if activeJob {
+				if n := stableAttempts.Load(); n > 1 {
+					t.Fatalf("retried %d times after the active-job refusal", n)
+				}
 				if result.Status != "stop_required" || stopped.Load() {
 					t.Fatalf("active work was not preserved: %+v stopped=%v", result, stopped.Load())
 				}

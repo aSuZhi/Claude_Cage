@@ -534,7 +534,7 @@ func (s *Server) getHostPluginDrafts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) getHostPluginDraftFile(w http.ResponseWriter, r *http.Request) {
-	if !s.hasPluginControlView(r) {
+	if !(s.hasTrustedView(r) || s.hasRemoteDesktopView(r)) {
 		http.Error(w, "请在受信任的 Cage 窗口查看插件草稿", http.StatusForbidden)
 		return
 	}
@@ -599,7 +599,7 @@ func (s *Server) installHostPluginDraft(w http.ResponseWriter, r *http.Request) 
 	if !readJSON(w, r, &body) {
 		return
 	}
-	if !s.hasPluginControlView(r) {
+	if !s.hasNativeControlView(r) {
 		http.Error(w, "请在受信任的 Cage 窗口安装插件草稿", http.StatusForbidden)
 		return
 	}
@@ -734,7 +734,7 @@ func (s *Server) discardHostPluginDraft(w http.ResponseWriter, r *http.Request) 
 	if !readJSON(w, r, &body) {
 		return
 	}
-	if !s.hasPluginControlView(r) {
+	if !s.hasNativeControlView(r) {
 		http.Error(w, "请在受信任的 Cage 窗口管理插件草稿", http.StatusForbidden)
 		return
 	}

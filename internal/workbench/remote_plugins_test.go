@@ -570,16 +570,28 @@ func TestRemotePluginViewGatewayProxyEnforcesStrictCSPAndBlocksInternalRoutes(t 
 		}
 	}
 
-	// Untrusted local browser (no -desktop cookie) cannot POST /api/host-tools to remote.
-	req := httptest.NewRequest(http.MethodPost, s.origin+"/api/host-tools", strings.NewReader(`{"enabled":true}`))
-	req.Header.Set("Origin", s.origin)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set(connectionHeader, "conn-remote-1")
-	req.AddCookie(&http.Cookie{Name: s.cookieName(), Value: s.session})
-	rec := httptest.NewRecorder()
-	s.handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for untrusted browser mutating remote host-tools, got %d", rec.Code)
+	// The gateway's target session has a native credential. No incoming
+	// agent, including one carrying a marked desktop request, may borrow it.
+	for _, path := range []string{"/api/host-tools", "/api/restore", "/api/host-tools/drafts/install", "/api/tailscale/install", "/api/client/plugins/sync", "/api/client/plugins/bridge"} {
+		for _, role := range []string{"browser", "agent", "desktop"} {
+			req := httptest.NewRequest(http.MethodPost, s.origin+path, strings.NewReader(`{}`))
+			req.Header.Set("Origin", s.origin)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set(connectionHeader, "conn-remote-1")
+			req.AddCookie(&http.Cookie{Name: s.cookieName(), Value: s.session})
+			switch role {
+			case "agent":
+				req.AddCookie(&http.Cookie{Name: s.cookieName() + "-agent", Value: agentViewProof(s.token)})
+			case "desktop":
+				req.AddCookie(&http.Cookie{Name: s.cookieName() + "-desktop", Value: trustedViewProof(s.token)})
+				req.Header.Set("X-Cage-Untrusted-Settings", "1")
+			}
+			rec := httptest.NewRecorder()
+			s.handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("%s %s gateway response: %d", role, path, rec.Code)
+			}
+		}
 	}
 }
 

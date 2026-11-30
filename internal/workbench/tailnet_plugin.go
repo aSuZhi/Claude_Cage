@@ -52,12 +52,15 @@ func (s *Server) tailnetPluginInstalled() bool {
 // user asked for Tailscale by installing it, so its actions are not asked
 // about again; the grant can be taken back on the plugin's page like any
 // other.
-func (s *Server) ensureTailnetPlugin() (bool, error) {
+func (s *Server) ensureTailnetPlugin(register bool) (bool, error) {
 	path := filepath.Join(s.tailnetPluginDir(), hostbridge.ManifestFile)
 	if current, err := os.ReadFile(path); err == nil && string(current) == tailnetPluginManifest {
 		return false, nil
 	}
 	fresh := !s.tailnetPluginInstalled()
+	if fresh && !register {
+		return false, nil
+	}
 	if err := os.MkdirAll(s.tailnetPluginDir(), 0o755); err != nil {
 		return false, err
 	}

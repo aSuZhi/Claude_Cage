@@ -436,7 +436,7 @@ func (s *Server) setHostTools(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &body) {
 		return
 	}
-	if !s.hasPluginControlView(r) {
+	if !s.hasNativeControlView(r) {
 		http.Error(w, "请在受信任的 Cage 窗口更改主机工具", http.StatusForbidden)
 		return
 	}

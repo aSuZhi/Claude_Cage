@@ -69,20 +69,16 @@ test("expired concurrent requests renew once and accept the rejected stop exactl
   let authorized = false,
     renewals = 0,
     stops = 0,
-    exchanges = 0,
+    stopAttempts = 0,
     release;
   const entry = new Promise((resolve) => {
     release = resolve;
   });
   nativeRuntime(
     t,
-    async (path, options) => {
-      if (path === "/api/session") {
-        assert.equal(JSON.parse(options.body).token, "one-use-test-ticket");
-        authorized = true;
-        exchanges++;
-        return json({});
-      }
+    async (path) => {
+      assert.ok(["/api/stop", "/api/status"].includes(path));
+      if (path === "/api/stop") stopAttempts++;
       if (!authorized) return new Response("expired", { status: 401 });
       if (path === "/api/stop") {
         stops++;
@@ -93,17 +89,20 @@ test("expired concurrent requests renew once and accept the rejected stop exactl
     async ({ action }) => {
       assert.equal(action, "refreshSession");
       renewals++;
-      return entry;
+      await entry;
+      authorized = true; // The native shell has installed the cookie.
+      return { url: "http://localhost:17777/" };
     },
   );
   const requests = Promise.all([api("/stop", {}), api("/status")]);
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(renewals, 1);
-  release({ url: "http://localhost:17777/#one-use-test-ticket" });
+  release();
   const [stop] = await requests;
   assert.equal(stop.id, "requested-stop");
   assert.equal(stops, 1);
-  assert.equal(exchanges, 1);
+  assert.equal(stopAttempts, 2);
+  assert.equal(renewals, 1);
 });
 test("non-authentication failures never replay a mutation", async (t) => {
   let calls = 0;
@@ -126,18 +125,31 @@ test("a rejected renewed session has a bounded retry", async (t) => {
   nativeRuntime(
     t,
     async (path) => {
-      if (path === "/api/session") return json({});
+      assert.equal(path, "/api/stop");
       attempts++;
       return new Response("expired", { status: 401 });
     },
     async () => {
       renewals++;
-      return { url: "http://localhost:17777/#test-ticket" };
+      return { url: "http://localhost:17777/" };
     },
   );
   await assert.rejects(api("/stop", {}), { status: 401 });
   assert.equal(attempts, 2);
   assert.equal(renewals, 1);
+});
+test("a same-origin fragment is rejected before any exchange or replay", async (t) => {
+  const paths = [], actions = [];
+  nativeRuntime(t, async (path) => {
+    paths.push(path);
+    return new Response("expired", { status: 401 });
+  }, async ({ action }) => {
+    actions.push(action);
+    return { url: "http://localhost:17777/#legacy-ticket" };
+  });
+  await assert.rejects(api("/stop", {}), /重新打开工作台/);
+  assert.deepEqual(paths, ["/api/stop"]);
+  assert.deepEqual(actions, ["refreshSession"]);
 });
 test("a new control address reconnects without sending a ticket to the old origin", async (t) => {
   const actions = [];

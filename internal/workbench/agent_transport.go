@@ -67,6 +67,10 @@ type AgentResponse struct {
 	Path        string          `json:"path,omitempty"`
 }
 
+func nativeControlRequired() *AgentError {
+	return &AgentError{Code: "native_transport_required", HTTPStatus: http.StatusForbidden, Message: "Use the native Cage desktop window to authorize this change.", NextAction: "open_desktop"}
+}
+
 // AgentRequest accepts the same HTTP paths and payloads as the workbench. The
 // URL is relative to an authenticated, pinned controller, never caller-owned.
 // Binary uploads/downloads use streams; JSON results preserve business values,
@@ -81,6 +85,9 @@ func AgentRequest(ctx context.Context, configPath string, target AgentTarget, me
 	case "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD":
 	default:
 		return result, &AgentError{Code: "invalid_input", Message: "Unsupported HTTP method.", NextAction: "capabilities"}
+	}
+	if method == http.MethodPost && (requiresNativeControl(u.Path) || u.Path == "/api/client/plugins/sync" || u.Path == "/api/client/plugins/bridge") {
+		return result, nativeControlRequired()
 	}
 	// These endpoints are internal transports, not user actions. Device
 	// enrollment/unlock must run inside the same native credential store and
@@ -180,6 +187,9 @@ func AgentRequest(ctx context.Context, configPath string, target AgentTarget, me
 }
 
 func AgentCallTarget(ctx context.Context, configPath string, target AgentTarget, operation string, input json.RawMessage) (json.RawMessage, error) {
+	if operation == "settings.restore" || operation == "tailscale.install" {
+		return nil, nativeControlRequired()
+	}
 	for _, op := range AgentOperations() {
 		if op.Name == operation {
 			if err := agentValidateInput(input, op.InputSchema); err != nil {

@@ -754,12 +754,13 @@ func (s *Server) runSafetyCheck() (returned error) {
 		if err != nil {
 			return err
 		}
+		previous := cfg
 		cfg.ExitPolicy = cfg.ExitPolicy.BindMissing(loc.exitLocation())
 		observed := loc.exitLocation()
 		if result, message := cfg.ExitPolicy.Evaluate(loc.IP, &observed); result != cage.CheckPassed {
 			return errors.New(message)
 		}
-		if err := s.saveExitPolicyConfig(cfg); err != nil {
+		if err := s.saveExitPolicyConfig(previous, cfg, nil); err != nil {
 			return err
 		}
 		// Completing an empty anchor changes the fingerprint. Revoke the first

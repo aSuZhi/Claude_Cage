@@ -86,6 +86,12 @@ func (g *guestLink) Command(ctx context.Context, remote string) *exec.Cmd {
 	return g.ssh(ctx, false, "-T", g.place.sshTarget(), "--", remote)
 }
 
+// Control SSH authenticates to a separate system account with a root-owned
+// home and login shell. The dispatcher drops to the work UID without a login.
+func (g *guestLink) controlCommand(ctx context.Context, terminal, remote string) *exec.Cmd {
+	return g.ssh(ctx, false, terminal, "-l", "cage-control", g.place.sshTarget(), "--", remote)
+}
+
 func (g *guestLink) Run(ctx context.Context, script string) ([]byte, error) {
 	data, _, err := g.output(ctx, script, "", false)
 	return data, err
@@ -94,9 +100,7 @@ func (g *guestLink) Run(ctx context.Context, script string) ([]byte, error) {
 // output runs a script on a connection of its own. What it writes to stderr
 // is returned when asked for, and recorded when a diagnostic source is named.
 func (g *guestLink) output(ctx context.Context, script, diagnosticSource string, captureStderr bool) ([]byte, string, error) {
-	// SSH enters the user's default shell. Run control scripts in Bash so
-	// zsh initialization cannot change their redirection or error behavior.
-	cmd := g.Command(ctx, "exec /bin/bash --noprofile --norc -c "+shellescape.Quote(script))
+	cmd := g.controlCommand(ctx, "-T", script)
 	var stderr fileControlStderr
 	if captureStderr {
 		cmd.Stderr = &stderr
@@ -128,7 +132,7 @@ func (g *guestLink) output(ctx context.Context, script, diagnosticSource string,
 }
 
 func (g *guestLink) sessionCommand(ctx context.Context) *exec.Cmd {
-	return g.Command(ctx, "exec /usr/bin/python3 -I -u -c "+shellescape.Quote(guestSessionServer))
+	return g.controlCommand(ctx, "-T", "exec /usr/bin/python3 -I -u -c "+shellescape.Quote(guestSessionServer))
 }
 
 // shared runs a script on the shared connection, with standard input and an
@@ -185,5 +189,5 @@ func (g *guestLink) QuickInput(ctx context.Context, script string, input []byte,
 // inputCommand runs the script on a connection of its own, in the shell the
 // shared connection would have used.
 func (g *guestLink) inputCommand(ctx context.Context, script string) *exec.Cmd {
-	return g.Command(ctx, "exec /bin/bash --noprofile --norc -c "+shellescape.Quote(script))
+	return g.controlCommand(ctx, "-T", script)
 }

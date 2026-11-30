@@ -44,9 +44,10 @@ func localUpdateServer(t *testing.T) (*Server, string) {
 		t.Fatal(err)
 	}
 	c, _ := loadConfig(s.configPath)
+	previous := c
 	c.ExitPolicy.Mode = "static"
 	c.ExitPolicy = c.ExitPolicy.BindMissing(cage.ExitLocation{IP: "1.1.1.1", CountryCode: "US"})
-	if err := s.saveExitPolicyConfig(c); err != nil {
+	if err := s.saveExitPolicyConfig(previous, c, nil); err != nil {
 		t.Fatal(err)
 	}
 	return s, a

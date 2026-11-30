@@ -13,12 +13,24 @@ import (
 
 func setupUnreachableManagedProxy(t *testing.T, s *Server) (cage.Config, string) {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	port := listener.Addr().(*net.TCPAddr).Port
-	_ = listener.Close()
+	// A connected client port is reserved but never listens. This gives the
+	// real caller a refused connection without exposing a free port to reuse.
+	defer listener.Close()
+	reserved, err := net.Dial("tcp4", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { reserved.Close() })
+	peer, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { peer.Close() })
+	port := reserved.LocalAddr().(*net.TCPAddr).Port
 
 	store, err := managedproxy.Load(s.profile)
 	if err != nil {
@@ -47,6 +59,13 @@ func setupUnreachableManagedProxy(t *testing.T, s *Server) (cage.Config, string)
 func TestStaticIPDraftSaveAndFailClosedSecurity(t *testing.T) {
 	s := agentTestController(t)
 	baseCfg, selectedNode := setupUnreachableManagedProxy(t, s)
+	t.Cleanup(s.jobs.close)
+	// These jobs perform an actual proxy probe and durable file writes. Inspect
+	// the committed result only after the worker has finished with the profile.
+	finishedDraft := func() Job {
+		s.jobs.workers.Wait()
+		return s.jobs.snapshot()
+	}
 
 	t.Run("default save rejects and exposes draft recovery without persisting", func(t *testing.T) {
 		next := baseCfg
@@ -57,7 +76,7 @@ func TestStaticIPDraftSaveAndFailClosedSecurity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		state := awaitJobIdle(t, &s.jobs)
+		state := finishedDraft()
 		if state.ID != job.ID || state.SettingsSaved || state.Recovery != "static-ip-draft-available" || !strings.Contains(state.Error, "静态 IP 基准未保存") || !strings.Contains(state.Error, "代理连接失败") {
 			t.Fatalf("unexpected default failure state: %+v", state)
 		}
@@ -76,7 +95,7 @@ func TestStaticIPDraftSaveAndFailClosedSecurity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		state := awaitJobIdle(t, &s.jobs)
+		state := finishedDraft()
 		if state.SettingsSaved || state.Recovery != "" || !strings.Contains(state.Error, "静态 IP 基准未保存") {
 			t.Fatalf("mainland static IP draft was not hard-rejected: %+v", state)
 		}
@@ -105,8 +124,8 @@ func TestStaticIPDraftSaveAndFailClosedSecurity(t *testing.T) {
 		if err := json.Unmarshal(raw, &accepted); err != nil || accepted.ID == "" {
 			t.Fatalf("unexpected accepted job: %s %v", raw, err)
 		}
-		state := awaitJobIdle(t, &s.jobs)
-		if !state.SettingsSaved || state.Message != "已保存待验证的静态 IP，外网保持关闭" || !strings.Contains(state.Error, "已保存待验证的静态 IP 基准（8.8.8.8）") || !strings.Contains(state.Error, "外网保持关闭") {
+		state := finishedDraft()
+		if state.ID != accepted.ID || !state.SettingsSaved || state.Message != "已保存待验证的静态 IP，外网保持关闭" || !strings.Contains(state.Error, "已保存待验证的静态 IP 基准（8.8.8.8）") || !strings.Contains(state.Error, "外网保持关闭") {
 			t.Fatalf("unexpected draft save job state: %+v", state)
 		}
 		saved, err := loadConfig(s.configPath)

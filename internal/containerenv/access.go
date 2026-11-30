@@ -69,6 +69,21 @@ until systemctl is-active --quiet ssh; do
 done
 `
 
+// The build image has no client key. At runtime both accounts authenticate
+// against the same host-provided key in the existing root-owned SSH file.
+const authorizeContainerSSH = `
+test -d /home/cage
+sed -i "s/^AllowUsers .*/AllowUsers $work cage-control/" /etc/ssh/sshd_config.d/10-cage.conf
+grep -Fxq "AllowUsers $work cage-control" /etc/ssh/sshd_config.d/10-cage.conf
+umask 077
+cat > /etc/ssh/cage_authorized_keys
+chmod 0644 /etc/ssh/cage_authorized_keys
+ssh-keygen -A
+sshd -t
+systemctl reload ssh
+cat /etc/ssh/ssh_host_ed25519_key.pub
+`
+
 // InstallAccess provisions only this runtime's generated public key. Private
 // SSH keys stay in the host profile. It does not expose a container port.
 func (r *Runtime) InstallAccess(ctx context.Context) error {
@@ -86,7 +101,8 @@ func (r *Runtime) InstallAccess(ctx context.Context) error {
 	if profile != nil {
 		// Only a newly created container has this profile. Never rename an
 		// existing legacy environment or provide compatibility account aliases.
-		script := "set -eu\n" + waitForSSHService + `if ! id "$1" >/dev/null 2>&1; then
+		script := `set -eu
+if ! id "$1" >/dev/null 2>&1; then
   test "$(id -u cage)" = 1000
   usermod -l "$1" -d "$3" -m cage
 fi
@@ -99,18 +115,11 @@ fi
 if getent group cage-browser >/dev/null; then groupmod -n "$2" cage-browser; fi
 printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$1" > /etc/sudoers.d/cage
 chmod 0440 /etc/sudoers.d/cage
-sed -i "s/^AllowUsers cage$/AllowUsers $1/" /etc/ssh/sshd_config.d/10-cage.conf
 visudo -cf /etc/sudoers.d/cage >/dev/null
-sshd -t
-systemctl reload ssh
 `
 		if _, err = r.output(ctx, "exec", "--user", "0", inspection.State.ContainerID, "/bin/sh", "-c", script, "sh", profile.Username, profile.BrowserUsername, profile.WorkHomePath(), profile.BrowserHomePath()); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
-			}
-			var exit *exec.ExitError
-			if errors.As(err, &exit) && exit.ExitCode() == 75 {
-				return errors.New("容器 SSH 服务 30 秒内未就绪，请稍后重试启动；原容器文件已保留")
 			}
 			return errors.New("无法初始化新容器账户；原容器文件已保留")
 		}
@@ -119,19 +128,21 @@ systemctl reload ssh
 	if err != nil {
 		return err
 	}
-	accessScript := profile.Linux(`set -eu
-test -d /home/cage
-umask 077
-cat > /etc/ssh/cage_authorized_keys
-chmod 0644 /etc/ssh/cage_authorized_keys
-ssh-keygen -A
-cat /etc/ssh/ssh_host_ed25519_key.pub
-`)
+	// The engine enters as root, including when upgrading a legacy container.
+	// Only the runtime receives this profile's key. No key is baked into the image.
+	accessScript := cage.GuestControlSetup + "\n" + waitForSSHService + profile.Linux(authorizeContainerSSH)
 	command := r.command(ctx, "exec", "-i", "--user", "0", inspection.State.ContainerID, "/bin/sh", "-c", accessScript)
 	command.Stdin = bytes.NewReader(public)
 	var output bytes.Buffer
 	command.Stdout = &limitedWriter{writer: &output, left: 4096}
 	if err := command.Run(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 75 {
+			return errors.New("容器 SSH 服务 30 秒内未就绪，请稍后重试启动；原容器文件已保留")
+		}
 		return errors.New("无法配置容器 SSH 访问")
 	}
 	key, _, _, rest, err := ssh.ParseAuthorizedKey(output.Bytes())

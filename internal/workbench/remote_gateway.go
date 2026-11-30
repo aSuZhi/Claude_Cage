@@ -246,6 +246,18 @@ func requestConnection(r *http.Request) string {
 	return r.URL.Query().Get("connection")
 }
 
+// These handlers can authorize a persistent host change. Verify the
+// incoming caller before using the gateway's authenticated cookie jar.
+func requiresNativeControl(path string) bool {
+	switch path {
+	case "/api/restore", "/api/tailscale/install", "/api/host-tools", "/api/host-tools/sync",
+		"/api/host-tools/drafts/install", "/api/host-tools/drafts/discard",
+		"/api/host-tools/approvals/channel", "/api/host-tools/client-bridge":
+		return true
+	}
+	return false
+}
+
 // routeRemote runs after local Host/Origin/session authentication and before
 // the local account gate. Only business API requests cross SSH: neither the
 // remote server's scripts nor its bootstrap/update routes enter the client.
@@ -307,8 +319,8 @@ func (s *Server) routeRemote(w http.ResponseWriter, r *http.Request) bool {
 		http.NotFound(w, r)
 		return true
 	}
-	if remote && r.Method == http.MethodPost && (r.URL.Path == "/api/host-tools" || r.URL.Path == "/api/host-tools/sync" || r.URL.Path == "/api/host-tools/drafts/install" || r.URL.Path == "/api/host-tools/drafts/discard") && !s.hasTrustedView(r) {
-		http.Error(w, "请在本机 Cage 窗口管理远程插件", http.StatusForbidden)
+	if r.Method == http.MethodPost && requiresNativeControl(path) && !s.hasNativeControlView(r) {
+		http.Error(w, "请在受信任的 Cage 窗口执行此操作", http.StatusForbidden)
 		return true
 	}
 	if r.Method == http.MethodPost && path == "/api/host-tools" {
@@ -332,8 +344,8 @@ func (s *Server) routeRemote(w http.ResponseWriter, r *http.Request) bool {
 		http.Error(w, "连接不可用或已切换，请重新选择工作环境", 409)
 		return true
 	}
-	if remote && session != nil {
-		s.remote.ensureRemotePluginServices(session, s.remote.context().Name, s.hostViewProfile())
+	if remote && session != nil && s.hasNativeControlView(r) {
+		s.remote.remotePluginServices(session, s.remote.context().Name, s.hostViewProfile(), true)
 	}
 	if r.URL.Path == "/api/diagnostics/export" {
 		if !s.diagnosticMu.TryLock() {
@@ -375,6 +387,9 @@ func (s *Server) routeRemote(w http.ResponseWriter, r *http.Request) bool {
 			p.Out.Host = target.Host
 			p.Out.Header.Del(connectionHeader)
 			if (path == "/api/settings" || path == "/api/settings/probe") && r.Method == http.MethodPost && !s.hasNativeSettingsGrant(r) {
+				p.Out.Header.Set("X-Cage-Untrusted-Settings", "1")
+			}
+			if path == "/api/host-tools/call" && !s.hasNativeControlView(r) {
 				p.Out.Header.Set("X-Cage-Untrusted-Settings", "1")
 			}
 			query := p.Out.URL.Query()

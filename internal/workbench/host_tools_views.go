@@ -251,7 +251,7 @@ func (s *Server) callHostTool(w http.ResponseWriter, r *http.Request) {
 	// computer acts on it; only a trusted desktop window may drive one. A
 	// plugin inside the environment acts where any signed-in workbench
 	// already does.
-	if plugin.Manifest.Kind != hostbridge.KindGuest && !s.hasPluginControlView(r) {
+	if plugin.Manifest.Kind != hostbridge.KindGuest && !s.hasNativeControlView(r) {
 		hostCallError(w, http.StatusForbidden, hostCallNotAllowed, "请在受信任的 Cage 窗口里使用这个页面")
 		return
 	}

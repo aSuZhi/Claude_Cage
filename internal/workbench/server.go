@@ -1011,6 +1011,10 @@ func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request) {
 	})
 }
 func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
+	if !s.hasNativeControlView(r) {
+		http.Error(w, "请在受信任的 Cage 窗口恢复配置", http.StatusForbidden)
+		return
+	}
 	var v savedProfile
 	b, e := os.ReadFile(filepath.Join(s.profile, "previous-profile.json"))
 	if e != nil || json.Unmarshal(b, &v) != nil {
@@ -1029,12 +1033,15 @@ func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
 		// A network/environment rollback is not approval to change a terminal's
 		// trust defaults or reactivate a previously selected relay.
 		s.mu.Lock()
-		v.Preferences.ClaudePermissionMode = s.preferences.ClaudePermissionMode
-		v.Preferences.ClaudeTerminalCommand = s.preferences.ClaudeTerminalCommand
-		v.Preferences.MobileRelay = s.preferences.MobileRelay
-		v.Preferences.LocationIPInfoFallback = s.preferences.LocationIPInfoFallback
+		current := s.preferences
 		s.mu.Unlock()
-		if err := s.apply(v, false); err != nil {
+		v.Preferences.ClaudePermissionMode = current.ClaudePermissionMode
+		v.Preferences.ClaudeTerminalCommand = current.ClaudeTerminalCommand
+		v.Preferences.MobileRelay = current.MobileRelay
+		v.Preferences.LocationIPInfoFallback = current.LocationIPInfoFallback
+		v.Preferences.HostTools = current.HostTools
+		v.Preferences.HostPluginsOff = current.HostPluginsOff
+		if err := s.applySettings(v, false, false, checkAgentPreferences); err != nil {
 			return err
 		}
 		return s.startEnvironment(false)

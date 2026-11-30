@@ -25,6 +25,7 @@ import (
 	"github.com/coreos/go-semver/semver"
 	"github.com/mattn/go-shellwords"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/crypto/ssh"
 	"golang.org/x/sys/cpu"
 
 	"github.com/lima-vm/lima/v2/pkg/fsutil"
@@ -296,15 +297,17 @@ func DefaultPubKeys(ctx context.Context, loadDotSSH bool) ([]PubKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	_, err = os.Stat(filepath.Join(configDir, filenames.UserPrivateKey))
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-		if err := os.MkdirAll(configDir, 0o700); err != nil {
-			return nil, fmt.Errorf("could not create %#q directory: %w", configDir, err)
-		}
-		if err := lockutil.WithDirLock(configDir, func() error {
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		return nil, fmt.Errorf("could not create %#q directory: %w", configDir, err)
+	}
+	var entry PubKey
+	err = lockutil.WithDirLock(configDir, func() error {
+		private := filepath.Join(configDir, filenames.UserPrivateKey)
+		public := filepath.Join(configDir, filenames.UserPublicKey)
+		if _, err := os.Lstat(private); errors.Is(err, os.ErrNotExist) {
+			if _, err := os.Lstat(public); !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("cannot generate identity with existing or inaccessible public key %q", public)
+			}
 			// no passphrase, no user@host comment
 			keygenExe := "ssh-keygen"
 			if runtime.GOOS == "windows" {
@@ -323,12 +326,39 @@ func DefaultPubKeys(ctx context.Context, loadDotSSH bool) ([]PubKey, error) {
 			if out, err := keygenCmd.CombinedOutput(); err != nil {
 				return fmt.Errorf("failed to run %v: %#q: %w", keygenCmd.Args, string(out), err)
 			}
-			return nil
-		}); err != nil {
-			return nil, err
+		} else if err != nil {
+			return err
 		}
-	}
-	entry, err := readPublicKey(filepath.Join(configDir, filenames.UserPublicKey))
+		var err error
+		entry, err = readPublicKey(public)
+		if err != nil {
+			return err
+		}
+		key, _, options, rest, err := ssh.ParseAuthorizedKey([]byte(entry.Content))
+		if err != nil || len(options) != 0 || len(rest) != 0 || strings.ContainsAny(entry.Content, "\r\n") {
+			return fmt.Errorf("invalid public key %q; existing private key preserved", public)
+		}
+		raw, err := os.ReadFile(private)
+		if err != nil {
+			return err
+		}
+		defer clear(raw)
+		signer, err := ssh.ParsePrivateKey(raw)
+		var encrypted *ssh.PassphraseMissingError
+		var paired ssh.PublicKey
+		switch {
+		case err == nil:
+			paired = signer.PublicKey()
+		case errors.As(err, &encrypted):
+			paired = encrypted.PublicKey
+		default:
+			return fmt.Errorf("invalid private key %q: %w", private, err)
+		}
+		if paired == nil || !bytes.Equal(key.Marshal(), paired.Marshal()) {
+			return fmt.Errorf("public key %q does not match existing private key", public)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}

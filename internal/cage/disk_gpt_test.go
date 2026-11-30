@@ -19,6 +19,11 @@ func buildTestGPTImage(t *testing.T, path string, totalBytes int64, partitions [
 		t.Fatal(err)
 	}
 	defer f.Close()
+	// Only the GPT sectors contain data. Mark the raw image sparse before
+	// extending it so NTFS need not zero 20 GiB when writing the backup GPT.
+	if err := sparseStorageFile(f); err != nil {
+		t.Logf("using a fully allocated GPT fixture: %v", err)
+	}
 	if err := f.Truncate(totalBytes); err != nil {
 		t.Fatal(err)
 	}

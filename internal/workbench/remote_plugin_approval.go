@@ -282,7 +282,7 @@ func formatApprovalScope(scope desktop.Scope) string {
 // remoteApprovalChannel upgrades an SSH-authenticated desktop client request
 // into a bidirectional approval stream for host/guest tool confirmations.
 func (s *Server) remoteApprovalChannel(w http.ResponseWriter, r *http.Request) {
-	if !s.hasRemoteDesktopView(r) {
+	if !nativeWriteRequest(r) || !s.hasRemoteDesktopView(r) {
 		http.Error(w, "需要远程桌面客户端身份", http.StatusForbidden)
 		return
 	}

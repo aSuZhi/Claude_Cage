@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
+if [ "$(getent passwd cage-control | cut -d: -f6-7)" != "/var/lib/cage-control:/usr/local/lib/cage-control/login" ]; then
+  echo 'The protected SSH control account is missing. Stop and start this environment to provision it.' >&2
+  exit 1
+fi
 missing_tool() {
   echo "Missing $1; this environment may have been created from an older base." >&2
   case "$1" in

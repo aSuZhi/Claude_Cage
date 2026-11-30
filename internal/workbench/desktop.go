@@ -342,6 +342,8 @@ func desktopLaunch(profile string, gateway bool, options DesktopOptions, start f
 	return DesktopResult{}, errors.New("工作台未能启动，请查看私有配置中的 control.log 后重试。")
 }
 
+const legacyHandoffConflict = "请先保存工作并停止环境，再完成更新。"
+
 // PrepareUpdate is shared by the explicit migration button and the installer.
 // It returns only after the old service has released its profile lock.
 func PrepareUpdate(configPath string, stop bool) (DesktopResult, error) {
@@ -379,10 +381,10 @@ func PrepareUpdate(configPath string, stop bool) (DesktopResult, error) {
 	}
 	reason := ""
 	if c.launch.Controller.Protocol == controlProtocol {
-		// Routine status probes also hold the operation lock. Retry briefly.
-		// every request still checks running jobs, terminals and VM ownership.
-		// The retry window bounds conflicts only: each request keeps its own
-		// VM probe budget, which a Windows guest needs in full.
+		// Retry a transient operation-lock conflict or the undifferentiated
+		// conflict from an older protocol-compatible controller. An explicit refusal
+		// for an active job, VM or terminal requires the user's stop decision.
+		// Each request keeps the full VM probe budget.
 		retryUntil := time.Now().Add(3 * time.Second)
 		for {
 			var status int
@@ -396,7 +398,8 @@ func PrepareUpdate(configPath string, stop bool) (DesktopResult, error) {
 				}
 				return DesktopResult{Status: "prepared"}, nil
 			}
-			if status != http.StatusConflict || time.Now().After(retryUntil) {
+			retryable := reason == handoffBusyOperation || reason == legacyHandoffConflict
+			if status != http.StatusConflict || !retryable || time.Now().After(retryUntil) {
 				break
 			}
 			time.Sleep(50 * time.Millisecond)
@@ -404,7 +407,7 @@ func PrepareUpdate(configPath string, stop bool) (DesktopResult, error) {
 	}
 	message := "请保存文件后确认停止环境并安装更新。终端任务会结束，项目和登录状态会保留。"
 	// Earlier controllers answer every refusal with this generic sentence.
-	if reason != "" && reason != "请先保存工作并停止环境，再完成更新。" {
+	if reason != "" && reason != legacyHandoffConflict {
 		message += "当前原因：" + reason
 	}
 	return DesktopResult{Status: "stop_required", Message: message}, nil

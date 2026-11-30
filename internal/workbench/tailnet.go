@@ -139,6 +139,10 @@ func (s *Server) tailnet(w http.ResponseWriter, r *http.Request) {
 		action = "status"
 	}
 	if action == "install" {
+		if !s.hasNativeControlView(r) {
+			http.Error(w, "请在受信任的 Cage 窗口安装并授权插件", http.StatusForbidden)
+			return
+		}
 		var input struct{}
 		if !readJSON(w, r, &input) {
 			return
