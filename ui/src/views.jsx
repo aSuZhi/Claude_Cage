@@ -16,7 +16,7 @@ import RFB from "../.generated/novnc/core/rfb.js";
 import { api, writeClipboard, nativeAvailable } from "./api";
 import { runtimeSocketURL } from "./client-context.mjs";
 import { readClipboardContent, transferFiles, hasFiles, imagePayload, prepareClipboardPaste, sendImage } from "./image-transfer";
-import { terminalClipboardText } from "./terminal-clipboard.mjs";
+import { terminalCopyRequest } from "./terminal-clipboard.mjs";
 import { openTerminalStream } from "./terminal-stream.mjs";
 import { sendFiles, shellFilePaths } from "./file-transfer";
 import { installRemoteInput } from "./remote-input";
@@ -122,7 +122,7 @@ export const RemoteView = forwardRef(function RemoteView(
           const desktopText = desktop && desktopTextInput(
             client, value => api("/input", { target: "desktop", id: "desktop", ...value }),
             committed => !disposed && (committed || current.current.visible),
-            () => window.cageSharedClipboardActive,
+            () => false,
           );
           const preparePaste = () => {
             const id = current.current.tabId;
@@ -470,9 +470,10 @@ function OpenedTerminalView({ session, visible, focused = true, onStatus, onCont
     });
     socket.current = ws;
     resizeTerminal.current = resize;
+    const copyRequest = terminalCopyRequest();
     const clipboardHandler = terminal.parser.registerOscHandler(52, async (data) => {
       if (disposed || replayingHistory.current || !visibleRef.current || !focusedRef.current || !box.current?.contains(document.activeElement)) return true;
-      const text = terminalClipboardText(data);
+      const text = copyRequest.take(data);
       if (text === undefined) return true;
       try {
         await writeClipboard(text);
@@ -552,13 +553,19 @@ function OpenedTerminalView({ session, visible, focused = true, onStatus, onCont
     host.addEventListener("paste", onPaste, true);
     host.addEventListener("dragover", onDragOver);
     host.addEventListener("drop", onDrop);
+    host.addEventListener("focusout", copyRequest.cancel);
     const copySelection = () => {
       const text = terminal.getSelection();
       if (!text) {
         // Claude owns its TUI selection while mouse reporting is enabled. CSI-u
         // preserves Ctrl+Shift+C, which cannot be represented as plain Ctrl+C.
-        if (terminal.modes.mouseTrackingMode !== "none")
-          void enqueue(() => send("\x1b[99;6u")).catch(() => {});
+        if (terminal.modes.mouseTrackingMode !== "none") {
+          void enqueue(() => {
+            if (disposed || !visibleRef.current || !focusedRef.current) return;
+            copyRequest.arm();
+            return send("\x1b[99;6u");
+          }).catch(copyRequest.cancel);
+        }
         onStatus(terminal.modes.mouseTrackingMode === "none"
           ? translate("请先拖选要复制的终端文字")
           : translate("当前程序接管了鼠标。请按住 {0} 拖选文字，再复制。", isMac ? "Option" : "Shift"));
@@ -653,6 +660,8 @@ function OpenedTerminalView({ session, visible, focused = true, onStatus, onCont
       clearTimeout(startupTimer);
       revealStartup.current = null;
       startupRender.dispose();
+      copyRequest.cancel();
+      host.removeEventListener("focusout", copyRequest.cancel);
       clipboardHandler.dispose();
       host.removeEventListener("paste", onPaste, true);
       host.removeEventListener("copy", onCopy, true);

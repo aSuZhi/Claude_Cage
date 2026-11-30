@@ -14,16 +14,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/appupdate/catalog"
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
-	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
 	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 	"github.com/Lee-xeo/Claude-Cage/internal/usererror"
@@ -47,32 +44,6 @@ type asset = catalog.Asset
 type release = catalog.Release
 type candidate = catalog.Candidate
 
-// State is one line of the native launcher's private update process protocol.
-// ArchivePath is returned only to the native launcher, never as a download URL.
-type State struct {
-	Phase          string `json:"phase"`
-	CurrentVersion string `json:"currentVersion"`
-	LatestVersion  string `json:"latestVersion,omitempty"`
-	ReceivedBytes  int64  `json:"receivedBytes,omitempty"`
-	TotalBytes     int64  `json:"totalBytes,omitempty"`
-	Message        string `json:"message,omitempty"`
-	Retryable      bool   `json:"retryable,omitempty"`
-	RetryAt        string `json:"retryAt"`
-	ArchivePath    string `json:"archivePath,omitempty"`
-	SHA256         string `json:"sha256,omitempty"`
-	selected       *candidate // original catalog entry, never accepted from JSON or flags
-}
-
-// Check uses the same release channel and transport as the native updaters.
-// Checking a fresh installation does not require creating a profile.
-func Check(ctx context.Context, configPath string) (State, error) {
-	client := updateClient(configPath)
-	defer client.CloseIdleConnections()
-	state, selected, err := checkRelease(ctx, client)
-	state.selected = selected
-	return state, err
-}
-
 func checkRelease(ctx context.Context, client *http.Client) (State, *candidate, error) {
 	metadata, cancel := context.WithTimeout(ctx, metadataTimeout)
 	defer cancel()
@@ -93,58 +64,6 @@ func checkRelease(ctx context.Context, client *http.Client) (State, *candidate, 
 type proxyUnavailableError struct{ message string }
 
 func (e *proxyUnavailableError) Error() string { return e.message }
-
-// Run only accepts fixed operations. URLs and destinations come from the
-// verified repository response and the current private profile.
-func Run(configPath string, args []string, output io.Writer) int {
-	enc := json.NewEncoder(output)
-	state := State{CurrentVersion: version.Version}
-	emit := func() { _ = enc.Encode(state) }
-	fail := func(err error) int {
-		var unavailable *proxyUnavailableError
-		if len(args) == 1 && args[0] == "check" && errors.As(err, &unavailable) {
-			state.Phase, state.Message, state.Retryable = "waiting", err.Error(), true
-			emit()
-			return 0
-		}
-		_ = diagnostics.New(filepath.Dir(configPath)).Record("warn", "app-update", fmt.Sprintf("%v; cause=%v", err, errors.Unwrap(err)))
-		state.fail(err)
-		emit()
-		return 1
-	}
-	if len(args) != 1 || (args[0] != "check" && args[0] != "download") {
-		return fail(errors.New("更新操作无效"))
-	}
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
-	client := updateClient(configPath)
-	defer client.CloseIdleConnections()
-	state.Phase, state.Message = "checking", "正在检查更新"
-	emit()
-	var c *candidate
-	var err error
-	state, c, err = checkRelease(ctx, client)
-	if err != nil {
-		return fail(err)
-	}
-	if c == nil || args[0] == "check" {
-		emit()
-		return 0
-	}
-	if runtime.GOOS == "linux" {
-		return fail(errors.New("Linux 版本使用系统安装包更新，请从发布页面下载新版 .deb"))
-	}
-	localName := "Cage.dmg"
-	if runtime.GOOS == "windows" {
-		localName = "Cage-setup.exe"
-	}
-	state, err = fetchArchive(ctx, client, configPath, *c, localName, state, func(next State) { _ = enc.Encode(next) })
-	if err != nil {
-		return fail(err)
-	}
-	emit()
-	return 0
-}
 
 func fetchArchive(ctx context.Context, client *http.Client, configPath string, c candidate, localName string, state State, report func(State)) (State, error) {
 	metadata, cancel := context.WithTimeout(ctx, metadataTimeout)

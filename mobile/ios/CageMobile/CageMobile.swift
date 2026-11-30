@@ -77,7 +77,7 @@ final class ConnectionModel: ObservableObject {
         } catch {
             status = "无法读取已保存的连接，请解锁手机后重新打开。"
         }
-        if let selected = UserDefaults.standard.string(forKey:"preferred-relay") {relay = selected}
+        if let selected = UserDefaults.standard.string(forKey:"approved-https-relay") {relay = selected}
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 let value = try CMConnection.deviceFingerprint()
@@ -91,7 +91,7 @@ final class ConnectionModel: ObservableObject {
         guard !connecting else {return}
         connecting = true; generation += 1
         let attempt = generation
-        let address = UserDefaults.standard.string(forKey: "preferred-relay") ?? trusted?.relay ?? CMConnection.defaultRelay()
+        let address = UserDefaults.standard.string(forKey: "approved-https-relay") ?? ""
         status = "正在与电脑配对…"
         linkQueue.async {
             let result = Result { () throws -> HostAccess in
@@ -105,7 +105,6 @@ final class ConnectionModel: ObservableObject {
                 do {
                     let saved = try result.get()
                     try HostKeychain.write(saved)
-                    UserDefaults.standard.set(saved.host.relay,forKey:"preferred-relay")
                     self.trusted = saved.host; self.pin = saved.host.pin; self.relay = saved.host.relay
                     self.imported = nil; self.invitation = nil; self.hasInvitation = false
                     self.hasSaved = true; self.needsTrust = false; self.verified = false
@@ -122,7 +121,12 @@ final class ConnectionModel: ObservableObject {
               let host=u.host, !host.isEmpty, u.user==nil, u.password==nil, u.query==nil, u.fragment==nil,
               (u.path=="" || u.path=="/"), (1...65535).contains(u.port ?? 443) else {status="请填写有效的 HTTPS 地址。";return}
         relay=input.hasSuffix("/") ? String(input.dropLast()) : input
-        UserDefaults.standard.set(relay,forKey:"preferred-relay")
+        if relay != UserDefaults.standard.string(forKey: "approved-https-relay") {
+            generation += 1
+            for device in devices where device.host != nil && device.host?.relay != relay { disconnectDevice(device.id) }
+            connecting = false
+        }
+        UserDefaults.standard.set(relay,forKey:"approved-https-relay")
         status="中继设置已保存。"
     }
     func saveTrust() {
@@ -138,7 +142,7 @@ final class ConnectionModel: ObservableObject {
                 hasSaved = try HostKeychain.read(host: host) != nil
             }
         } catch { status = "无法安全保存主机，请解锁手机后重试。"; return }
-        trusted = host; UserDefaults.standard.set(host.relay,forKey:"preferred-relay"); UserDefaults.standard.set(data, forKey: trustKey); verified = false
+        trusted = host; UserDefaults.standard.set(host.relay,forKey:"approved-https-relay"); UserDefaults.standard.set(data, forKey: trustKey); verified = false
         imported = nil; needsTrust = false
         status = hasSaved ? "已保存这台电脑，可以重新连接。" : "已保存主机指纹。"
     }
@@ -157,7 +161,7 @@ final class ConnectionModel: ObservableObject {
     func forget() {
         do { try HostKeychain.forget(host: trusted) } catch { status = "移除未完成，请解锁手机后重试。"; return }
         UserDefaults.standard.removeObject(forKey: trustKey)
-        trusted = nil; imported = nil; invitation = nil; relay = UserDefaults.standard.string(forKey:"preferred-relay") ?? CMConnection.defaultRelay(); pin = ""
+        trusted = nil; imported = nil; invitation = nil; relay = UserDefaults.standard.string(forKey:"approved-https-relay") ?? CMConnection.defaultRelay(); pin = ""
         hasSaved = false; needsTrust = false; verified = false; hasInvitation = false
         status = "已忘记主机。"
     }
@@ -169,6 +173,9 @@ final class ConnectionModel: ObservableObject {
             status = "请先核对并保存这台主机。"; return
         }
         openArchivedAfterConnect = openArchived
+        guard host.relay == UserDefaults.standard.string(forKey: "approved-https-relay") else {
+            status = "请先保存此设备的自建 HTTPS 中继地址"; return
+        }
         if let existing = devices.first(where: {$0.id == host.relay + "|" + host.pin}) {
             selectDevice(existing.id)
             if openArchivedAfterConnect {
@@ -300,6 +307,9 @@ final class ConnectionModel: ObservableObject {
     private var didBackground = false
     private var lifecycleGeneration = 0
     private func connectSavedHost(_ host: Host) {
+        guard host.relay == UserDefaults.standard.string(forKey: "approved-https-relay") else {
+            status = "请先保存此设备的自建 HTTPS 中继地址"; return
+        }
         guard !connecting,
               let directory = Bundle.main.url(forResource: "mobile-ui", withExtension: nil) else {
             status = "设备连接已失效，请重新连接。"; return
@@ -727,13 +737,8 @@ private struct SettingsScreen: View {
                 Button("已归档会话", action: model.openArchivedSessions)
                     .disabled(model.selectedDevice == nil && !model.canConnect)
                 DisclosureGroup("中继设置", isExpanded: $relaySettings) {
-                    Toggle("使用自建中继", isOn: Binding(get: {model.relay != CMConnection.defaultRelay()},
-                                                     set: {model.relay = $0 ? "" : CMConnection.defaultRelay()}))
-                        .tint(.green)
-                    if model.relay != CMConnection.defaultRelay() {
-                        TextField("自建 VPS 的 HTTPS 地址", text: $model.relay)
-                            .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    } else {Text("Cage 官方中继").foregroundStyle(.secondary)}
+                    TextField("自建 VPS 的 HTTPS 地址", text: $model.relay)
+                        .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                     Button("保存中继设置", action: model.saveRelay)
                 }
                 DisclosureGroup("指纹与连接文件", isExpanded: $advanced) {

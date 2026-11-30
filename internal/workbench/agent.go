@@ -522,6 +522,9 @@ func (s *Server) agentSettings(w http.ResponseWriter, r *http.Request) {
 // field changes. Null never clears a setting implicitly.
 func mergeAgentSettings(current, patch map[string]json.RawMessage) error {
 	for key, value := range patch {
+		if strings.EqualFold(key, "claude_permission_mode") || strings.EqualFold(key, "claude_terminal_command") || strings.EqualFold(key, "mobile_relay") {
+			return errors.New("此启动设置仅限用户在工作台中更改")
+		}
 		value = bytes.TrimSpace(value)
 		if bytes.Equal(value, []byte("null")) {
 			return errors.New("settings cannot be null")

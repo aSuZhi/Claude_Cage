@@ -1,11 +1,16 @@
 package workbench
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -161,5 +166,104 @@ func TestDefaultClaudeProbeUsesRegularLoginEnvironment(t *testing.T) {
 	realHome, _ := filepath.EvalSymlinks(home)
 	if err != nil || (string(b) != "shell-route|"+home+"|snapshot|default" && string(b) != "shell-route|"+realHome+"|snapshot|default") {
 		t.Fatalf("login env or guest JSON stream changed: %q, %v", b, err)
+	}
+}
+
+func TestPermissionSelectionPreservesNamedAccountAndAutomaticHandoff(t *testing.T) {
+	a := claudeSelection{ID: strings.Repeat("a", 24), GuestID: strings.Repeat("b", 24), Subject: strings.Repeat("1", 64)}
+	b := claudeSelection{ID: strings.Repeat("c", 24), GuestID: strings.Repeat("d", 24), Subject: strings.Repeat("2", 64)}
+	handoff := true
+	for _, mode := range []string{"default", "acceptEdits", "plan", "auto", "bypassPermissions"} {
+		var record mobileRecord
+		prefix, err := bindInteractiveAccount(&record, "claude", a, mode, true, &handoff, "wait")
+		if err != nil || len(prefix) != 5 || prefix[4] != a.GuestID || record.Account != a || record.Launcher != "claude" || record.PermissionMode != mode || record.SwitchPolicy != "allow" {
+			t.Fatal(mode, prefix, err)
+		}
+		prefix, err = bindInteractiveAccount(&record, "claude", b, "bypassPermissions", false, nil, "wait")
+		if err != nil || len(prefix) != 5 || prefix[4] != b.GuestID || record.Account != b || record.PermissionMode != mode || record.SwitchPolicy != "allow" {
+			t.Fatal("handoff", mode, prefix, err)
+		}
+	}
+}
+
+func TestExplicitClaudeArgumentsAndNoninteractiveIsolation(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		tty  bool
+		want []string
+	}{
+		{[]string{"--dangerously-skip-permissions"}, true, []string{"--dangerously-skip-permissions"}},
+		{[]string{"--permission-mode=plan"}, true, []string{"--allow-dangerously-skip-permissions", "--permission-mode=plan"}},
+		{[]string{"-p", "read"}, true, []string{"-p", "read"}},
+		{[]string{"auth", "status"}, true, []string{"auth", "status"}},
+		{[]string{"read"}, false, []string{"read"}},
+		{nil, true, []string{"--permission-mode", "auto", "--allow-dangerously-skip-permissions"}},
+	} {
+		if got := officialInteractiveArgs(tc.args, tc.tty, "auto"); !slices.Equal(got, tc.want) {
+			t.Fatalf("%v => %v, want %v", tc.args, got, tc.want)
+		}
+	}
+}
+
+func TestGuestPermissionAndWorkspacePluginContracts(t *testing.T) {
+	name := "python3"
+	if runtime.GOOS == "windows" {
+		name = "python"
+	}
+	python, err := exec.LookPath(name)
+	if err != nil {
+		t.Skip("Python 3 unavailable")
+	}
+	cmd := exec.Command(python, "-I", "-B", "permission_hardening_test.py")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("offline guest fixture: %v\n%s", err, output)
+	}
+}
+
+func TestPermissionPreferenceRequiresTrustedSettingsAndPreservesOldClients(t *testing.T) {
+	s := testServer(t)
+	cfg, err := cage.Load(s.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.preferences.ClaudePermissionMode = "plan"
+	data, err := json.Marshal(settingsView(cfg, s.preferences))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		mode, path string
+		trusted    bool
+		want       int
+	}{
+		{"acceptEdits", "/api/settings", true, 200},
+		{"bypassPermissions", "/api/settings", false, 403},
+		{"bypassPermissions", "/api/settings/probe", true, 403},
+		{"unknown", "/api/settings", true, 400},
+		{"", "/api/settings", false, 200},
+	} {
+		var fields map[string]any
+		if err := json.Unmarshal(data, &fields); err != nil {
+			t.Fatal(err)
+		}
+		if tc.mode == "" {
+			delete(fields, "claude_permission_mode")
+		} else {
+			fields["claude_permission_mode"] = tc.mode
+		}
+		body, _ := json.Marshal(fields)
+		req := httptest.NewRequest(http.MethodPost, s.origin+tc.path, bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if tc.trusted {
+			req.AddCookie(&http.Cookie{Name: s.cookieName() + "-desktop", Value: trustedViewProof(s.token)})
+		}
+		res := httptest.NewRecorder()
+		got, _, ok := s.proposedWithOptions(res, req)
+		if res.Code != tc.want || ok != (tc.want == 200) {
+			t.Fatalf("%+v: %d %s", tc, res.Code, res.Body.String())
+		}
+		if ok && tc.mode == "" && got.Preferences.ClaudePermissionMode != "plan" {
+			t.Fatal("old client cleared existing mode")
+		}
 	}
 }

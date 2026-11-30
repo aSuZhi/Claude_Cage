@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"net/http/httptest"
+	"github.com/Lee-xeo/Claude-Cage/internal/testrelay"
 	"strings"
 	"testing"
 	"time"
@@ -19,7 +19,7 @@ func TestScanEnrollsOnlyHolderOfOriginalCode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	edge := httptest.NewServer(service)
+	edge := testrelay.New(t, service)
 	defer edge.Close()
 	defer service.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -49,7 +49,7 @@ func TestScanEnrollsOnlyHolderOfOriginalCode(t *testing.T) {
 				return PairedHost{1, edge.URL, desktop.Pin, strings.Repeat("A", 43)}, nil
 			})
 		}()
-		if _, err := RedeemPair(ctx, raw, OfficialRelay, phone.Pin); err == nil {
+		if _, err := RedeemPair(ctx, raw, "", phone.Pin); err == nil {
 			t.Fatal("accepted unexpected relay")
 		}
 		if tampered {
@@ -85,7 +85,7 @@ func TestManualPairCodePrefixDecoding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	edge := httptest.NewServer(service)
+	edge := testrelay.New(t, service)
 	defer edge.Close()
 	defer service.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

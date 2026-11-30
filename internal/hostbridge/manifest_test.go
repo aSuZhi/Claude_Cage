@@ -2,8 +2,6 @@ package hostbridge
 
 import (
 	"context"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -121,11 +119,11 @@ func TestManifestSecondFormat(t *testing.T) {
 		t.Errorf("floating view: %+v %v", floating, err)
 	}
 	for name, raw := range map[string]string{
-		"floating needs 0.2.1":      `{"name":"hud","version":"1","description":"A floating view.","permissions":[],"engines":{"cage":">=0.2.0"},"kind":"guest","contributes":{"views":[{"id":"hud","title":"HUD","entry":"view/index.html","presentation":"floating"}]}}`,
-		"unknown presentation":      `{"name":"hud","version":"1","description":"A floating view.","permissions":[],"engines":{"cage":">=0.2.1"},"kind":"guest","contributes":{"views":[{"id":"hud","title":"HUD","entry":"view/index.html","presentation":"modal"}]}}`,
-		"width on page view":        `{"name":"hud","version":"1","description":"A floating view.","permissions":[],"engines":{"cage":">=0.2.0"},"kind":"guest","contributes":{"views":[{"id":"hud","title":"HUD","entry":"view/index.html","width":320}]}}`,
-		"width too small":           `{"name":"hud","version":"1","description":"A floating view.","permissions":[],"engines":{"cage":">=0.2.1"},"kind":"guest","contributes":{"views":[{"id":"hud","title":"HUD","entry":"view/index.html","presentation":"floating","width":120}]}}`,
-		"height too large":          `{"name":"hud","version":"1","description":"A floating view.","permissions":[],"engines":{"cage":">=0.2.1"},"kind":"guest","contributes":{"views":[{"id":"hud","title":"HUD","entry":"view/index.html","presentation":"floating","height":900}]}}`,
+		"floating needs 0.2.1": `{"name":"hud","version":"1","description":"A floating view.","permissions":[],"engines":{"cage":">=0.2.0"},"kind":"guest","contributes":{"views":[{"id":"hud","title":"HUD","entry":"view/index.html","presentation":"floating"}]}}`,
+		"unknown presentation": `{"name":"hud","version":"1","description":"A floating view.","permissions":[],"engines":{"cage":">=0.2.1"},"kind":"guest","contributes":{"views":[{"id":"hud","title":"HUD","entry":"view/index.html","presentation":"modal"}]}}`,
+		"width on page view":   `{"name":"hud","version":"1","description":"A floating view.","permissions":[],"engines":{"cage":">=0.2.0"},"kind":"guest","contributes":{"views":[{"id":"hud","title":"HUD","entry":"view/index.html","width":320}]}}`,
+		"width too small":      `{"name":"hud","version":"1","description":"A floating view.","permissions":[],"engines":{"cage":">=0.2.1"},"kind":"guest","contributes":{"views":[{"id":"hud","title":"HUD","entry":"view/index.html","presentation":"floating","width":120}]}}`,
+		"height too large":     `{"name":"hud","version":"1","description":"A floating view.","permissions":[],"engines":{"cage":">=0.2.1"},"kind":"guest","contributes":{"views":[{"id":"hud","title":"HUD","entry":"view/index.html","presentation":"floating","height":900}]}}`,
 	} {
 		if _, err := parseManifest([]byte(raw)); err == nil {
 			t.Errorf("%s: accepted", name)
@@ -178,41 +176,6 @@ func TestLoadPluginsLeavesOutWhatCannotRun(t *testing.T) {
 
 // A plugin listed once for each target is offered as the one for this
 // system; fields that are not well formed leave the entry out.
-func TestMarketPicksTheEntryForThisSystem(t *testing.T) {
-	digest := strings.Repeat("ab", 32)
-	entry := func(name, extra string) string {
-		return `{"name":"` + name + `","version":"1","description":"","permissions":[],"archive":"PREFIX` + name + `.tar.gz","sha256":"` + digest + `","bytes":10` + extra + `}`
-	}
-	other := "win32-x64"
-	if Target(KindHost) == other {
-		other = "linux-arm64"
-	}
-	index := `{"version":1,"plugins":[` + strings.Join([]string{
-		entry("tool", `,"target":"`+other+`"`),
-		entry("tool", `,"target":"`+Target(KindHost)+`","displayName":"Tool","engines":{"cage":">=9.0.0"}`),
-		entry("page", `,"kind":"guest","target":"`+Target(KindGuest)+`","engines":{"cage":">=0.1.0"}`),
-		entry("bad-kind", `,"kind":"both"`),
-		entry("bad-target", `,"target":"plan9-mips"`),
-		entry("bad-engine", `,"engines":{"cage":"latest"}`),
-	}, ",") + `]}`
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(strings.ReplaceAll(index, "PREFIX", "http://"+r.Host+"/dist/")))
-	}))
-	defer server.Close()
-	market := Market{IndexURL: server.URL + "/index.json", ArchivePrefix: server.URL + "/dist/"}
-	entries, err := market.Fetch(context.Background(), server.Client())
-	if err != nil || len(entries) != 2 {
-		t.Fatalf("entries %+v: %v", entries, err)
-	}
-	tool, page := entries[0], entries[1]
-	if tool.Target != Target(KindHost) || tool.DisplayName != "Tool" || tool.Kind != KindHost || !tool.Supported() || tool.EngineSatisfied("0.1.8") {
-		t.Fatalf("tool %+v", tool)
-	}
-	if page.Kind != KindGuest || !page.Supported() || !page.EngineSatisfied("0.1.8") {
-		t.Fatalf("page %+v", page)
-	}
-}
-
 // A guest plugin runs through the command it is given a place for, and its
 // tools are offered like any other's.
 func TestLoadPluginsRunsGuestPluginsWhereTold(t *testing.T) {

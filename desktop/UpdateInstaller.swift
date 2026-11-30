@@ -11,11 +11,8 @@ final class CageUpdateInstaller: NSObject, NSApplicationDelegate {
     private var installLocks: [CageUpdateLock] = []
 
     static func main() {
-        CageProfile.pinEnvironment()
-        let app = NSApplication.shared
-        let delegate = CageUpdateInstaller(); app.delegate = delegate
-        app.setActivationPolicy(.accessory)
-        withExtendedLifetime(delegate) { app.run() }
+        FileHandle.standardError.write(Data("此构建已关闭宿主应用更新\n".utf8))
+        exit(1)
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
         DispatchQueue.global(qos: .userInitiated).async {

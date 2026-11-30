@@ -1,7 +1,6 @@
 package workbench
 
 import (
-	"bufio"
 	"bytes"
 	"compress/zlib"
 	"context"
@@ -338,134 +337,9 @@ func (s *Server) sharedClipboard(w http.ResponseWriter, r *http.Request) {
 	s.sharedDesktopClipboard(w, r, "")
 }
 
-func (s *Server) sharedDesktopClipboard(w http.ResponseWriter, r *http.Request, desktopID string) {
-	ctx, cancel, releaseSlot, available := s.acquireClipboardSlot(r.Context(), desktopID)
-	if !available {
-		http.Error(w, "剪贴板连接暂不可用", http.StatusConflict)
-		return
-	}
-	defer releaseSlot()
-	// 以当前后端配套的辅助脚本启动连接，保留 stdin/stdout 传输剪贴板数据。
-	cmd, source, err := s.clipboardCommand(ctx, "stream", clipboardFileSelection{DesktopID: desktopID})
-	if err != nil {
-		http.Error(w, "剪贴板客机配置无效", 502)
-		return
-	}
-	in, err := cmd.StdinPipe()
-	if err != nil {
-		http.Error(w, "剪贴板连接失败", 502)
-		return
-	}
-	out, err := cmd.StdoutPipe()
-	if err != nil {
-		in.Close()
-		http.Error(w, "剪贴板连接失败", 502)
-		return
-	}
-	if err = cmd.Start(); err != nil {
-		in.Close()
-		out.Close()
-		http.Error(w, "剪贴板连接失败", 502)
-		return
-	}
-	defer func() { cancel(); in.Close(); out.Close(); _ = cmd.Wait() }()
-	ws, err := s.upgrade(w, r)
-	if err != nil {
-		return
-	}
-	defer ws.Close()
-	ws.SetReadLimit(clipboardWireLimit)
-	var writeMu sync.Mutex
-	writeGuest := func(payload clipboardPayload) error {
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		timeout := time.AfterFunc(8*time.Second, func() { cancel(); in.Close() })
-		defer timeout.Stop()
-		return json.NewEncoder(in).Encode(payload)
-	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		defer ws.Close()
-		scanner := bufio.NewScanner(out)
-		scanner.Buffer(make([]byte, 64<<10), clipboardWireLimit)
-		for scanner.Scan() {
-			var payload clipboardPayload
-			if json.Unmarshal(scanner.Bytes(), &payload) != nil {
-				return
-			}
-			if payload.Hello != nil {
-				hello := payload.Hello
-				expectedOS := "linux"
-				if source == "guest" {
-					expectedOS = "windows"
-				}
-				if hello.Version != 1 || hello.OS != expectedOS || len(hello.Session) == 0 || len(hello.Session) > 256 {
-					return
-				}
-				s.mu.Lock()
-				changed := s.clipboardGuestSession != "" && s.clipboardGuestSession != hello.Session
-				s.mu.Unlock()
-				if changed {
-					s.clearClipboardFiles()
-				}
-				s.mu.Lock()
-				s.clipboardGuestSession = hello.Session
-				if hello.FileRelease {
-					s.clipboardSelections.setRelease(func(paths []string) { _ = writeGuest(clipboardPayload{Release: paths}) })
-				} else {
-					s.clipboardSelections.setRelease(nil)
-				}
-				s.mu.Unlock()
-			}
-			if payload.Files != nil {
-				var paths []string
-				if json.Unmarshal(payload.Files, &paths) != nil || len(paths) == 0 || len(paths) > 100 {
-					return
-				}
-				if payload.Source != source && !(source == "cage" && payload.Source == "cage-browser") {
-					return
-				}
-				payload.Files, _ = json.Marshal(s.registerClipboardFiles(paths, payload.Source, desktopID))
-				payload.Source = ""
-			}
-			_ = ws.SetWriteDeadline(time.Now().Add(15 * time.Second))
-			if ws.WriteJSON(payload) != nil {
-				return
-			}
-		}
-	}()
-	defer func() {
-		cancel()
-		in.Close()
-		out.Close()
-		ws.Close()
-		<-done
-		s.clearClipboardFiles()
-	}()
-	for {
-		var payload clipboardPayload
-		if ws.ReadJSON(&payload) != nil {
-			return
-		}
-		if payload.Release != nil {
-			return
-		}
-		if payload.Files != nil {
-			var id string
-			if json.Unmarshal(payload.Files, &id) != nil {
-				return
-			}
-			selection := s.clipboardFileSelection(id)
-			if len(selection.Paths) == 0 || selection.DesktopID != desktopID {
-				return
-			}
-			payload.Files, _ = json.Marshal(selection.Paths)
-		}
-		if writeGuest(payload) != nil {
-			return
-		}
-	}
+// Continuous sharing is disabled for every desktop. Manual transfers have separate handlers.
+func (s *Server) sharedDesktopClipboard(w http.ResponseWriter, _ *http.Request, _ string) {
+	http.Error(w, "剪贴板仅支持手动复制或粘贴", http.StatusForbidden)
 }
 
 func (s *Server) clipboardArchive(w http.ResponseWriter, r *http.Request) {

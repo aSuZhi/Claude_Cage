@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"github.com/Lee-xeo/Claude-Cage/internal/testrelay"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -50,7 +53,7 @@ func TestDesktopPhonePairingLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	relayHTTP := httptest.NewServer(edge)
+	relayHTTP := testrelay.New(t, edge)
 	t.Cleanup(func() { edge.Close(); relayHTTP.Close() })
 	origin := relayHTTP.URL
 	s, networkGate := grantedToolUpdateServer(t)
@@ -62,7 +65,7 @@ func TestDesktopPhonePairingLifecycle(t *testing.T) {
 		t.Cleanup(s.stopPhone)
 	}
 	manage := func(s *Server, method string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest(method, s.origin+"/api/mobile-pair", strings.NewReader("{}"))
+		r := httptest.NewRequest(method, s.origin+"/api/mobile-pair", strings.NewReader(fmt.Sprintf(`{"relay":%q}`, origin)))
 		r.Header.Set("Origin", s.origin)
 		r.Header.Set("Content-Type", "application/json")
 		r.AddCookie(&http.Cookie{Name: s.cookieName(), Value: s.session})
@@ -185,6 +188,7 @@ func TestDesktopPhonePairingLifecycle(t *testing.T) {
 	if err := writePrivate(newHost.phoneFile(), legacy); err != nil {
 		t.Fatal(err)
 	}
+	newHost.preferences.MobileRelay = origin
 	resumeRememberedPhoneHost(t, newHost)
 	serve(newHost)
 	if err := newHost.restorePhone(); err != nil {
@@ -262,7 +266,7 @@ func TestDesktopMultiplePhonePairingLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	relayHTTP := httptest.NewServer(edge)
+	relayHTTP := testrelay.New(t, edge)
 	t.Cleanup(func() { edge.Close(); relayHTTP.Close() })
 	origin := relayHTTP.URL
 
@@ -304,7 +308,7 @@ func TestDesktopMultiplePhonePairingLifecycle(t *testing.T) {
 
 	pair := func(phone *remotelink.Identity) mobilelink.PairedHost {
 		t.Helper()
-		w := manage(s, "POST", "{}")
+		w := manage(s, "POST", fmt.Sprintf(`{"relay":%q}`, origin))
 		var code struct{ Manual string }
 		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &code) != nil {
 			t.Fatalf("pair code failed: HTTP %d %s", w.Code, w.Body.String())
@@ -429,6 +433,7 @@ func TestDesktopMultiplePhonePairingLifecycle(t *testing.T) {
 	}
 	resumeRememberedPhoneHost(t, restarted)
 	serve(restarted)
+	restarted.preferences.MobileRelay = origin
 	if err := restarted.restorePhone(); err != nil {
 		t.Fatal(err)
 	}
@@ -526,5 +531,26 @@ func TestRestoreLegacySinglePhoneRecord(t *testing.T) {
 	records2, err := parsePhoneRecords(raw)
 	if err != nil || records2[0].ID != records[0].ID {
 		t.Fatalf("legacy ID not deterministic: %+v vs %+v", records, records2)
+	}
+}
+
+func TestMissingRelayLeavesPhoneIdle(t *testing.T) {
+	s, _ := grantedToolUpdateServer(t)
+	var requests atomic.Int32
+	relay := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests.Add(1) }))
+	defer relay.Close()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/mobile-pair", strings.NewReader(fmt.Sprintf(`{"relay":%q}`, relay.URL)))
+	req.Header.Set("Content-Type", "application/json")
+	s.pairPhone(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "自建 HTTPS 中继") || s.phones.pending != nil || len(s.phones.slots) != 0 {
+		t.Fatal(rec.Code, s.phones.status)
+	}
+	record := phoneRecord{ID: "old", Relay: relay.URL}
+	s.phones.mu.Lock()
+	s.restorePhoneSlotLocked(record, "")
+	s.phones.mu.Unlock()
+	if len(s.phones.slots) != 1 || s.phones.slots[0].serving != nil || s.phones.powerCtx != nil || requests.Load() != 0 {
+		t.Fatal("previous unapproved relay was reconnected")
 	}
 }

@@ -13,7 +13,7 @@ func writePackagedWindowsApp(t *testing.T, app string) string {
 	backend := filepath.Join(app, "resources", "cage.exe")
 	writeStorageFixture(t, backend, []byte("backend"))
 	writeStorageFixture(t, filepath.Join(app, "Cage.exe"), []byte("launcher"))
-	writeStorageFixture(t, filepath.Join(app, "Cage.install-id"), []byte("io.github.lee-xeo.claude-cage"))
+	writeStorageFixture(t, filepath.Join(app, "Cage.install-id"), []byte("io.github.lee-xeo.claude-cage.hardened"))
 	return backend
 }
 

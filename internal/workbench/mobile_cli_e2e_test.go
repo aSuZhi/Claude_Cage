@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"github.com/Lee-xeo/Claude-Cage/internal/testrelay"
 	"io"
 	"net"
 	"net/http"
@@ -310,7 +311,7 @@ func TestMobileCLIThroughRelayAndSSH(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := httptest.NewServer(service)
+	r := testrelay.New(t, service)
 	defer r.Close()
 	defer service.Close()
 	hostID, err := remotelink.NewIdentity()

@@ -12,12 +12,12 @@ import {
 } from "lucide-react";
 import RFB from "../.generated/novnc/core/rfb.js";
 import { InlineSelect } from "./inline-select";
-import { api, native, nativeAvailable } from "./api";
+import { api, nativeAvailable } from "./api";
 import { AccountIconNumber } from "./agent-icon";
 import { BrowserUploads } from "./browser-uploads";
 import { ProjectDialog } from "./project-dialog";
 import { sendFiles } from "./file-transfer";
-import { shareClipboard } from "./shared-clipboard.mjs";
+import { prepareClipboardPaste } from "./image-transfer";
 import { commitDesktopText } from "./desktop-text-input.mjs";
 import { desktopInputChannel } from "./desktop-input-channel.mjs";
 import { installRemoteInput } from "./remote-input";
@@ -28,7 +28,6 @@ import { translate, useTranslation } from "./interface-language.mjs";
 import { localizeBackendMessage } from "./backend-message.mjs";
 import {
   canDeleteDesktop,
-  desktopClipboardState,
   desktopMergeNoticeTarget,
   desktopTitle as title,
   flatDesktopTooltip,
@@ -551,7 +550,6 @@ export function DesktopPane({
   showHeader = true,
   inputLabel = "Claude Desktop 输入",
   closeLabel = "关闭实例",
-  ready = true,
   visible,
   windowVisible = true,
   focused,
@@ -568,18 +566,7 @@ export function DesktopPane({
   const box = useRef(null);
   const rfb = useRef(null);
   const input = useRef(null);
-  const clipboardRef = useRef(null);
-  const clipboardReady = useRef(false);
   const screenVisible = visible && windowVisible;
-  const clipboardState = desktopClipboardState({
-    ready,
-    focused,
-    visible,
-    windowVisible,
-    native: nativeAvailable(),
-  });
-  const clipboardVisibleRef = useRef(clipboardState.pollingVisible);
-  clipboardVisibleRef.current = clipboardState.pollingVisible;
   const current = useRef({ visible: screenVisible && focused, keyboard, systemClipboard, onStatus, onFallback });
   current.current = { visible: screenVisible && focused, keyboard, systemClipboard, onStatus, onFallback };
   const [message, setMessage] = useState("");
@@ -589,26 +576,6 @@ export function DesktopPane({
   useEffect(() => {
     if (!focused) input.current?.deactivate();
   }, [focused]);
-  useEffect(() => {
-    if (!clipboardState.connected) return;
-    clipboardReady.current = false;
-    const clipboard = shareClipboard({
-      connect: () => new WebSocket(runtimeSocketURL(instancePath + "/clipboard")),
-      native,
-      onStatus: (text) => current.current.onStatus?.(text),
-      setActive: (active) => { clipboardReady.current = Boolean(active); },
-      isVisible: () => clipboardVisibleRef.current,
-    });
-    clipboardRef.current = clipboard;
-    return () => {
-      clipboardReady.current = false;
-      clipboardRef.current = null;
-      clipboard.dispose();
-    };
-  }, [account.id, account.generation, clipboardState.connected, instancePath]);
-  useEffect(() => {
-    clipboardRef.current?.setVisible(clipboardState.pollingVisible);
-  }, [clipboardState.pollingVisible]);
   useEffect(() => {
     onControl(account.id, {
       focus: () => rfb.current?.focus(),
@@ -687,13 +654,7 @@ export function DesktopPane({
             {
               claudeDesktop,
               systemClipboard: () => current.current.systemClipboard,
-              clipboardActive: () => clipboardReady.current,
-              syncClipboard: async () => {
-                const clipboard = clipboardRef.current;
-                if (!clipboard || !clipboardReady.current) throw new Error("剪贴板连接尚未就绪");
-                await clipboard.sync();
-                if (!valid() || clipboard !== clipboardRef.current) throw new Error("粘贴实例已切换");
-              },
+              preparePaste: () => prepareClipboardPaste("desktop", undefined, { desktop: account.id, valid }),
               caretRect: native_input ? (session) => request({ mode: "status", session }) : undefined,
               insertComposition: native_input
                 ? (_id, value) => client.cageRunInput(async () => {
@@ -715,7 +676,7 @@ export function DesktopPane({
                   return commitDesktopText(connection.request, state, text, targetValid);
                 });
               },
-              pasteContent: (content) => client.cagePasteContent(
+              pasteContent: (content, prepared) => client.cagePasteContent(
                 content,
                 (payload) => {
                   if (!valid()) throw new Error("输入目标已切换，请重新传递文件");
@@ -725,7 +686,7 @@ export function DesktopPane({
                       desktop: account.id,
                     });
                   }
-                  throw new Error("请从本机复制图片后，在此实例按粘贴快捷键，或以文件方式拖入图片");
+                  return prepared.send(payload);
                 },
                 valid,
               ),

@@ -18,6 +18,7 @@ import (
 const maxImageBytes = 20 << 20
 
 type imageInputRequest struct {
+	Desktop  string  `json:"desktop,omitempty"`
 	PNG      string  `json:"png"`
 	Text     *string `json:"text,omitempty"`
 	Surface  string  `json:"surface,omitempty"`
@@ -50,12 +51,13 @@ func (s *Server) pasteInputStart(w http.ResponseWriter, r *http.Request) {
 	}
 	if input.Target == "desktop" {
 		body, _ := json.Marshal(map[string]any{"kind": "image", "window": input.Window, "pid": input.PID, "surface": input.Surface})
-		result, err := s.guestFiles(ctx, "desktop", "POST", "/start", bytes.NewReader(body), "")
+		result, err := s.guestFilesForDesktop(ctx, input.Desktop, "desktop", "POST", "/start", bytes.NewReader(body), "")
 		id, _ := result["id"].(string)
 		if err != nil || !browserFileID.MatchString(id) {
 			http.Error(w, "粘贴目标未能绑定，请重新点击输入框。旧客机需要先同步环境组件", http.StatusConflict)
 			return
 		}
+		s.rememberDesktopFileOwner(id, input.Desktop)
 		jsonReply(w, map[string]any{"available": true, "transfer": id})
 		return
 	}
@@ -80,7 +82,7 @@ func (s *Server) pasteInputCancel(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	if input.Target == "desktop" && browserFileID.MatchString(input.Transfer) {
 		body, _ := json.Marshal(map[string]string{"id": input.Transfer})
-		_, _ = s.guestFiles(ctx, "desktop", "POST", "/cancel", bytes.NewReader(body), "")
+		_, _ = s.guestFilesForDesktop(ctx, s.desktopFileOwner(input.Transfer), "desktop", "POST", "/cancel", bytes.NewReader(body), "")
 	}
 	jsonReply(w, map[string]bool{"ok": true})
 }
@@ -203,14 +205,22 @@ func (s *Server) imageInput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if input.Target == "desktop" {
+		owner := s.desktopFileOwner(input.Transfer)
+		if input.Desktop == "default" {
+			input.Desktop = ""
+		}
+		if input.Desktop != owner {
+			http.Error(w, "粘贴实例已切换", http.StatusConflict)
+			return
+		}
 		if !browserFileID.MatchString(input.Transfer) {
 			http.Error(w, "图片目标尚未绑定，请重新点击输入框后粘贴", http.StatusConflict)
 			return
 		}
-		if _, err = s.guestFiles(ctx, "desktop", "POST", "/upload?id="+input.Transfer, bytes.NewReader(data), "image.png"); err == nil {
+		if _, err = s.guestFilesForDesktop(ctx, owner, "desktop", "POST", "/upload?id="+input.Transfer, bytes.NewReader(data), "image.png"); err == nil {
 			body, _ := json.Marshal(map[string]string{"id": input.Transfer})
 			var result map[string]any
-			result, err = s.guestFiles(ctx, "desktop", "POST", "/finish-image", bytes.NewReader(body), "")
+			result, err = s.guestFilesForDesktop(ctx, owner, "desktop", "POST", "/finish-image", bytes.NewReader(body), "")
 			if err == nil {
 				jsonReply(w, result)
 				return

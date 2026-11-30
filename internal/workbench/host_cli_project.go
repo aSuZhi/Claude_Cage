@@ -271,6 +271,28 @@ func cliOption(args []string, names ...string) (string, bool) {
 	return value, found
 }
 
+// Explicit CLI options win over the workbench default. Auth, print and piped
+// commands retain their native argument contract.
+func officialInteractiveArgs(args []string, tty bool, preference string) []string {
+	if !tty || cliGlobal(args) || cliSubcommand(args) {
+		return args
+	}
+	if _, print := cliOption(args, "-p", "--print"); print {
+		return args
+	}
+	if _, bypass := cliOption(args, "--dangerously-skip-permissions"); bypass {
+		return args
+	}
+	var flags []string
+	if _, explicit := cliOption(args, "--permission-mode"); !explicit {
+		flags = append(flags, "--permission-mode", permissionModeOrDefault(preference))
+	}
+	if _, allowed := cliOption(args, "--allow-dangerously-skip-permissions"); !allowed {
+		flags = append(flags, "--allow-dangerously-skip-permissions")
+	}
+	return append(flags, args...)
+}
+
 func (s *Server) cliArguments(args []string, dir string, use *hostCLIUse) ([]string, error) {
 	out := slices.Clone(args)
 	var err error

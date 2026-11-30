@@ -289,9 +289,10 @@ func runWindowsPythonProbe(ctx context.Context, program string, prefix []string,
 	if !requirePython3 {
 		snippet = "import sys; raise SystemExit(0)"
 	}
-	args := append(append([]string(nil), prefix...), "-c", snippet)
+	args := append(append([]string(nil), prefix...), "-I", "-S", "-c", snippet)
 	cmd := exec.CommandContext(probeCtx, program, args...)
 	cmd.Env = env
+	cmd.Dir = filepath.Dir(program)
 	hideWindow(cmd)
 	return cmd.Run() == nil
 }

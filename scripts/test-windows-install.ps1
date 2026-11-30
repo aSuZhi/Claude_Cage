@@ -6,7 +6,7 @@ param([Parameter(Mandatory)][string]$Installer, [switch]$RequireSignedQemu)
 if (-not $IsWindows) { throw 'Installation smoke tests must run on Windows.' }
 # Exercise QEMU's bundled firmware lookup from a path outside Windows-1252.
 $target = Join-Path $env:LOCALAPPDATA ('Programs/Cage-测试-' + [guid]::NewGuid().ToString('N'))
-$savedKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ClaudeCage'
+$savedKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ClaudeCageHardened'
 if (Test-Path $savedKey) { throw 'Use a disposable Windows user without an existing Cage installation.' }
 $fixture = Join-Path $PSScriptRoot 'personal-data-fixture.mjs'
 $manifest = Join-Path ([IO.Path]::GetTempPath()) ('cage-personal-data-' + [guid]::NewGuid().ToString('N') + '.json')
@@ -37,8 +37,8 @@ function Run-Installer {
         throw "Installer returned $($process.ExitCode), expected $ExpectedExitCode"
     }
 }
-$desktopShortcut = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'Cage.lnk'
-$startMenuDirectory = Join-Path ([Environment]::GetFolderPath('Programs')) 'Cage'
+$desktopShortcut = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'Cage Hardened.lnk'
+$startMenuDirectory = Join-Path ([Environment]::GetFolderPath('Programs')) 'Cage Hardened'
 function Assert-Shortcuts {
     param([bool]$Desktop, [bool]$StartMenu)
     if ((Test-Path -LiteralPath $desktopShortcut) -ne $Desktop) { throw 'Desktop shortcut differs from the installer selection.' }

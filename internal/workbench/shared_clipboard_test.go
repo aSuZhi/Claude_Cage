@@ -5,8 +5,6 @@ import (
 	"bytes"
 	"compress/zlib"
 	"encoding/base64"
-	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,11 +12,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/Lee-xeo/Claude-Cage/internal/clipboardfiles"
-	"github.com/gorilla/websocket"
 )
 
 func TestLinuxClipboardCommandFitsWindowsProcessLimit(t *testing.T) {
@@ -266,110 +262,16 @@ func TestSharedClipboardRequiresSessionAndUnlockedAccount(t *testing.T) {
 	}
 }
 
-// Opt-in integration: uses disposable real X11 displays in the supplied QA VM.
-func TestSharedClipboardGuestWebSocketAndFileStream(t *testing.T) {
-	config := os.Getenv("CAGE_CLIPBOARD_QA_SSH_CONFIG")
-	if config == "" {
-		t.Skip("isolated clipboard guest not configured")
-	}
+func TestSharedClipboardStreamsDeniedBeforeGuestStartup(t *testing.T) {
 	s := testServer(t)
 	s.ready = true
-	if err := os.MkdirAll(s.instanceDir(), 0700); err != nil {
-		t.Fatal(err)
-	}
-	ssh, err := os.ReadFile(config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Replace only the QA Host selector; all credentials remain in its file.
-	lines := strings.Split(string(ssh), "\n")
-	for index, line := range lines {
-		if strings.HasPrefix(line, "Host ") {
-			lines[index] = "Host *"
+	for _, id := range []string{"", "account-instance", "plugin-instance"} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, s.origin+"/api/clipboard", nil)
+		s.sharedDesktopClipboard(w, r, id)
+		if w.Code != http.StatusForbidden || s.clipboardCancel != nil {
+			t.Fatal(id, w.Code)
 		}
-	}
-	if err := os.WriteFile(filepath.Join(s.instanceDir(), "ssh.config"), []byte(strings.Join(lines, "\n")), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(s.instanceDir(), "cage-running.json"), []byte(fmt.Sprintf(`{"pid":%d}`, os.Getpid())), 0600); err != nil {
-		t.Fatal(err)
-	}
-	server := httptest.NewServer(s.handler())
-	defer server.Close()
-	s.origin = server.URL
-	headers := http.Header{"Origin": {s.origin}, "Cookie": {s.cookieName() + "=" + s.session}}
-	ws, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/api/clipboard", headers)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ws.Close()
-	_ = ws.SetReadDeadline(time.Now().Add(12 * time.Second))
-	if err := ws.WriteJSON(map[string]any{"text": "production wire 中文🙂", "serial": 1}); err != nil {
-		t.Fatal(err)
-	}
-	for {
-		var event map[string]any
-		if err := ws.ReadJSON(&event); err != nil {
-			t.Fatal(err)
-		}
-		if event["ack"] == float64(1) {
-			break
-		}
-	}
-	root := t.TempDir()
-	folder := filepath.Join(root, "复制目录")
-	if err := os.Mkdir(folder, 0700); err != nil {
-		t.Fatal(err)
-	}
-	data := []byte{0, 255, 128, 1, 2, 3}
-	if err := os.WriteFile(filepath.Join(folder, "binary.bin"), data, 0600); err != nil {
-		t.Fatal(err)
-	}
-	var archive bytes.Buffer
-	if err := writeClipboardArchive(&archive, []string{folder}); err != nil {
-		t.Fatal(err)
-	}
-	request, _ := http.NewRequest("POST", s.origin+"/api/clipboard/files", &archive)
-	request.Header = headers.Clone()
-	response, err := server.Client().Do(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var uploaded struct {
-		Files string `json:"files"`
-	}
-	decodeErr := json.NewDecoder(response.Body).Decode(&uploaded)
-	response.Body.Close()
-	if response.StatusCode != 200 || decodeErr != nil || uploaded.Files == "" {
-		t.Fatalf("file upload: %d %v", response.StatusCode, decodeErr)
-	}
-	if err := ws.WriteJSON(map[string]any{"files": uploaded.Files, "serial": 2}); err != nil {
-		t.Fatal(err)
-	}
-	for {
-		var event map[string]any
-		if err := ws.ReadJSON(&event); err != nil {
-			t.Fatal(err)
-		}
-		if event["ack"] == float64(2) {
-			break
-		}
-	}
-	request, _ = http.NewRequest("GET", s.origin+"/api/clipboard/files/"+uploaded.Files, nil)
-	request.Header = headers.Clone()
-	response, err = server.Client().Do(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	paths, err := readClipboardArchive(response.Body)
-	response.Body.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(filepath.Dir(paths[0]))
-	actual, err := os.ReadFile(filepath.Join(paths[0], "binary.bin"))
-	if err != nil || !bytes.Equal(actual, data) {
-		t.Fatal("real guest stream changed file bytes")
 	}
 }
 

@@ -24,7 +24,7 @@ const (
 // The optical channel transfers a temporary TLS client seed and the pinned
 // server identity. Neither seed nor persistent lookup token goes to the relay.
 type PairCode struct {
-	Relay   string `json:"r,omitempty"`
+	Relay   string `json:"r"`
 	Room    string `json:"i"`
 	Token   string `json:"t"`
 	Seed    []byte `json:"s"`
@@ -39,22 +39,16 @@ type PairedHost struct {
 }
 
 func NewPairCode(origin string, room relay.Invitation, host string) (PairCode, string, error) {
+	if _, err := relayOrigin(origin); err != nil {
+		return PairCode{}, "", err
+	}
 	seed := make([]byte, ed25519.SeedSize)
 	if _, err := rand.Read(seed); err != nil {
 		return PairCode{}, "", err
 	}
 	code := PairCode{Relay: origin, Room: room.ID, Token: room.ClientToken, Seed: seed, Host: host, Expires: room.ExpiresAt.Unix()}
-	if origin == OfficialRelay {
-		code.Relay = ""
-	}
 	b, err := json.Marshal(code)
 	return code, PairCodePrefix + string(b), err
-}
-func (p PairCode) origin() string {
-	if p.Relay == "" {
-		return OfficialRelay
-	}
-	return p.Relay
 }
 func pairPin(pin string) bool {
 	b, e := base64.StdEncoding.DecodeString(strings.TrimPrefix(pin, "sha256:"))
@@ -80,7 +74,7 @@ func AcceptPair(ctx context.Context, p PairCode, hostToken string, host *remotel
 	if err != nil {
 		return err
 	}
-	ws, err := join(ctx, p.origin(), p.Room, "host", hostToken)
+	ws, err := join(ctx, p.Relay, p.Room, "host", hostToken)
 	if err != nil {
 		return err
 	}
@@ -115,7 +109,7 @@ func RedeemPair(ctx context.Context, raw, selectedRelay, phonePin string) (strin
 	if len(raw) > 4096 || !ok || json.Unmarshal([]byte(payload), &p) != nil || !pairPin(phonePin) {
 		return "", errors.New("请扫描 Cage 电脑端的配对码")
 	}
-	if p.origin() != selectedRelay || !ValidRelayOrigin(selectedRelay) {
+	if p.Relay != selectedRelay || !ValidRelayOrigin(selectedRelay) {
 		return "", errors.New("中继与当前设置不符，请检查自建中继地址")
 	}
 	id, err := p.identity()

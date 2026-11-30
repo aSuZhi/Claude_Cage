@@ -53,7 +53,7 @@ func profileRelay(config string) (string, error) {
 	}
 	b, err := os.ReadFile(filepath.Join(filepath.Dir(config), "workbench.json"))
 	if errors.Is(err, os.ErrNotExist) {
-		return mobilelink.OfficialRelay, nil
+		return "", errors.New("configure a self-hosted HTTPS relay first")
 	}
 	if err != nil {
 		return "", err
@@ -62,7 +62,7 @@ func profileRelay(config string) (string, error) {
 		return "", err
 	}
 	if prefs.MobileRelay == "" {
-		return mobilelink.OfficialRelay, nil
+		return "", errors.New("configure a self-hosted HTTPS relay first")
 	}
 	if !strings.HasPrefix(prefs.MobileRelay, "https://") || !mobilelink.ValidRelayOrigin(prefs.MobileRelay) {
 		return "", errors.New("invalid mobile relay in Cage settings")
@@ -100,7 +100,7 @@ func run(ctx context.Context, args []string, out, errs io.Writer) error {
 		f.StringVar(&cageBinary, "cage-bin", "", "absolute path to trusted cage binary")
 		f.StringVar(&config, "config", "", "absolute path to the running Cage profile configuration")
 	case "client":
-		f.StringVar(&base, "relay", mobilelink.OfficialRelay, "trusted relay HTTPS origin")
+		f.StringVar(&base, "relay", "", "trusted relay HTTPS origin")
 		f.StringVar(&invitation, "invitation-file", "", "private invitation supplied by the host")
 		f.StringVar(&connectionFile, "connection-file", "", "private saved connection file verified on this device")
 		f.StringVar(&webDir, "web-dir", "", "trusted build directory containing mobile.html")
@@ -142,12 +142,18 @@ func run(ctx context.Context, args []string, out, errs io.Writer) error {
 	}
 	if cmd == "host" {
 		if serveSaved {
-			if base != "" || adminFile != "" || invitation != "" || connectionFile != "" || cageBinary != "" || config != "" {
+			if adminFile != "" || invitation != "" || connectionFile != "" || cageBinary != "" || config != "" {
 				return errors.New("--serve-saved uses only the configuration saved for --state")
 			}
 			h, err := loadSavedHost(state, id.Pin, peer)
 			if err != nil {
 				return err
+			}
+			if base == "" {
+				base, err = profileRelay(h.Settings.Config)
+			}
+			if err != nil || !mobilelink.ValidRelayOrigin(base) || base != h.Settings.Relay {
+				return errors.New("confirm the saved HTTPS relay with --relay or the desktop preference")
 			}
 			return savedService(ctx, state, h, errs)
 		}
@@ -162,6 +168,9 @@ func run(ctx context.Context, args []string, out, errs io.Writer) error {
 			if err != nil {
 				return err
 			}
+		}
+		if !mobilelink.ValidRelayOrigin(base) {
+			return errors.New("an explicit HTTPS relay is required")
 		}
 		if connectionFile != "" {
 			if invitation != "" {
@@ -206,6 +215,9 @@ func run(ctx context.Context, args []string, out, errs io.Writer) error {
 			return context.Cause(active)
 		}
 		return err
+	}
+	if !mobilelink.ValidRelayOrigin(base) {
+		return errors.New("client requires --relay HTTPS_ORIGIN")
 	}
 	if launchFile == "" || webDir == "" {
 		return errors.New("client requires --web-dir and a new --launch-file")

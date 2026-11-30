@@ -9,14 +9,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	pathpkg "path"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
-
-	"github.com/Lee-xeo/Claude-Cage/internal/host"
 )
 
 type desktopFileOpen struct {
@@ -113,7 +109,7 @@ func (s *Server) desktopFileOpenAction(w http.ResponseWriter, r *http.Request) {
 		requestError(w, err)
 		return
 	}
-	jsonReply(w, desktopFileOpen{ID: input.ID, Path: target, Action: action})
+	jsonReply(w, desktopFileOpen{ID: input.ID, Path: target, Action: "reveal"})
 }
 
 // DesktopFileForConnection consumes one pending app request. The web bridge
@@ -192,34 +188,6 @@ func desktopOpenCall(client *controllerClient, input map[string]string, output a
 	return nil
 }
 
-func hostOpenCommand(ctx context.Context, platform, path string, directory bool) *exec.Cmd {
-	switch platform {
-	case "darwin":
-		return exec.CommandContext(ctx, "/usr/bin/open", "--", path)
-	case "windows":
-		if directory {
-			return exec.CommandContext(ctx, "explorer.exe", path)
-		}
-		return exec.CommandContext(ctx, "rundll32.exe", "url.dll,FileProtocolHandler", path)
-	default:
-		return exec.CommandContext(ctx, "gio", "open", path)
-	}
-}
-
 func openHostFile(path, action string) error {
-	info, err := os.Stat(path)
-	if err != nil || (!info.Mode().IsRegular() && !info.IsDir()) {
-		return errors.New("文件已移动、删除或无法访问")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if action == "reveal" {
-		return revealHostFile(ctx, path)
-	}
-	cmd := hostOpenCommand(ctx, runtime.GOOS, path, info.IsDir())
-	host.HideCommandWindow(cmd)
-	if err := cmd.Run(); err != nil {
-		return errors.New("无法打开本机文件或文件管理器，请检查默认应用和文件权限")
-	}
-	return nil
+	return locateHostFile(path, action, revealHostFile)
 }

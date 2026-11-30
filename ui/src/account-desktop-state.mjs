@@ -70,14 +70,6 @@ export function reconcileAccountDesktopPanes(oldPanes, catalog, viewingDefault =
   return updated;
 }
 
-export function desktopClipboardState({ ready, focused, visible, windowVisible, native }) {
-  const connected = Boolean(ready && focused && native);
-  return {
-    connected,
-    pollingVisible: Boolean(connected && visible && windowVisible),
-  };
-}
-
 export function desktopMergeNoticeTarget(previousRedirect, catalog) {
   const nextRedirect = catalog?.redirects?.default || "";
   if (!nextRedirect || nextRedirect === previousRedirect) return null;

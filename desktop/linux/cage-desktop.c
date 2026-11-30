@@ -536,73 +536,12 @@ static void language_refreshed(JsonObject *object, const GError *error, gpointer
 }
 // Linux packages are installed by the system. The App only learns whether a
 // newer package was published, so the workbench can point to it.
-static char *update_latest;
-static gboolean update_checking;
-typedef struct { GSubprocess *process; GCancellable *cancel; guint deadline; PendingReply *pending; } UpdateCheck;
 static void reply_update_state(WebKitScriptMessageReply *reply, JSCContext *context) {
-    const char *text = CAGE_CLIENT_ONLY
-        ? "轻量客户端使用独立安装包更新。退出客户端后更换程序；连接配置会保留，云端任务继续运行。"
-        : "Linux 版本使用系统安装包更新。请保存工作、停止环境并退出 Cage，再安装新版 .deb；用户数据会保留。";
-    char *version = quote(CAGE_VERSION), *message = quote(text), *latest = update_latest ? quote(update_latest) : NULL;
-    char *state = latest
-        ? g_strdup_printf("{\"phase\":\"manual\",\"currentVersion\":%s,\"latestVersion\":%s,\"message\":%s}", version, latest, message)
-        : g_strdup_printf("{\"phase\":\"manual\",\"currentVersion\":%s,\"message\":%s}", version, message);
+    char *version = quote(CAGE_VERSION);
+    char *state = g_strdup_printf("{\"phase\":\"disabled\",\"currentVersion\":%s,\"message\":\"此构建已关闭宿主应用更新\"}", version);
     reply_json(reply, context, state);
-    g_free(state); g_free(version); g_free(message); g_free(latest);
-}
-static gboolean update_check_timeout(gpointer data) {
-    UpdateCheck *check = data;
-    check->deadline = 0;
-    g_cancellable_cancel(check->cancel);
-    g_subprocess_force_exit(check->process);
-    return G_SOURCE_REMOVE;
-}
-static void update_check_finished(GObject *source, GAsyncResult *result, gpointer data) {
-    UpdateCheck *check = data;
-    char *output = NULL;
-    if (check->deadline) g_source_remove(check->deadline);
-    // The backend writes one state per line; the last line is the result. A
-    // failed or unreadable check keeps what an earlier check found.
-    if (g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source), result, &output, NULL, NULL) && output && strlen(output) <= 65536) {
-        g_strchomp(output);
-        const char *line = strrchr(output, '\n');
-        line = line ? line + 1 : output;
-        JsonParser *parser = json_parser_new();
-        if (json_parser_load_from_data(parser, line, -1, NULL) && JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser))) {
-            JsonObject *state = json_node_get_object(json_parser_get_root(parser));
-            const char *phase = text_member(state, "phase"), *latest = text_member(state, "latestVersion");
-            gsize length = strlen(latest);
-            if (!strcmp(phase, "available") && length > 0 && length <= 64 &&
-                strspn(latest, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-") == length) {
-                g_free(update_latest);
-                update_latest = g_strdup(latest);
-            } else if (!strcmp(phase, "current")) g_clear_pointer(&update_latest, g_free);
-        }
-        g_object_unref(parser);
-    }
-    update_checking = FALSE;
-    reply_update_state(check->pending->reply, check->pending->context);
-    pending_free(check->pending);
-    g_free(output);
-    g_object_unref(check->process);
-    g_object_unref(check->cancel);
-    g_free(check);
-}
-static void update_check(WebKitScriptMessageReply *reply, JSCContext *context) {
-    const char *args[] = {app.backend, "app-update", "check", NULL};
-    GSubprocessLauncher *launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE);
-    sanitize_child_media_env(launcher);
-    g_subprocess_launcher_setenv(launcher, "CLAUDE_CAGE_CONFIG", app.profile, TRUE);
-    GSubprocess *process = update_checking ? NULL : g_subprocess_launcher_spawnv(launcher, args, NULL);
-    g_object_unref(launcher);
-    if (!process) { reply_update_state(reply, context); return; }
-    UpdateCheck *check = g_new0(UpdateCheck, 1);
-    check->process = process;
-    check->cancel = g_cancellable_new();
-    check->pending = pending_reply(reply, context);
-    check->deadline = g_timeout_add_seconds(150, update_check_timeout, check);
-    update_checking = TRUE;
-    g_subprocess_communicate_utf8_async(process, NULL, check->cancel, update_check_finished, check);
+    g_free(state);
+    g_free(version);
 }
 static void browser_file_finished(JsonObject *object, const GError *error, gpointer data) {
     PendingReply *pending = data;
@@ -1037,7 +976,7 @@ static gboolean start_smoke(gpointer data) {
         "stage='settings';const settingsResponse=await fetch('/api/settings',scoped);await settingsResponse.json();"
         "const root=document.getElementById('root');"
         "const rendered=!!root&&root.innerText.trim().length>40&&root.querySelectorAll('button').length>3;"
-        "const success=rendered&&accountResponse.ok&&account.unlocked===true&&stateResponse.ok&&settingsResponse.ok&&native.supported===false&&update.phase==='manual'&&unauthenticatedBridgeDenied&&storageMarkerMatched;"
+        "const success=rendered&&accountResponse.ok&&account.unlocked===true&&stateResponse.ok&&settingsResponse.ok&&native.supported===false&&update.phase==='disabled'&&unauthenticatedBridgeDenied&&storageMarkerMatched;"
         "return {success,nativeBridgeReady:true,authenticated:accountResponse.ok,accountUnlocked:account.unlocked===true,"
         "workbenchRendered:rendered,workbenchReadyAcknowledged:true,statusReceived:stateResponse.ok,settingsReceived:settingsResponse.ok,unauthenticatedBridgeDenied,"
         "storageMarkerMatched,localStoragePersisted:phase==='verify'&&storageMarkerMatched};"
@@ -1120,9 +1059,8 @@ static gboolean bridge_received(WebKitUserContentManager *manager, JSCValue *val
         }
     } else if (!strcmp(name, "appUpdate")) {
         const char *operation = text_member(request, "operation");
-        if (strcmp(operation, "status") && strcmp(operation, "check") && strcmp(operation, "install") && strcmp(operation, "cancel"))
+        if (strcmp(operation, "status") && strcmp(operation, "check") && strcmp(operation, "install") && strcmp(operation, "cancel") && strcmp(operation, "complete"))
             reply_error(reply, "更新操作无效。");
-        else if (!strcmp(operation, "check") && !CAGE_CLIENT_ONLY) update_check(reply, context);
         else reply_update_state(reply, context);
     } else if (!strcmp(name, "desktopFileAction")) {
         const char *id = text_member(request, "id"), *connection = text_member(request, "connection_id");
@@ -1200,14 +1138,11 @@ static gboolean bridge_received(WebKitUserContentManager *manager, JSCValue *val
             const char *args[] = {app.backend, "clipboard-files", "--json", "--connection", connection, "release", id, NULL};
             backend_arguments(args, 10, browser_file_finished, pending_reply(reply, context));
         }
-    } else if (!strcmp(name, "clipboardSyncRead")) {
-        const char *connection = text_member(request, "connection_id");
-        if (!*connection) connection = "local";
-        PendingReply *pending = pending_reply(reply,context); pending->sync = TRUE; pending->generation = clipboard_generation; pending->revision = clipboard_current_revision(); pending->connection = g_strdup(connection);
-        JsonNode *defer = json_object_get_member(request,"defer_files");
-        pending->defer_files = defer && JSON_NODE_HOLDS_VALUE(defer) && json_node_get_value_type(defer) == G_TYPE_BOOLEAN && json_node_get_boolean(defer);
-        gtk_clipboard_request_uris(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD),clipboard_file_uris,pending);
-    } else if (!strcmp(name, "clipboardSyncWrite")) {
+    } else if (!strcmp(name, "clipboardSyncRead") || !strcmp(name, "clipboardSyncWrite")) {
+        reply_error(reply, "剪贴板仅支持手动复制或粘贴");
+    } else if (!strcmp(name, "clipboardCopyContent") && json_object_has_member(request, "files")) {
+        reply_error(reply, "复制仅支持文字或图片");
+    } else if (!strcmp(name, "clipboardCopyContent")) {
         const char *connection = text_member(request, "connection_id");
         if (!*connection) connection = "local";
         PendingReply *pending = pending_reply(reply,context); pending->generation = clipboard_generation; pending->revision = json_object_has_member(request,"revision") ? (guint64)json_object_get_int_member(request,"revision") : clipboard_current_revision();

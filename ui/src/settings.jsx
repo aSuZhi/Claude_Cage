@@ -1,3 +1,4 @@
+import { claudePermissionModes } from "./claude-permission.mjs";
 import { MobilePairSettings } from "./mobile-pair-settings";
 import { ArchivedSessions } from "./cli-sessions";
 import { Smartphone } from "lucide-react";
@@ -26,7 +27,7 @@ import {
   Archive,
   Info,
 } from "lucide-react";
-import { api } from "./api";
+import { api, nativeAvailable } from "./api";
 import "./settings.css";
 import { SafetyMessage } from "./safety-message";
 import { AppearanceSettings } from "./appearance-settings";
@@ -203,6 +204,7 @@ export function SettingsPanel({
     try {
       const payload = { ...draft };
       delete payload.browser_home_url;
+      if (draft.claude_permission_mode === current.claude_permission_mode) delete payload.claude_permission_mode;
       if (saveStaticDraft) payload.save_static_draft = true;
       const result = await api("/settings", payload);
       setJobId(result.id);
@@ -688,6 +690,20 @@ export function SettingsPanel({
                       />
                     </div>
                   </div>
+                  <label className="settings-row">
+                    <span className="settings-row-copy">
+                      <strong>{tr("Claude 权限模式")}</strong>
+                      <small>{tr(draft.claude_permission_mode === "bypassPermissions"
+                        ? "跳过审批会允许工具直接执行，仅用于可信项目。"
+                        : "用于新建的官方 Claude 交互终端，可在会话内切换。")}</small>
+                    </span>
+                    <select value={draft.claude_permission_mode || "default"}
+                      disabled={!nativeAvailable() || (draft.claude_terminal_command?.trim() || "claude") !== "claude"}
+                      onChange={e => update("claude_permission_mode", e.target.value)}>
+                      {claudePermissionModes.map(([value, label]) =>
+                        <option key={value} value={value}>{tr(label)}</option>)}
+                    </select>
+                  </label>
                 </div>
                 <div className="settings-card">
                   {typeof current.reuse_claude_login === "boolean" && <label className="settings-row settings-switch-row" title={tr("每次授权使用独立的浏览器会话。关闭后可复用登录状态。")}>

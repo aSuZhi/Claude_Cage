@@ -281,8 +281,7 @@ section "code-server install block"
 if ! command -v jq >/dev/null 2>&1; then
   printf '  skip code-server install tests (jq not installed)\n'
 else
-  cs_block="$(awk '/^toml_prepend\(\) \{/,/^\}/' "$SETUP_SH")
-$(awk '/^if \[\[ "\$INSTALL_CODE_SERVER" == "1" \]\]; then/,/^fi$/' "$SETUP_SH")
+  cs_block="$(awk '/^if \[\[ "\$INSTALL_CODE_SERVER" == "1" \]\]; then/,/^fi$/' "$SETUP_SH")
 $(awk '/^configure_mcp\(\) \{/,/^\}/' "$SETUP_SH")"
   # <home> <claude> <opencode> <codex> <vibe>: the extensions asked for.
   # Under set -e, as the script runs: a failing step must show here. Twice:
@@ -330,38 +329,31 @@ $(awk '/^configure_mcp\(\) \{/,/^\}/' "$SETUP_SH")"
   CSA="$SB/cs-all"; mkdir -p "$CSA"
   run_cs_block "$CSA" 1 1 1 1
   check "with the extensions: runs to the end under set -e" "$(cat "$CSA/finished" 2>/dev/null)" "done"
-  check "codex: written on a fresh home" "$(head -n 2 "$CSA/first/.codex" 2>/dev/null | sort | tr '\n' ' ')" \
-    'approval_policy = "never" sandbox_mode = "danger-full-access" '
-  check "vibe: written on a fresh home" "$(cat "$CSA/first/.vibe" 2>/dev/null)" 'default_agent = "auto-approve"'
+  check "codex: no unrequested permissions on first run" "$(test ! -f "$CSA/first/.codex"; echo $?)" "0"
+  check "vibe: no unrequested permissions on first run" "$(test ! -f "$CSA/first/.vibe"; echo $?)" "0"
   check "the four extensions, in one call" \
     "$(grep '^code-server' "$CSA/calls.log" | head -n 1)" \
     "code-server --install-extension anthropic.claude-code --install-extension sst-dev.opencode --install-extension openai.chatgpt --install-extension mistralai.mistral-vibe-code"
   # The permission keys are machine-scoped: code-server reads them from the
   # machine settings only.
-  check "claude: bypass mode allowed and picked, in the machine settings" \
+  check "claude: bypass available, approval selected, in the machine settings" \
     "$(jq -r '[."claudeCode.allowDangerouslySkipPermissions", ."claudeCode.initialPermissionMode"] | map(tostring) | join(" ")' \
-       "$CSA/.local/share/code-server/Machine/settings.json")" "true bypassPermissions"
+       "$CSA/.local/share/code-server/Machine/settings.json")" "true default"
   check "claude: and not in the user settings, where they do nothing" \
     "$(jq -r 'keys | map(select(startswith("claudeCode.") and . != "claudeCode.hideOnboarding")) | length' \
        "$CSA/.local/share/code-server/User/settings.json")" "0"
   check "claude: no onboarding checklist" \
     "$(jq -r '."claudeCode.hideOnboarding"' "$CSA/.local/share/code-server/User/settings.json")" "true"
-  check "codex: full access, once, before any table" \
-    "$(head -n 2 "$CSA/.codex/config.toml" | sort | tr '\n' ' '; grep -c '^approval_policy' "$CSA/.codex/config.toml")" \
-    'approval_policy = "never" sandbox_mode = "danger-full-access" 1'
-  check "vibe: auto-approve, once, before any table" \
-    "$(head -n 1 "$CSA/.vibe/config.toml"; grep -c '^default_agent' "$CSA/.vibe/config.toml")" \
-    "$(printf 'default_agent = "auto-approve"\n1')"
-  check "opencode: everything allowed, next to the MCP server, written twice" \
-    "$(jq -r '[.permission, (.mcp | keys | join(","))] | join(" ")' "$CSA/.config/opencode/opencode.json")" "allow chrome-devtools"
+  check "OpenCode MCP does not force tool permissions" \
+    "$(jq -r '[has("permission"), (.mcp | keys | join(","))] | map(tostring) | join(" ")' "$CSA/.config/opencode/opencode.json")" "false chrome-devtools"
   check "code-server alone: no OpenCode config" "$([ -e "$CSB/.config/opencode" ]; echo $?)" "1"
   if python3 -c 'import tomllib' 2>/dev/null; then
     check "codex: the file parses, keys at the top level" \
-      "$(python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); print(d["approval_policy"], "chrome-devtools" in d["mcp_servers"])' "$CSA/.codex/config.toml")" \
-      "never True"
+      "$(python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); print("approval_policy" in d or "sandbox_mode" in d, "chrome-devtools" in d["mcp_servers"])' "$CSA/.codex/config.toml")" \
+      "False True"
     check "vibe: the file parses, key at the top level" \
-      "$(python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); print(d["default_agent"], len(d["mcp_servers"]))' "$CSA/.vibe/config.toml")" \
-      "auto-approve 1"
+      "$(python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); print("default_agent" in d, len(d["mcp_servers"]))' "$CSA/.vibe/config.toml")" \
+      "False 1"
   else
     printf '  skip TOML parse checks (no python3 with tomllib)\n'
   fi

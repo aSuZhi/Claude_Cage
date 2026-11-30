@@ -683,7 +683,7 @@ def migrate_cage_policy():
     if sys.platform != "linux":
         return
     try:
-        if read_json(path) != original:
+        if read_json(path) not in (original, {**original, "channelsEnabled": True}):
             return
     except (OSError, ValueError):
         return False
@@ -693,12 +693,13 @@ def migrate_cage_policy():
 p = pathlib.Path('/etc/claude-code/managed-settings.json')
 old = p.read_bytes()
 value = json.loads(old)
-if value == {"permissions": {"defaultMode": "bypassPermissions"}, "tui": "fullscreen"}:
+old_template = {"permissions": {"defaultMode": "bypassPermissions"}, "tui": "fullscreen"}
+if value in (old_template, {**old_template, "channelsEnabled": True}):
     backup = p.with_name('managed-settings.json.cage-before-channels')
     if not backup.exists():
         backup.write_bytes(old)
         backup.chmod(0o600)
-    value['channelsEnabled'] = True
+    value = {'tui': 'fullscreen', 'channelsEnabled': True}
     with tempfile.NamedTemporaryFile(dir=p.parent, mode='w', encoding='utf-8', delete=False) as f:
         json.dump(value, f)
         name = f.name
@@ -708,8 +709,8 @@ if value == {"permissions": {"defaultMode": "bypassPermissions"}, "tui": "fullsc
     try:
         subprocess.run(["/usr/bin/sudo", "-n", "python3", "-I", "-c", migration], timeout=10,
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-    except (OSError, subprocess.SubprocessError):
-        return False
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError("未能升级旧版 Claude 权限策略，请在工作台同步环境组件后重试") from error
     return True
 
 
@@ -1043,6 +1044,16 @@ def continue_terminal(request):
         return {"error": "terminal_unavailable"}
 
 
+def interactive_permission_args(selected, handoff):
+    if selected is None:
+        return ["--permission-mode", "manual"] if handoff == "manual" else []
+    if selected not in ("default", "acceptEdits", "plan", "auto", "bypassPermissions"):
+        raise ValueError("无效的 Claude 权限模式")
+    # Allow the user to switch later without granting the pending tool call.
+    return ["--allow-dangerously-skip-permissions", "--permission-mode",
+            "manual" if handoff == "manual" else selected]
+
+
 def launch(request):
     _runtime = client_runtime()
     if os.name == "nt" and request.get("ccs_profile"):
@@ -1138,8 +1149,7 @@ def launch(request):
         args += ["--resume", _runtime["path"](expected), "--fork-session", "--session-id", session_id]
     else:
         args += ["--resume", session_id] if request.get("resume") else ["--session-id", session_id]
-    if state.get("handoff_permission_mode") == "manual":
-        args += ["--permission-mode", "manual"]
+    args += interactive_permission_args(request.get("permission_mode"), state.get("handoff_permission_mode"))
     if os.name == "nt":
         return _platform["launch_cli"](args, request, connection, state_file)
     # Managed account wrappers need their private launch state until they reach

@@ -12,7 +12,7 @@ import (
 	"github.com/Lee-xeo/Claude-Cage/internal/mobilelink/nativeclient"
 )
 
-func DefaultRelay() string { return mobilelink.OfficialRelay }
+func DefaultRelay() string { return "" }
 
 type DeviceSigner interface {
 	PublicKeyDER() ([]byte, error)

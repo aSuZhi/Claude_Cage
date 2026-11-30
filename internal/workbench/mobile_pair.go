@@ -10,10 +10,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -47,10 +51,11 @@ type phoneStore struct {
 }
 
 type pairedPhoneView struct {
-	ID       string                 `json:"id"`
-	Device   *mobilelink.DeviceInfo `json:"device"`
-	Relay    string                 `json:"relay,omitempty"`
-	PairedAt time.Time              `json:"paired_at,omitempty"`
+	RelayPaused bool                   `json:"relay_paused,omitempty"`
+	ID          string                 `json:"id"`
+	Device      *mobilelink.DeviceInfo `json:"device"`
+	Relay       string                 `json:"relay,omitempty"`
+	PairedAt    time.Time              `json:"paired_at,omitempty"`
 }
 
 type phoneSlot struct {
@@ -140,6 +145,20 @@ func (s *Server) savePhones(records []phoneRecord) error {
 	return writePrivate(s.phoneFile(), phoneStore{Version: 2, Devices: records})
 }
 
+// Legacy records may contain a local HTTP test relay. Retain it for removal;
+// transport admission still requires an approved HTTPS origin.
+func validStoredPhoneRelay(origin string) bool {
+	if mobilelink.ValidRelayOrigin(origin) {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Scheme != "http" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || strings.Contains(origin, "#") {
+		return false
+	}
+	ip := net.ParseIP(u.Hostname())
+	return strings.EqualFold(u.Hostname(), "localhost") || ip != nil && ip.IsLoopback()
+}
+
 func parsePhoneRecords(b []byte) ([]phoneRecord, error) {
 	var envelope struct {
 		Devices json.RawMessage `json:"devices"`
@@ -165,7 +184,7 @@ func parsePhoneRecords(b []byte) ([]phoneRecord, error) {
 	seenLookups := make(map[string]struct{}, len(records))
 	for i := range records {
 		r := &records[i]
-		if len(r.Seed) != ed25519.SeedSize || !mobilelink.ValidRelayOrigin(r.Relay) || r.Lookup == "" {
+		if len(r.Seed) != ed25519.SeedSize || !validStoredPhoneRelay(r.Relay) || r.Lookup == "" {
 			return nil, errors.New("无法读取手机配对记录")
 		}
 		if r.ID == "" {
@@ -210,20 +229,58 @@ func (s *Server) restorePhone() error {
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
+	approved := s.preferences.MobileRelay
+	s.mu.Unlock()
 	s.phones.mu.Lock()
 	defer s.phones.mu.Unlock()
 	if s.phones.closed {
 		return nil
 	}
 	for _, r := range records {
-		s.attachPhoneLocked(r)
+		s.restorePhoneSlotLocked(r, approved)
 	}
 	return nil
 }
 
+// Keep mismatched old records visible and removable without using their credentials.
+func (s *Server) restorePhoneSlotLocked(record phoneRecord, approved string) {
+	if approved != "" && record.Relay == approved && mobilelink.ValidRelayOrigin(approved) {
+		s.attachPhoneLocked(record)
+		return
+	}
+	s.phones.slots = append(s.phones.slots, &phoneSlot{record: record})
+}
+
+func (s *Server) changePhoneRelay(approved string) {
+	p := &s.phones
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return
+	}
+	if p.pending != nil {
+		p.pending()
+		p.pending = nil
+		p.status = ""
+	}
+	records := p.recordsLocked()
+	for _, slot := range p.slots {
+		if slot.serving != nil {
+			slot.serving()
+		}
+		slot.roomProof = ""
+	}
+	s.stopPowerLocked()
+	p.slots = nil
+	for _, record := range records {
+		s.restorePhoneSlotLocked(record, approved)
+	}
+}
+
 func (s *Server) ensurePowerLocked() {
 	p := &s.phones
-	if p.closed || p.powerCtx != nil || len(p.slots) == 0 {
+	if p.closed || p.powerCtx != nil || !slices.ContainsFunc(p.slots, func(slot *phoneSlot) bool { return slot.serving != nil }) {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -364,10 +421,11 @@ func (p *mobilePairing) viewsLocked() []pairedPhoneView {
 			info = &copyInfo
 		}
 		devices = append(devices, pairedPhoneView{
-			ID:       slot.record.ID,
-			Device:   info,
-			Relay:    slot.record.Relay,
-			PairedAt: slot.record.PairedAt,
+			RelayPaused: slot.serving == nil,
+			ID:          slot.record.ID,
+			Device:      info,
+			Relay:       slot.record.Relay,
+			PairedAt:    slot.record.PairedAt,
 		})
 	}
 	return devices
@@ -519,7 +577,7 @@ func (s *Server) removePhone(w http.ResponseWriter, r *http.Request) {
 	removed.roomProof = ""
 	removed.roomCtx = nil
 	p.slots = append(p.slots[:idx], p.slots[idx+1:]...)
-	if len(p.slots) == 0 {
+	if !slices.ContainsFunc(p.slots, func(slot *phoneSlot) bool { return slot.serving != nil }) {
 		s.stopPowerLocked()
 		p.status = ""
 	}
@@ -543,15 +601,20 @@ func (s *Server) pairPhone(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	origin := s.preferences.MobileRelay
 	s.mu.Unlock()
-	if origin == "" {
-		origin = mobilelink.OfficialRelay
-	}
-	if input.Admin != "" && (origin == mobilelink.OfficialRelay || origin != input.Relay) {
-		requestError(w, errors.New("请先保存自建中继地址"))
+	if !mobilelink.ValidRelayOrigin(origin) || ((input.Relay != "" || input.Admin != "") && input.Relay != origin) {
+		requestError(w, errors.New("请先保存并选用自建 HTTPS 中继地址"))
 		return
 	}
 	p := &s.phones
+	s.mu.Lock()
 	p.mu.Lock()
+	approved := s.preferences.MobileRelay == origin
+	s.mu.Unlock()
+	if !approved {
+		p.mu.Unlock()
+		requestError(w, errors.New("中继配置已变化"))
+		return
+	}
 	if p.closed {
 		p.mu.Unlock()
 		http.Error(w, "服务正在关闭", http.StatusServiceUnavailable)
@@ -578,7 +641,7 @@ func (s *Server) pairPhone(w http.ResponseWriter, r *http.Request) {
 	}()
 	room, err := mobilelink.CreateRoom(ctx, origin, input.Admin)
 	if err != nil {
-		requestError(w, errors.New("中继未能创建连接。请检查网络、自建地址和管理令牌。"))
+		requestError(w, fmt.Errorf("中继未能创建连接：%w", err))
 		return
 	}
 	_, key, err := ed25519.GenerateKey(rand.Reader)

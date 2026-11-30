@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   canDeleteDesktop,
-  desktopClipboardState,
   desktopMergeNoticeTarget,
   desktopTitle,
   fallbackDesktopInstance,
@@ -17,47 +16,6 @@ import {
 
 const instanceA = { id: "a".repeat(24), number: 1, label: "工作账号", running: true };
 const instanceB = { id: "b".repeat(24), number: 2, label: "备用账号", running: true };
-
-test("isolated desktop clipboard stays connected across window occlusion and pauses polling only", () => {
-  const active = desktopClipboardState({
-    ready: true,
-    focused: true,
-    visible: true,
-    windowVisible: true,
-    native: true,
-  });
-  assert.deepEqual(active, { connected: true, pollingVisible: true });
-
-  // Switching to another full-screen/occluding macOS window must not tear down the clipboard socket.
-  const occluded = desktopClipboardState({
-    ready: true,
-    focused: true,
-    visible: true,
-    windowVisible: false,
-    native: true,
-  });
-  assert.deepEqual(occluded, { connected: true, pollingVisible: false });
-
-  // Opening settings pauses polling while keeping the slot warm.
-  const settingsOpen = desktopClipboardState({
-    ready: true,
-    focused: true,
-    visible: false,
-    windowVisible: true,
-    native: true,
-  });
-  assert.deepEqual(settingsOpen, { connected: true, pollingVisible: false });
-
-  // Losing pane focus or stopping the VM disconnects cleanly.
-  assert.deepEqual(
-    desktopClipboardState({ ready: true, focused: false, visible: true, windowVisible: true, native: true }),
-    { connected: false, pollingVisible: false },
-  );
-  assert.deepEqual(
-    desktopClipboardState({ ready: false, focused: true, visible: true, windowVisible: true, native: true }),
-    { connected: false, pollingVisible: false },
-  );
-});
 
 test("reconcileAccountDesktopPanes switches off retired default Desktop and emits merge notice once", () => {
   const catalog = {

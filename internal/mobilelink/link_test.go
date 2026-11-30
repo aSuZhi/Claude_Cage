@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"github.com/Lee-xeo/Claude-Cage/internal/testrelay"
 	"io"
 	"net"
 	"net/http"
@@ -116,7 +117,7 @@ func newFixture(t *testing.T) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rs := httptest.NewServer(r)
+	rs := testrelay.New(t, r)
 	t.Cleanup(rs.Close)
 	t.Cleanup(func() { _ = r.Close() })
 	f.base = rs.URL

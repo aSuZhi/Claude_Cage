@@ -421,37 +421,20 @@ export function BrowserDownloads({
                         {nativeAvailable() &&
                           item.state === "saved" &&
                           (!remote || item.localSaved) &&
-                          [
-                            ["open", "打开文件"],
-                            ["reveal", "在文件夹中显示"],
-                          ].map(([operation, label]) => (
-                            <button
-                              className={
-                                operation === "open"
-                                  ? "download-text-action"
-                                  : "icon-button download-reveal"
+                          <button
+                            className="icon-button download-reveal"
+                            aria-label={tr("在文件夹中显示")}
+                            title={tr("在文件夹中显示")}
+                            onClick={async () => {
+                              try {
+                                await native("browserDownloadAction", { operation: "reveal", id: item.id });
+                              } catch (error) {
+                                onStatus(error.message);
                               }
-                              key={operation}
-                              aria-label={tr(label)}
-                              title={tr(label)}
-                              onClick={async () => {
-                                try {
-                                  await native("browserDownloadAction", {
-                                    operation,
-                                    id: item.id,
-                                  });
-                                } catch (error) {
-                                  onStatus(error.message);
-                                }
-                              }}
-                            >
-                              {operation === "reveal" ? (
-                                <FolderOpen size={16} />
-                              ) : (
-                                tr(label)
-                              )}
-                            </button>
-                          ))}
+                            }}
+                          >
+                            <FolderOpen size={16} />
+                          </button>}
                         {item.retryable && (
                           <button
                             className="download-text-action"

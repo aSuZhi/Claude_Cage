@@ -4,8 +4,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-
-	"github.com/Lee-xeo/Claude-Cage/internal/mobilelink"
 )
 
 func TestNewPairingUsesDesktopRelay(t *testing.T) {
@@ -13,8 +11,8 @@ func TestNewPairingUsesDesktopRelay(t *testing.T) {
 	config := filepath.Join(dir, "config.json")
 	prefs := filepath.Join(dir, "workbench.json")
 	for _, tc := range []struct{ name, json, want string }{
-		{"new profile", "", mobilelink.OfficialRelay},
-		{"existing profile", `{"keyboard":"mac"}`, mobilelink.OfficialRelay},
+		{"new profile", "", ""},
+		{"existing profile", `{"keyboard":"mac"}`, ""},
 		{"custom relay", `{"mobile_relay":"https://relay.example:8443"}`, "https://relay.example:8443"},
 		{"damaged preferences", "{", ""},
 		{"insecure relay", `{"mobile_relay":"http://relay.example"}`, ""},

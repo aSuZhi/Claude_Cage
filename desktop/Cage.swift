@@ -195,7 +195,6 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         let appMenu = NSMenu(title: "Cage")
         appItem.submenu = appMenu
         appMenu.addItem(withTitle: CageLanguage.text("关于 Cage"), action: #selector(about), keyEquivalent: "")
-        appMenu.addItem(withTitle: CageLanguage.text("检查应用更新…"), action: #selector(checkApplicationUpdate), keyEquivalent: "")
         completeUpdateMenu = appMenu.addItem(withTitle: CageLanguage.text("完成待安装更新…"), action: #selector(completePendingUpdate), keyEquivalent: "")
         completeUpdateMenu.isHidden = !controllerNeedsUpdate
         appMenu.addItem(.separator())
@@ -286,7 +285,6 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
     @objc private func closeTab() { action("closeTab") }
     @objc private func closeWindow() { window.close() }
     @objc private func requestQuit() { NSApp.terminate(nil) }
-    @objc private func checkApplicationUpdate() { _ = appUpdater?.handle("check") }
     @objc private func retryConnection() {
         if webViewReloadNeeded { installWebView() }
         bootstrap()
@@ -626,31 +624,10 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         case "clipboardSyncRelease":
             guard let id = body["files"] as? String, UUID(uuidString: id) != nil else { replyHandler(nil,"剪贴板文件标识无效"); return }
             fileCommand(["clipboard-files", "--json", "--connection", body["connection_id"] as? String ?? "local", "release", id], reply: replyHandler)
-        case "clipboardSyncRead":
-            watchClipboardCaches()
-            let board = NSPasteboard.general
-            let revision = board.changeCount
-            if let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly:true]) as? [URL], !urls.isEmpty {
-                if body["defer_files"] as? Bool == true { replyHandler(["revision":revision,"files_pending":true,"count":urls.count],nil); return }
-                let reader = UUID(), generation = clipboardGeneration
-                clipboardReaders[reader] = urls.map(\.path)
-                fileCommand(["clipboard-files", "--json", "--connection", body["connection_id"] as? String ?? "local", "send"] + urls.map(\.path), clipboardReader: reader) { result, error in
-                    defer { self.clipboardReaders.removeValue(forKey: reader); self.collectClipboardCaches() }
-                    guard error == nil, var payload = result as? [String:Any] else { replyHandler(nil,error ?? "剪贴板文件传递失败"); return }
-                    if generation != self.clipboardGeneration || board.changeCount != revision, let id = payload["files"] as? String {
-                        self.fileCommand(["clipboard-files", "--json", "--connection", body["connection_id"] as? String ?? "local", "release", id]) { _, _ in }
-                    }
-                    payload["revision"] = revision
-                    replyHandler(payload,nil)
-                }
-            } else if let text = clipboardText(board) {
-                replyHandler(["revision":revision,"text":text],nil)
-            } else if let image = NSImage(pasteboard:board), let tiff = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data:tiff) {
-                guard bitmap.pixelsWide > 0, bitmap.pixelsHigh > 0, bitmap.pixelsWide <= 40_000_000 / bitmap.pixelsHigh,
-                      let png = bitmap.representation(using:.png,properties:[:]), png.count <= 20 * 1024 * 1024 else { replyHandler(nil,"图片不能超过 20 MB 或 4000 万像素"); return }
-                replyHandler(["revision":revision,"png":png.base64EncodedString()],nil)
-            } else { replyHandler(["revision":revision,"text":board.string(forType:.string) ?? ""],nil) }
-        case "clipboardSyncWrite":
+        case "clipboardSyncRead", "clipboardSyncWrite":
+            replyHandler(nil, "剪贴板仅支持手动复制或粘贴")
+        case "clipboardCopyContent":
+            guard body["files"] == nil else { replyHandler(nil, "复制仅支持文字或图片"); return }
             watchClipboardCaches()
             let board = NSPasteboard.general
             let generation = clipboardGeneration

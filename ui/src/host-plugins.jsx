@@ -569,7 +569,7 @@ export function HostPluginsSidebar({ visible, model, page, onPage, onBack, onCon
         <button type="button" className={`plugin-market-entry ${inMarket ? "selected" : ""}`} aria-current={inMarket ? "page" : undefined}
           onClick={() => onPage({ kind: "market" })}>
           <span className="plugin-market-entry-icon"><Store size={18} /></span>
-          <span><strong>{tr("插件市场")}</strong><small>{market.loading && !market.loaded ? tr("正在读取…") : market.error ? tr("暂时无法读取") : updates ? tr("{0} 个可更新 · {1} 个可安装", (updates), (installable)) : installable ? tr("{0} 个可安装", (installable)) : tr("浏览和安装插件")}</small></span>
+          <span><strong>{tr("插件市场")}</strong><small>{market.loading && !market.loaded ? tr("正在读取…") : market.disabled ? tr("在线插件市场已关闭") : market.error ? tr("暂时无法读取") : updates ? tr("{0} 个可更新 · {1} 个可安装", (updates), (installable)) : installable ? tr("{0} 个可安装", (installable)) : tr("浏览和安装插件")}</small></span>
           {updates > 0 && <em aria-hidden="true">{updates}</em>}
           <ChevronRight size={15} className="trailing-icon" />
         </button>
@@ -650,6 +650,9 @@ function Market({ model, onConfirm, onPage }) {
   const current = installed.filter(entry => entry.listing && !entry.offer && shown(entry));
   const card = entry => <MarketCard key={entry.name} entry={entry} view={view} busy={busy}
     onOpen={() => onPage({ kind: "plugin", name: entry.name })} onInstall={() => installPlugin(model, entry, onConfirm)} />;
+  if (market.disabled) {
+    return <section className="plugin-market"><h2>{tr("插件市场")}</h2><p role="status">{tr("在线插件市场已关闭")}</p></section>;
+  }
   const fetched = market.fetched ? new Date(market.fetched) : null;
   return (
     <div className="plugin-market">

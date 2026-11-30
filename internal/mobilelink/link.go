@@ -13,27 +13,15 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/hostproxy"
 	"github.com/Lee-xeo/Claude-Cage/internal/relay"
 	"github.com/Lee-xeo/Claude-Cage/internal/remotelink"
 	"github.com/gorilla/websocket"
 	"golang.org/x/net/http2"
 )
-
-const OfficialRelay = "https://43.142.88.90"
-
-func relayOrigin(base string) (*url.URL, error) {
-	u, err := url.Parse(base)
-	if err != nil || u.Hostname() == "" || u.User != nil || u.Path != "" ||
-		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" ||
-		(u.Scheme != "https" && (u.Scheme != "http" || !loopback(u.Hostname()))) {
-		return nil, errors.New("relay must use an HTTPS origin or a local loopback HTTP origin")
-	}
-	return u, nil
-}
 
 func validCapability(value string) bool {
 	b, err := base64.RawURLEncoding.DecodeString(value)
@@ -64,6 +52,9 @@ func relayNetworkError(ctx context.Context, err error) error {
 			return retryableError{errors.New("relay request timed out")}
 		}
 		return ctx.Err()
+	}
+	if errors.Is(err, errRelayProxyRequired) {
+		return errRelayProxyRequired
 	}
 	var trust *tls.CertificateVerificationError
 	if errors.As(err, &trust) {
@@ -104,7 +95,9 @@ func relayRequest(ctx context.Context, base, method, path, token string, payload
 	if len(payload) != 0 {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	transport := &http.Transport{Proxy: nil, DisableKeepAlives: true}
+	transport := hostproxy.NewTransport()
+	transport.Proxy = requireRelayProxy(transport.Proxy)
+	transport.DisableKeepAlives = true
 	defer transport.CloseIdleConnections()
 	res, err := transport.RoundTrip(req)
 	if err != nil {
@@ -184,13 +177,9 @@ func join(ctx context.Context, base, roomID, role, token string) (*websocket.Con
 	if !validCapability(roomID) || !validCapability(token) {
 		return nil, errors.New("invalid relay room credentials")
 	}
-	if u.Scheme == "https" {
-		u.Scheme = "wss"
-	} else {
-		u.Scheme = "ws"
-	}
+	u.Scheme = "wss"
 	u.Path = "/v1/rooms/" + roomID + "/" + role
-	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
+	dialer := websocket.Dialer{Proxy: requireRelayProxy(hostproxy.NewTransport().Proxy), HandshakeTimeout: 10 * time.Second}
 	socket, res, err := dialer.DialContext(ctx, u.String(), http.Header{"Authorization": {"Bearer " + token}})
 	if err != nil {
 		if res != nil {

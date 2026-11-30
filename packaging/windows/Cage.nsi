@@ -28,12 +28,12 @@ ManifestSupportedOS all
   !error "OUTPUT_FILE is required"
 !endif
 
-!define APP_ID "io.github.lee-xeo.claude-cage"
-!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\ClaudeCage"
+!define APP_ID "io.github.lee-xeo.claude-cage.hardened"
+!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\ClaudeCageHardened"
 !define WEBVIEW2_APP_ID "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 Name "Cage ${VERSION}"
 OutFile "${OUTPUT_FILE}"
-InstallDir "$LOCALAPPDATA\Programs\Cage"
+InstallDir "$LOCALAPPDATA\Programs\CageHardened"
 InstallDirRegKey HKCU "${UNINSTALL_KEY}" "InstallLocation"
 VIProductVersion "${VERSION_NUMERIC}"
 VIAddVersionKey /LANG=1033 "ProductName" "Cage"
@@ -220,10 +220,10 @@ Function LoadShortcutOptions
   ${If} $0 != ""
     StrCpy $DesktopShortcut 0
     StrCpy $StartMenuShortcuts 0
-    ${If} ${FileExists} "$DESKTOP\Cage.lnk"
+    ${If} ${FileExists} "$DESKTOP\Cage Hardened.lnk"
       StrCpy $DesktopShortcut 1
     ${EndIf}
-    ${If} ${FileExists} "$SMPROGRAMS\Cage\Cage.lnk"
+    ${If} ${FileExists} "$SMPROGRAMS\Cage Hardened\Cage.lnk"
       StrCpy $StartMenuShortcuts 1
     ${EndIf}
   ${EndIf}
@@ -653,7 +653,7 @@ Section "Cage" Main
     ${EndIf}
   ${EndIf}
   !insertmacro InstallPhase "registering_installation"
-  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "Cage"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "Cage Hardened"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "Cage contributors"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
@@ -664,18 +664,18 @@ Section "Cage" Main
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
   SetOutPath "$INSTDIR"
   ${If} $DesktopShortcut == 1
-    CreateShortcut "$DESKTOP\Cage.lnk" "$INSTDIR\Cage.exe"
+    CreateShortcut "$DESKTOP\Cage Hardened.lnk" "$INSTDIR\Cage.exe"
   ${Else}
-    Delete "$DESKTOP\Cage.lnk"
+    Delete "$DESKTOP\Cage Hardened.lnk"
   ${EndIf}
   ${If} $StartMenuShortcuts == 1
-    CreateDirectory "$SMPROGRAMS\Cage"
-    CreateShortcut "$SMPROGRAMS\Cage\Cage.lnk" "$INSTDIR\Cage.exe"
-    CreateShortcut "$SMPROGRAMS\Cage\Uninstall Cage.lnk" "$INSTDIR\Uninstall.exe"
+    CreateDirectory "$SMPROGRAMS\Cage Hardened"
+    CreateShortcut "$SMPROGRAMS\Cage Hardened\Cage.lnk" "$INSTDIR\Cage.exe"
+    CreateShortcut "$SMPROGRAMS\Cage Hardened\Uninstall Cage.lnk" "$INSTDIR\Uninstall.exe"
   ${Else}
-    Delete "$SMPROGRAMS\Cage\Cage.lnk"
-    Delete "$SMPROGRAMS\Cage\Uninstall Cage.lnk"
-    RMDir "$SMPROGRAMS\Cage"
+    Delete "$SMPROGRAMS\Cage Hardened\Cage.lnk"
+    Delete "$SMPROGRAMS\Cage Hardened\Uninstall Cage.lnk"
+    RMDir "$SMPROGRAMS\Cage Hardened"
   ${EndIf}
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "DesktopShortcut" $DesktopShortcut
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "StartMenuShortcuts" $StartMenuShortcuts
@@ -759,10 +759,10 @@ Section "Uninstall"
   nsExec::ExecToLog /TIMEOUT=20000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\terminal-path.ps1" -InstallLocation "$INSTDIR" -Action Unregister'
   Pop $0
   SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=3000
-  Delete "$DESKTOP\Cage.lnk"
-  Delete "$SMPROGRAMS\Cage\Cage.lnk"
-  Delete "$SMPROGRAMS\Cage\Uninstall Cage.lnk"
-  RMDir "$SMPROGRAMS\Cage"
+  Delete "$DESKTOP\Cage Hardened.lnk"
+  Delete "$SMPROGRAMS\Cage Hardened\Cage.lnk"
+  Delete "$SMPROGRAMS\Cage Hardened\Uninstall Cage.lnk"
+  RMDir "$SMPROGRAMS\Cage Hardened"
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
   !insertmacro UninstallPhase "removing_install_directory"
   RMDir "$INSTDIR"

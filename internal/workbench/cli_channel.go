@@ -682,14 +682,30 @@ func (s *Server) terminalConversationAction(ctx context.Context, id string, inpu
 	return s.terminalConversationView(ctx, id)
 }
 
-func (s *Server) prepareTerminalConversation(workspace string, selection claudeSelection, existing string, autoHandoff *bool) (string, *mobileRecord, error) {
+func bindInteractiveAccount(record *mobileRecord, launcher string, selected claudeSelection, mode string, fresh bool, autoHandoff *bool, switchDefault string) ([]string, error) {
+	prefix, err := mobileLaunchArgs(launcher, selected)
+	if err != nil {
+		return nil, err
+	}
+	record.Terminal, record.Account, record.Launcher = true, selected, launcher
+	record.PermissionMode = terminalPermissionMode(launcher, mode, record.PermissionMode, fresh)
+	if record.SwitchPolicy == "" {
+		record.SwitchPolicy = switchDefault
+		if fresh && autoHandoff != nil {
+			record.SwitchPolicy = "wait"
+			if *autoHandoff {
+				record.SwitchPolicy = "allow"
+			}
+		}
+	}
+	return prefix, nil
+}
+
+func (s *Server) prepareTerminalConversation(workspace string, selection claudeSelection, existing string, autoHandoff *bool, launcher, mode string) (string, *mobileRecord, error) {
 	directories, err := s.projectAdditionalDirectories(workspace)
 	if err != nil {
 		return "", nil, err
 	}
-	s.mu.Lock()
-	launcher := claudeTerminalCommand(s.preferences)
-	s.mu.Unlock()
 	s.claudeAccounts.mu.Lock()
 	list, loadErr := s.loadClaudeAccounts()
 	s.claudeAccounts.mu.Unlock()
@@ -716,22 +732,12 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 	if selection.ID == "" && selection.Subject == "" {
 		selection.GuestID = ""
 	}
-	prefix, err := mobileLaunchArgs(launcher, selection)
+	prefix, err := bindInteractiveAccount(record, launcher, selection, mode, existing == "", autoHandoff, list.Scheduling.SwitchPolicy)
 	if err != nil {
 		return "", nil, err
 	}
-	record.Terminal, record.Account, record.Launcher = true, selection, launcher
-	if record.SwitchPolicy == "" {
-		record.SwitchPolicy = list.Scheduling.SwitchPolicy
-		if existing == "" && autoHandoff != nil {
-			record.SwitchPolicy = "wait"
-			if *autoHandoff {
-				record.SwitchPolicy = "allow"
-			}
-		}
-		if a := list.find(selection.ID); a != nil {
-			record.AccountLabel = a.Label
-		}
+	if a := list.find(selection.ID); a != nil {
+		record.AccountLabel = a.Label
 	}
 	record.TerminalID, record.TerminalRunning = "", true
 	record.Paused = false
@@ -740,6 +746,9 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 		record.Connection = record.Switch.ID
 	}
 	payload := map[string]any{"id": record.Connection, "session_id": record.CLIID, "prefix": prefix, "config": record.GuestConfig}
+	if record.PermissionMode != "" {
+		payload["permission_mode"] = record.PermissionMode
+	}
 	if s.codexWindow() != "" && !isClientMountPath(workspace) {
 		payload["codex_enabled"] = true
 	}

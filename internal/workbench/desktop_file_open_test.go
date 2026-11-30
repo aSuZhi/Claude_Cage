@@ -1,12 +1,10 @@
 package workbench
 
 import (
-	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"reflect"
 	"testing"
 )
 
@@ -38,25 +36,6 @@ func TestDesktopFilePathsStayInProjectGrants(t *testing.T) {
 	}
 	if _, err := resolveProjectFilePath(guestPath(filepath.Join(link, "secret.txt")), []string{project}); err == nil {
 		t.Fatal("host-side symlink escaped project")
-	}
-}
-
-func TestDesktopFileOpenCommandsPreservePaths(t *testing.T) {
-	path := "/tmp/项目/Word #+%; $(touch unsafe).docx"
-	for _, tc := range []struct {
-		platform  string
-		directory bool
-		want      []string
-	}{
-		{"darwin", false, []string{"/usr/bin/open", "--", path}},
-		{"windows", false, []string{"rundll32.exe", "url.dll,FileProtocolHandler", path}},
-		{"windows", true, []string{"explorer.exe", path}},
-		{"linux", false, []string{"gio", "open", path}},
-	} {
-		got := hostOpenCommand(context.Background(), tc.platform, path, tc.directory).Args
-		if !reflect.DeepEqual(got, tc.want) {
-			t.Fatalf("%s: %#v", tc.platform, got)
-		}
 	}
 }
 

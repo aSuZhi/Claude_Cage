@@ -26,7 +26,6 @@ function hasNewPairing(baseline, list) {
 
 export function MobilePairSettings({ relay, savedRelay, onChange, onConfirm }) {
   const tr = useTranslation();
-  const [custom, setCustom] = useState(Boolean(relay));
   const [token, setToken] = useState("");
   const [code, setCode] = useState(null);
   const [devices, setDevices] = useState([]);
@@ -89,7 +88,7 @@ export function MobilePairSettings({ relay, savedRelay, onChange, onConfirm }) {
     try {
       const invitation = await api("/mobile-pair", {
         relay: savedRelay,
-        admin: custom ? token : "",
+        admin: token,
       });
       const authoritative = Array.isArray(invitation?.devices)
         ? invitation.devices
@@ -168,6 +167,7 @@ export function MobilePairSettings({ relay, savedRelay, onChange, onConfirm }) {
                     <span>{tr("型号待获取，请更新手机端 Cage 后重新连接。")}</span>
                   )}
                 </div>
+                {item.relay_paused && <small>{tr("请先保存自建 HTTPS 中继地址。公网中继必须通过代理连接。")}</small>}
                 <button type="button" disabled={busy} onClick={() => remove(item)}>
                   {tr("移除")}
                 </button>
@@ -214,7 +214,7 @@ export function MobilePairSettings({ relay, savedRelay, onChange, onConfirm }) {
             <button
               type="button"
               className="primary"
-              disabled={!loaded || busy || relay !== savedRelay || (custom && !relay)}
+              disabled={!loaded || busy || relay !== savedRelay || !relay}
               onClick={generate}
             >
               <QrCode size={18} />
@@ -255,65 +255,35 @@ export function MobilePairSettings({ relay, savedRelay, onChange, onConfirm }) {
           <div>
             <h4>{tr("中继服务")}</h4>
             <p className="field-help">
-              {tr("通过中继连接手机与电脑，可使用官方或自建服务。")}
+              {tr("请先保存自建 HTTPS 中继地址。公网中继必须通过代理连接。")}
             </p>
             <p className="field-help">
               {tr("生成配对码时，电脑会经本机网络连接所选中继；中继能看到连接地址、时间和流量大小，电脑与手机之间的内容经过加密。")}
             </p>
           </div>
-          <div
-            className="remote-relay-options"
-            role="group"
-            aria-label={tr("中继服务")}
-          >
-            <button
-              type="button"
-              aria-pressed={!custom}
-              onClick={() => {
-                setCustom(false);
-                setToken("");
-                onChange("");
-                pairBaseline.current = null;
-                setCode(null);
-              }}
-            >
-              {tr("Cage 官方中继")}
-            </button>
-            <button
-              type="button"
-              aria-pressed={custom}
-              onClick={() => setCustom(true)}
-            >
-              {tr("自建中继")}
-            </button>
-          </div>
         </div>
-        {custom && (
-          <>
-            <label>
-              {tr("自建中继地址")}
-              <input
-                value={relay}
-                placeholder="https://relay.example.com"
-                onChange={(e) => {
-                  onChange(e.target.value);
-                  setToken("");
-                  pairBaseline.current = null;
-                  setCode(null);
-                }}
-              />
-            </label>
-            <label>
-              {tr("管理令牌（可选）")}
-              <input
-                type="password"
-                autoComplete="off"
-                value={token}
-                onChange={(e) => setToken(e.target.value)}
-              />
-            </label>
-          </>
-        )}
+        <label>
+          {tr("自建中继地址")}
+          <input
+            value={relay}
+            placeholder="https://relay.example.com"
+            onChange={(e) => {
+              onChange(e.target.value);
+              setToken("");
+              pairBaseline.current = null;
+              setCode(null);
+            }}
+          />
+        </label>
+        <label>
+          {tr("管理令牌（可选）")}
+          <input
+            type="password"
+            autoComplete="off"
+            value={token}
+            onChange={(e) => setToken(e.target.value)}
+          />
+        </label>
         {relay !== savedRelay && (
           <small>{tr("保存设置后，可使用新中继生成配对码。")}</small>
         )}

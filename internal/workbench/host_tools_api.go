@@ -1,9 +1,7 @@
 package workbench
 
 import (
-	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -11,12 +9,9 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
-	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
 	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
-	"github.com/Lee-xeo/Claude-Cage/internal/hostproxy"
 	"github.com/Lee-xeo/Claude-Cage/internal/version"
 )
 
@@ -31,7 +26,7 @@ type hostPluginView struct {
 	// Categories are the plugin's market sections this application knows.
 	Categories []string `json:"categories,omitempty"`
 	// Kind is host or guest: where the plugin's programs run.
-	Kind        string               `json:"kind,omitempty"`
+	Kind          string               `json:"kind,omitempty"`
 	Contributes   *hostContributesView `json:"contributes,omitempty"`
 	BuiltIn       bool                 `json:"built_in,omitempty"`
 	Default       bool                 `json:"default,omitempty"`
@@ -150,10 +145,10 @@ func hostPluginUnavailable(reason string) string {
 
 type hostToolsView struct {
 	// Available is false where the tools cannot run at all.
-	Available bool `json:"available"`
-	Enabled   bool `json:"enabled"`
-	Running   bool `json:"running"`
-	Headless  bool `json:"headless,omitempty"`
+	Available bool   `json:"available"`
+	Enabled   bool   `json:"enabled"`
+	Running   bool   `json:"running"`
+	Headless  bool   `json:"headless,omitempty"`
 	Platform  string `json:"platform,omitempty"`
 	// Directory is where the user puts plugin folders.
 	Directory    string                 `json:"directory"`
@@ -245,6 +240,11 @@ func (s *Server) hostToolsView() hostToolsView {
 			Permissions: manifest.Permissions, Kind: manifest.Kind, Contributes: hostContributes(manifest.Contributes),
 			Default: isDefault, DefaultUpdate: defaultPluginUpdateVersion(manifest.Name, manifest.Version),
 			Supported: manifest.Supported() && unavailable == "", Icon: manifest.Icon != "", Enabled: !slices.Contains(off, entry.Name())}
+		if manifest.Kind == hostbridge.KindHost && manifest.Name != workspaceControlPlugin {
+			plugin.Supported = false
+			plugin.Enabled = false
+			plugin.Problem = hostbridge.ErrHostPluginDisabled.Error()
+		}
 		if manifest.Name == entry.Name() {
 			installedNames = append(installedNames, manifest.Name)
 			plugin.Settings = pluginSettingsView(manifest, settings[manifest.Name])
@@ -315,6 +315,18 @@ func (s *Server) setHostPluginOn(name string, on bool) error {
 		}
 		if info, err := os.Lstat(filepath.Join(s.hostPluginDir(), name)); err != nil || !info.IsDir() {
 			return errors.New("没有找到这个插件")
+		}
+		if on {
+			dir := filepath.Join(s.hostPluginDir(), name)
+			manifest, err := hostbridge.LoadManifest(dir)
+			if err != nil {
+				return err
+			}
+			if manifest.Kind == hostbridge.KindHost {
+				if err := hostbridge.CheckBundledHostPlugin(manifest, dir); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return s.recordHostPluginOn(name, on)
@@ -412,8 +424,8 @@ func (s *Server) getHostTools(w http.ResponseWriter, r *http.Request) {
 // Only this computer's own window may: the tools act on this computer.
 func (s *Server) setHostTools(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Enabled *bool  `json:"enabled"`
-		Reload  bool   `json:"reload"`
+		Enabled        *bool  `json:"enabled"`
+		Reload         bool   `json:"reload"`
 		Install        string `json:"install"`
 		RestoreDefault string `json:"restore_default"`
 		Remove         string `json:"remove"`
@@ -459,6 +471,10 @@ func (s *Server) setHostTools(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "服务正在关闭", http.StatusServiceUnavailable)
 		return
 	}
+	if body.Install != "" {
+		http.Error(w, hostbridge.ErrMarketDisabled.Error(), http.StatusForbidden)
+		return
+	}
 	if body.Enabled != nil && *body.Enabled != previous.HostTools {
 		next := previous
 		next.HostTools = *body.Enabled
@@ -488,15 +504,6 @@ func (s *Server) setHostTools(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if body.Install != "" {
-		if err := s.installFromMarket(r.Context(), body.Install, body.Replace); err != nil {
-			if ready || !s.hostToolsView().Enabled {
-				s.ensureHostTools()
-			}
-			requestError(w, errors.New("插件安装失败："+err.Error()))
-			return
-		}
-	}
 	if body.RestoreDefault != "" {
 		if err := s.bundledPlugins().restore(body.RestoreDefault, body.Replace); err != nil {
 			if ready || !s.hostToolsView().Enabled {
@@ -523,7 +530,7 @@ func (s *Server) setHostTools(w http.ResponseWriter, r *http.Request) {
 		s.bundledPlugins().markDismissed(body.Remove, true)
 	}
 	// New settings reach a program only when it starts again.
-	if body.Reload || body.Install != "" || body.RestoreDefault != "" || body.Plugin != "" && (body.On != nil || body.Settings != nil) {
+	if body.Reload || body.RestoreDefault != "" || body.Plugin != "" && (body.On != nil || body.Settings != nil) {
 		s.closeHostTools()
 	}
 	if ready || !s.hostToolsView().Enabled {
@@ -532,101 +539,23 @@ func (s *Server) setHostTools(w http.ResponseWriter, r *http.Request) {
 	jsonReply(w, s.hostToolsView())
 }
 
-// hostMarketCache keeps the community list between requests.
-type hostMarketCache struct {
-	mu      sync.Mutex
-	entries []hostbridge.MarketEntry
-	fetched time.Time
-	err     error
-}
-
-const hostMarketMaxAge = 5 * time.Minute
-
-// hostMarketClient reaches the list the way the user's own browser would.
-func hostMarketClient() *http.Client {
-	return &http.Client{Transport: hostproxy.NewTransport(), Timeout: 2 * time.Minute}
-}
-
-// hostMarketEntries reads the community list, at most once per max age
-// unless refresh is set. A failed read keeps the last good list.
-func (s *Server) hostMarketEntries(ctx context.Context, refresh bool) ([]hostbridge.MarketEntry, time.Time, error) {
-	cache := &s.hostMarket
-	cache.mu.Lock()
-	defer cache.mu.Unlock()
-	if !refresh && !cache.fetched.IsZero() && time.Since(cache.fetched) < hostMarketMaxAge {
-		return cache.entries, cache.fetched, cache.err
-	}
-	fetch, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	entries, err := hostbridge.CommunityMarket.Fetch(fetch, hostMarketClient())
-	cache.err = err
-	if err == nil {
-		cache.entries, cache.fetched = entries, time.Now()
-	} else if cache.fetched.IsZero() {
-		// Do not ask again on every poll while the list cannot be reached.
-		return nil, time.Time{}, err
-	}
-	return cache.entries, cache.fetched, cache.err
-}
-
-type hostMarketEntryView struct {
-	Name        string                              `json:"name"`
-	DisplayName string                              `json:"display_name,omitempty"`
-	Version     string                              `json:"version"`
-	Description string                              `json:"description,omitempty"`
-	Author      *hostbridge.MarketAuthor            `json:"author,omitempty"`
-	I18n        map[string]hostbridge.LocalizedText `json:"i18n,omitempty"`
-	Permissions []string                            `json:"permissions"`
-	Categories  []string                 `json:"categories,omitempty"`
-	Kind        string                   `json:"kind,omitempty"`
-	Contributes *hostContributesView     `json:"contributes,omitempty"`
-	// Problem is why the plugin cannot be used with this application.
-	Problem   string `json:"problem,omitempty"`
-	Supported bool   `json:"supported"`
-	Bytes     int64  `json:"bytes"`
-	// InstalledVersion is empty when the plugin is not installed.
-	InstalledVersion string `json:"installed_version"`
-	Update           bool   `json:"update"`
-	// Icon says the list has a picture for the plugin.
-	Icon bool `json:"icon,omitempty"`
-	// Runtime names the runtime program the plugin uses, if the list says.
-	Runtime string `json:"runtime,omitempty"`
-	// Platforms lists the host operating systems the plugin supports.
-	Platforms []string `json:"platforms,omitempty"`
-	// Source is the open-source project the plugin is built on.
-	Source *hostbridge.Source `json:"source,omitempty"`
-}
-
 const (
 	hostPluginIconPath = "/api/host-tools/icon"
 	hostPluginIconCSP  = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
 )
 
-// hostPluginIcon serves a plugin's picture: of the installed plugin, or with
-// market=1 the one the community list names. Pictures come from plugin
-// authors, so they are served as pictures only, with nothing able to run.
+// hostPluginIcon serves only pictures from installed plugin directories.
 func (s *Server) hostPluginIcon(w http.ResponseWriter, r *http.Request) {
 	name := r.URL.Query().Get("name")
 	if name == "" || name != filepath.Base(name) || strings.HasPrefix(name, ".") {
 		http.NotFound(w, r)
 		return
 	}
-	var data []byte
-	var kind string
-	var err error
 	if r.URL.Query().Get("market") == "1" {
-		entries, _, _ := s.hostMarketEntries(r.Context(), false)
-		index := slices.IndexFunc(entries, func(entry hostbridge.MarketEntry) bool { return entry.Name == name })
-		if index < 0 {
-			http.NotFound(w, r)
-			return
-		}
-		fetch, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-		defer cancel()
-		data, kind, err = hostbridge.CommunityMarket.FetchIcon(fetch, hostMarketClient(), entries[index])
-	} else {
-		data, kind, err = hostbridge.ReadIcon(filepath.Join(s.hostPluginDir(), name))
+		http.NotFound(w, r)
+		return
 	}
+	data, kind, err := hostbridge.ReadIcon(filepath.Join(s.hostPluginDir(), name))
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -638,81 +567,6 @@ func (s *Server) hostPluginIcon(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
-func (s *Server) getHostMarket(w http.ResponseWriter, r *http.Request) {
-	entries, fetched, err := s.hostMarketEntries(r.Context(), r.URL.Query().Get("refresh") == "1")
-	view := struct {
-		Source  string `json:"source"`
-		Fetched string `json:"fetched"`
-		Error   string `json:"error,omitempty"`
-		// Categories are the market's sections, in the order to show them.
-		Categories []string              `json:"categories"`
-		Entries    []hostMarketEntryView `json:"entries"`
-	}{Source: "https://github.com/Lee-xeo/cage-plugins", Categories: hostbridge.KnownCategories, Entries: []hostMarketEntryView{}}
-	if !fetched.IsZero() {
-		view.Fetched = fetched.UTC().Format(time.RFC3339)
-	}
-	if err != nil {
-		diagnostics.Log("warn", "host-tools", fmt.Sprintf("market error=%v", err))
-		view.Error = "暂时无法读取插件市场，请检查主机网络或代理后重试"
-	}
-	for _, entry := range entries {
-		unavailable := hostbridge.Manifest{Kind: entry.Kind, Engines: entry.Engines, Contributes: entry.Contributes}.Unavailable(version.Version, true)
-		platforms := entry.AllPlatforms
-		if len(platforms) == 0 {
-			platforms = []string{"darwin", "windows", "linux"}
-		}
-		item := hostMarketEntryView{Name: entry.Name, DisplayName: entry.DisplayName, Version: entry.Version, Description: entry.Description, Author: entry.Author, I18n: entry.I18n,
-			Permissions: entry.Permissions, Categories: hostbridge.ShownCategories(entry.Categories), Kind: entry.Kind, Contributes: hostContributes(entry.Contributes), Problem: hostPluginUnavailable(unavailable),
-			Supported: entry.Supported() && unavailable == "", Bytes: entry.Bytes, Icon: entry.Icon != "",
-			Runtime: entry.Runtime, Platforms: platforms, Source: entry.Source}
-		if manifest, err := hostbridge.LoadManifest(filepath.Join(s.hostPluginDir(), entry.Name)); err == nil {
-			item.InstalledVersion = manifest.Version
-			item.Update = manifest.Version != entry.Version
-		} else if _, statErr := os.Lstat(filepath.Join(s.hostPluginDir(), entry.Name)); statErr == nil {
-			// A folder of that name that is not a usable plugin.
-			item.InstalledVersion, item.Update = "?", true
-		}
-		view.Entries = append(view.Entries, item)
-	}
-	if err == nil && len(entries) > 0 {
-		s.refreshGuestMarketCatalogAsync()
-	}
-	jsonReply(w, view)
-}
-
-// installFromMarket installs the named plugin from the community list. With
-// replace, a version already installed is set aside first and put back if the
-// new one cannot be installed.
-func (s *Server) installFromMarket(ctx context.Context, name string, replace bool) error {
-	entries, _, err := s.hostMarketEntries(ctx, false)
-	if err != nil && len(entries) == 0 {
-		return err
-	}
-	index := slices.IndexFunc(entries, func(entry hostbridge.MarketEntry) bool { return entry.Name == name })
-	if index < 0 {
-		return errors.New("插件市场里没有这个插件")
-	}
-	if !entries[index].Supported() {
-		return errors.New("这个插件不支持此系统")
-	}
-	if !entries[index].EngineSatisfied(version.Version) {
-		return errors.New("需要更新 Cage 才能安装这个插件")
-	}
-	aside := ""
-	if _, statErr := os.Lstat(filepath.Join(s.hostPluginDir(), name)); statErr == nil {
-		if !replace {
-			return errors.New("这个插件已经安装")
-		}
-		// Stop the plugin's program before its folder moves.
-		s.closeHostTools()
-		if aside, err = s.setAsideHostPlugin(name); err != nil {
-			return err
-		}
-	}
-	if err = hostbridge.CommunityMarket.Install(ctx, hostMarketClient(), entries[index], s.hostPluginDir()); err != nil && aside != "" {
-		if restore := os.Rename(aside, filepath.Join(s.hostPluginDir(), name)); restore != nil {
-			return errors.Join(err, restore)
-		}
-	}
-	return err
+func (s *Server) getHostMarket(w http.ResponseWriter, _ *http.Request) {
+	jsonReply(w, map[string]any{"disabled": true, "error": hostbridge.ErrMarketDisabled.Error(), "entries": []any{}, "categories": []string{}})
 }

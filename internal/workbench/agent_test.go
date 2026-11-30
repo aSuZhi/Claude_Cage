@@ -539,3 +539,15 @@ func TestAgentAuthenticationFailureOpensDesktop(t *testing.T) {
 		t.Fatalf("rejected session points at a controller restart: %+v", e)
 	}
 }
+
+func TestAgentCannotPatchClaudeExecutionPolicy(t *testing.T) {
+	current := map[string]json.RawMessage{"claude_permission_mode": json.RawMessage(`"default"`)}
+	for _, key := range []string{"claude_permission_mode", "CLAUDE_PERMISSION_MODE", "claude_terminal_command", "mobile_relay"} {
+		if err := mergeAgentSettings(current, map[string]json.RawMessage{key: json.RawMessage(`"bypassPermissions"`)}); err == nil {
+			t.Fatalf("accepted %s", key)
+		}
+	}
+	if string(current["claude_permission_mode"]) != `"default"` {
+		t.Fatal("existing permission changed")
+	}
+}

@@ -105,7 +105,7 @@ try {
     .waitFor();
   await page
     .getByRole("dialog", { name: "下载文件" })
-    .getByRole("button", { name: "打开文件", exact: true })
+    .getByRole("button", { name: "在文件夹中显示", exact: true })
     .click();
   await page
     .getByRole("button", { name: "在文件夹中显示", exact: true })
@@ -146,7 +146,7 @@ try {
     .waitFor();
   await page
     .getByRole("dialog", { name: "下载文件" })
-    .getByRole("button", { name: "打开文件", exact: true })
+    .getByRole("button", { name: "在文件夹中显示", exact: true })
     .click();
   await poll(
     () =>

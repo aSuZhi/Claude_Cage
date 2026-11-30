@@ -58,7 +58,6 @@ internal sealed class MainWindow : Form
         var trayMenu = new TrayMenu();
         AddTrayItem("打开 Cage", TrayIconKind.Open, (_, _) => RestoreWindow());
         AddTrayItem("重新加载界面", TrayIconKind.CheckUpdates, async (_, _) => await ReloadWorkbench());
-        AddTrayItem("检查应用更新…", TrayIconKind.CheckUpdates, (_, _) => updater!.Handle("check"));
         AddTrayItem("关于 Cage", TrayIconKind.About, (_, _) => MessageBox.Show(this,
             $"Cage {AppUpdater.Version}\n" + InterfaceLanguage.Text("本机隔离编码工作区"),
             InterfaceLanguage.Text("关于 Cage")));
@@ -568,8 +567,10 @@ internal sealed class MainWindow : Form
                 case "clipboardRead": result = Clipboard.ContainsText() ? Clipboard.GetText() : ""; break;
                 case "clipboardRevision": result = SharedClipboard.Revision; break;
                 case "clipboardSyncCancel": SharedClipboard.Cancel(); result = true; break;
-                case "clipboardSyncRead": result = await SharedClipboard.Read(request, lifetime.Token); break;
-                case "clipboardSyncWrite": result = await SharedClipboard.Write(request, lifetime.Token); break;
+                case "clipboardSyncRead": case "clipboardSyncWrite": throw new InvalidDataException("剪贴板仅支持手动复制或粘贴");
+                case "clipboardCopyContent":
+                    if (request.TryGetProperty("files", out _)) throw new InvalidDataException("复制仅支持文字或图片");
+                    result = await SharedClipboard.Write(request, lifetime.Token); break;
                 case "clipboardSyncRelease": result = await SharedClipboard.Release(request, lifetime.Token); break;
                 case "desktopFileAction":
                 {
@@ -777,7 +778,7 @@ internal sealed class MainWindow : Form
           window.cageNativeIMEAvailable = true;
           const pending = new Map();
           const fileActions = new Set([
-            'uploadHostFiles', 'chooseUploadFiles', 'clipboardSyncRead', 'clipboardSyncWrite',
+            'uploadHostFiles', 'chooseUploadFiles', 'clipboardCopyContent',
             'saveBrowserDownload', 'browserDownloadAction', 'desktopFileAction', 'exportDiagnostics',
             'importTheme', 'exportTheme', 'saveRecoveryKey', 'shareLocalProject', 'chooseFolder', 'chooseGuestMedia',
           ]);

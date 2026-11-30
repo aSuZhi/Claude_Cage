@@ -81,7 +81,6 @@ public final class MainActivity extends Activity {
     private EditText relayField, pinField;
     private TextView localPin, status, inviteStatus;
     private CheckBox verified;
-    private Switch customRelay;
     private Button connect, forgetHost;
     private boolean busy;
     private int generation;
@@ -101,10 +100,16 @@ public final class MainActivity extends Activity {
     }
 
     private void rememberRelay(String relay) {
-        trust.edit().putString("preferred-relay", relay).apply();
+        if (!relay.equals(preferredRelay())) {
+            generation++;
+            for (ConnectedDevice connection : new java.util.ArrayList<>(connections.values())) {
+                if (!connection.hostKey.startsWith(relay + "\n")) disconnectDevice(connection);
+            }
+        }
+        trust.edit().putString("approved-https-relay", relay).apply();
     }
     private String preferredRelay() {
-        return trust.getString("preferred-relay", trust.getString("relay", Cagemobile.defaultRelay()));
+        return trust.getString("approved-https-relay", "");
     }
     private static String deviceModel() {
         String model = Build.MODEL.trim();
@@ -113,13 +118,10 @@ public final class MainActivity extends Activity {
         return Character.toUpperCase(brand.charAt(0)) + brand.substring(1) + " " + model;
     }
     private String selectedRelay() throws Exception {
-        return customRelay.isChecked() ? Invitation.relay(relayField.getText().toString()) : Cagemobile.defaultRelay();
+        return Invitation.relay(relayField.getText().toString());
     }
     private void displayRelay(String value) {
-        boolean custom = !Cagemobile.defaultRelay().equals(value);
-        customRelay.setChecked(custom);
-        relayField.setText(custom ? value : "");
-        relayField.setVisibility(custom ? View.VISIBLE : View.GONE);
+        relayField.setText(value);
     }
     private void pairScan(String code) {
         if (busy) return;
@@ -132,7 +134,6 @@ public final class MainActivity extends Activity {
             try {
                 Invitation.Saved saved = new Invitation.Saved(new JSONObject(Cagemobile.pair(code, relay, device)));
                 credentials.save(saved.relay, saved.pin, saved.lookup);
-                rememberRelay(saved.relay);
                 runOnUiThread(() -> {
                     if (generation != attempt) return;
                     invitation = null;
@@ -154,6 +155,18 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        Cagemobile.setRelaySystemProxy(address -> {
+            java.net.ProxySelector selector = java.net.ProxySelector.getDefault();
+            if (selector == null) return "";
+            for (java.net.Proxy proxy : selector.select(new java.net.URI(address))) {
+                if (proxy.type() == java.net.Proxy.Type.DIRECT) return "";
+                if (!(proxy.address() instanceof java.net.InetSocketAddress)) continue;
+                java.net.InetSocketAddress endpoint = (java.net.InetSocketAddress) proxy.address();
+                String scheme = proxy.type() == java.net.Proxy.Type.SOCKS ? "socks5" : "http";
+                return new java.net.URI(scheme, null, endpoint.getHostString(), endpoint.getPort(), null, null, null).toASCIIString();
+            }
+            return "";
+        });
         trust = getSharedPreferences("verified-host", MODE_PRIVATE);
         appearance = getSharedPreferences("appearance", MODE_PRIVATE);
         palette = MobileTheme.apply(this, themeMode());
@@ -501,17 +514,9 @@ public final class MainActivity extends Activity {
         boolean host = next == Page.HOST;
         settingsPage(next, host ? getString(R.string.host_fingerprint) : getString(R.string.relay_settings), () -> showSettings(false));
         verified = new CheckBox(this);
-        customRelay = new Switch(this);
-        customRelay.setText(getString(R.string.use_custom_relay));
-        form.addView(customRelay, -1, dp(48));
         relayField = field(getString(R.string.custom_relay_address), "");
-        customRelay.setOnCheckedChangeListener((view, enabled) -> {
-            relayField.setVisibility(enabled ? View.VISIBLE : View.GONE);
-            verified.setChecked(false);
-        });
         displayRelay(imported != null && host ? imported.relay : preferredRelay());
         if (!host) {
-            label(getString(R.string.custom_relay_disabled), 14);
             button(form, getString(R.string.save_relay), true, v -> {
                 try { rememberRelay(selectedRelay()); status.setText(getString(R.string.relay_saved)); }
                 catch (Exception e) { status.setText(getString(R.string.invalid_https_address)); }
@@ -567,8 +572,9 @@ public final class MainActivity extends Activity {
         setConnecting(true);
         worker.execute(() -> {
             try {
-                credentials.save(relay, pin, record == null ? null : record.lookup);rememberRelay(relay);
+                credentials.save(relay, pin, record == null ? null : record.lookup);
                 runOnUiThread(() -> { if (generation == attempt) {
+                    rememberRelay(relay);
                     imported = null; verified.setChecked(false); setConnecting(false); forgetHost.setVisibility(View.VISIBLE);
                     connect.setText(credentials.saved() && invitation == null ? getString(R.string.reconnect) : getString(R.string.connect_workspace));
                     if (credentials.saved() && invitation == null) inviteStatus.setText(getString(R.string.host_already_saved));
@@ -645,7 +651,8 @@ public final class MainActivity extends Activity {
         openArchivedAfterConnect = archivedEntry;
         final String relay, pin;
         try {
-            relay = page == Page.HOST ? selectedRelay() : trust.getString("relay", preferredRelay());
+            relay = Invitation.relay(preferredRelay());
+            if (page == Page.HOST && !relay.equals(selectedRelay())) throw new IllegalArgumentException();
             pin = Invitation.pin(page == Page.HOST ? pinField.getText().toString() : trust.getString("pin", ""));
         } catch (Exception e) { status.setText(getString(R.string.save_fingerprint_in_settings)); return; }
         if ((page == Page.HOST && imported != null) || !credentials.matches(relay,pin)) { status.setText(getString(R.string.verify_and_save_host)); return; }

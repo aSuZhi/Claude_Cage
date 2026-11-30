@@ -231,70 +231,12 @@ func neutralCatalogI18n(raw map[string]hostbridge.LocalizedText) map[string]host
 	return clean
 }
 
-// guestMarketCatalogJSON builds a sanitized, neutral snapshot of available
-// market plugins and installed plugins so cage-plugin's search_plugins tool
-// can check the market before scaffolding a new plugin, without exposing
-// product or environment identifiers inside the workspace environment.
-func (s *Server) guestMarketCatalogJSON(ctx context.Context) []byte {
-	s.hostMarket.mu.Lock()
-	entries := append([]hostbridge.MarketEntry(nil), s.hostMarket.entries...)
-	fetched := s.hostMarket.fetched
-	s.hostMarket.mu.Unlock()
-	if len(entries) == 0 && ctx != nil {
-		fetchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		if fresh, ts, err := s.hostMarketEntries(fetchCtx, false); err == nil && len(fresh) > 0 {
-			entries, fetched = fresh, ts
-		}
-		cancel()
-	}
-
-	installed := map[string]hostPluginView{}
-	for _, p := range s.hostToolsView().Plugins {
-		if p.BuiltIn {
-			continue
-		}
-		installed[p.Name] = p
-	}
-
-	byName := map[string]guestMarketCatalogEntry{}
-	for _, entry := range entries {
-		if entry.Name == cagePluginName || entry.Name == workspaceControlPlugin {
-			continue
-		}
-		if _, found := hostbridge.CheckWording(&mcp.Tool{Name: entry.Name}); found {
-			continue
-		}
-		target := hostbridge.DraftTargetWorkspace
-		if entry.Kind != hostbridge.KindGuest {
-			target = hostbridge.DraftTargetLocal
-		}
-		hasView := entry.Contributes != nil && len(entry.Contributes.Views) > 0
-		hasMCP := entry.Contributes == nil || len(entry.Contributes.MCPServers) > 0
-		perms := entry.Permissions
-		if perms == nil {
-			perms = []string{}
-		}
-		item := guestMarketCatalogEntry{
-			Name:        entry.Name,
-			DisplayName: neutralCatalogText(entry.DisplayName),
-			Version:     entry.Version,
-			Description: neutralCatalogText(entry.Description),
-			I18n:        neutralCatalogI18n(entry.I18n),
-			Categories:  hostbridge.ShownCategories(entry.Categories),
-			Permissions: perms,
-			Target:      target,
-			Supported:   entry.Supported(),
-			HasView:     hasView,
-			HasMCP:      hasMCP,
-		}
-		if inst, ok := installed[entry.Name]; ok {
-			item.Installed = true
-			item.InstalledVersion = inst.Version
-		}
-		byName[entry.Name] = item
-	}
-	for name, inst := range installed {
-		if _, seen := byName[name]; seen || name == cagePluginName || name == workspaceControlPlugin {
+// guestMarketCatalogJSON lists installed plugins without contacting a registry.
+func (s *Server) guestMarketCatalogJSON() []byte {
+	list := []guestMarketCatalogEntry{}
+	for _, inst := range s.hostToolsView().Plugins {
+		name := inst.Name
+		if inst.BuiltIn || name == cagePluginName || name == workspaceControlPlugin {
 			continue
 		}
 		if _, found := hostbridge.CheckWording(&mcp.Tool{Name: name}); found {
@@ -310,7 +252,7 @@ func (s *Server) guestMarketCatalogJSON(ctx context.Context) []byte {
 		if perms == nil {
 			perms = []string{}
 		}
-		byName[name] = guestMarketCatalogEntry{
+		list = append(list, guestMarketCatalogEntry{
 			Name:             name,
 			DisplayName:      neutralCatalogText(inst.DisplayName),
 			Version:          inst.Version,
@@ -324,51 +266,15 @@ func (s *Server) guestMarketCatalogJSON(ctx context.Context) []byte {
 			Supported:        inst.Supported,
 			HasView:          hasView,
 			HasMCP:           hasMCP,
-		}
-	}
-
-	list := make([]guestMarketCatalogEntry, 0, len(byName))
-	for _, item := range byName {
-		list = append(list, item)
+		})
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
 
-	updatedAt := ""
-	if !fetched.IsZero() {
-		updatedAt = fetched.UTC().Format(time.RFC3339)
-	}
 	payload, _ := json.MarshalIndent(map[string]any{
-		"updated_at": updatedAt,
+		"updated_at": "",
 		"plugins":    list,
 	}, "", "  ")
 	return append(payload, '\n')
-}
-
-const guestWriteCatalogScript = `set -e
-dir="$HOME/$1"
-[ -d "$dir" ] || exit 0
-cat > "$dir/market-catalog.json.tmp"
-mv "$dir/market-catalog.json.tmp" "$dir/market-catalog.json"`
-
-func (s *Server) refreshGuestMarketCatalogAsync() {
-	s.mu.Lock()
-	ready, closing := s.ready, s.closing
-	s.mu.Unlock()
-	if !ready || closing || s.clientOnly {
-		return
-	}
-	if _, err := os.Lstat(filepath.Join(s.hostPluginDir(), cagePluginName)); err != nil {
-		return
-	}
-	go func() {
-		ctx, cancel := context.WithTimeout(s.lifetimeContext(), 10*time.Second)
-		defer cancel()
-		data := s.guestMarketCatalogJSON(ctx)
-		folder := guestPluginRoot + "/" + guestPluginFolder(cagePluginName)
-		cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", "sh -c "+shellQuote(guestWriteCatalogScript)+" sh "+shellQuote(folder))
-		cmd.Stdin = bytes.NewReader(data)
-		_ = cmd.Run()
-	}()
 }
 
 // guestPluginCommand copies the plugin's files into the environment, unless
@@ -388,7 +294,7 @@ func (s *Server) guestPluginCommand(ctx context.Context, manifest hostbridge.Man
 	}
 	var extra map[string][]byte
 	if manifest.Name == cagePluginName {
-		extra = map[string][]byte{"market-catalog.json": s.guestMarketCatalogJSON(ctx)}
+		extra = map[string][]byte{"market-catalog.json": s.guestMarketCatalogJSON()}
 	}
 	archive, digest, err := packPluginWithExtra(dir, extra)
 	if err != nil {

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/Lee-xeo/Claude-Cage/internal/testrelay"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1126,7 +1127,7 @@ func runSharedConversationBrowser(t *testing.T, s *Server, project string) {
 		t.Fatal(err)
 	}
 	defer service.Close()
-	relayServer := httptest.NewServer(service)
+	relayServer := testrelay.New(t, service)
 	defer relayServer.Close()
 	hostIdentity, _ := remotelink.NewIdentity()
 	phoneIdentity, _ := remotelink.NewIdentity()

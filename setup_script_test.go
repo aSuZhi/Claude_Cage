@@ -25,3 +25,10 @@ func runScript(t *testing.T, script string) {
 		t.Errorf("%v\n%s", err, out)
 	}
 }
+
+func TestClaudeDesktopKeyringAcceptsOnePrimary(t *testing.T) {
+	if _, err := exec.LookPath("gpg"); err != nil {
+		t.Skip("GnuPG unavailable")
+	}
+	runScript(t, "tests/claude-desktop-keyring.sh")
+}

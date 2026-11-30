@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -367,28 +368,7 @@ func TestRemoteClientPluginReverseBridgeEndToEnd(t *testing.T) {
 
 	localProfile := t.TempDir()
 	localPlugins := filepath.Join(localProfile, "plugins")
-	echoServer := `import json, sys
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    mid = msg.get("id")
-    method = msg.get("method")
-    if method == "initialize":
-        resp = {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}, "serverInfo": {"name": "echo", "version": "1"}}}
-    elif method == "notifications/initialized":
-        continue
-    elif method == "tools/list":
-        resp = {"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": "local_echo", "description": "Echo text on this machine", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}}]}}
-    elif method == "tools/call":
-        args = msg.get("params", {}).get("arguments") or {}
-        resp = {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "from-local:" + str(args.get("text", ""))}]}}
-    else:
-        resp = {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "not found"}}
-    sys.stdout.write(json.dumps(resp) + "\n")
-    sys.stdout.flush()
-`
+	echoServer := "# unapproved fixture"
 	writeRemoteTestPlugin(t, localPlugins, "local-echo", "1.0.0", hostbridge.KindHost, []string{}, []string{runtime.GOOS}, echoServer)
 
 	var seenDialog string
@@ -398,7 +378,16 @@ for line in sys.stdin:
 	})
 	defer mgr.close()
 
-	st, err := mgr.setShared(context.Background(), "local-echo", true)
+	if _, err := mgr.setShared(context.Background(), "local-echo", true); !errors.Is(err, hostbridge.ErrHostPluginDisabled) {
+		t.Fatalf("reverse bridge admitted an unreviewed host plugin: %v", err)
+	}
+	if seenDialog != "" {
+		t.Fatal("tool approval reached before process admission")
+	}
+	if _, err := hostbridge.InstallDefaultPlugin("use-cage", localPlugins); err != nil {
+		t.Fatal(err)
+	}
+	st, err := mgr.setShared(context.Background(), "use-cage", true)
 	if err != nil {
 		t.Fatalf("setShared(true) failed: %v", err)
 	}
@@ -430,7 +419,7 @@ for line in sys.stdin:
 			t.Fatal(err)
 		}
 		for _, tool := range listed.Tools {
-			if tool.Name == "local_echo" {
+			if tool.Name == "workspace_list_capabilities" {
 				found = true
 				break
 			}
@@ -445,7 +434,7 @@ for line in sys.stdin:
 	}
 
 	// Call the tool from remote Claude -> traverses tunnel -> approves & runs on local client -> returns result.
-	res, err := mcpSession.CallTool(ctx, &mcp.CallToolParams{Name: "local_echo", Arguments: map[string]any{"text": "hello-remote"}})
+	res, err := mcpSession.CallTool(ctx, &mcp.CallToolParams{Name: "workspace_list_capabilities", Arguments: map[string]any{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -453,15 +442,15 @@ for line in sys.stdin:
 		t.Fatalf("unexpected tool result: %+v", res)
 	}
 	text, ok := res.Content[0].(*mcp.TextContent)
-	if !ok || text.Text != "from-local:hello-remote" {
+	if !ok || !strings.Contains(text.Text, "preferences") {
 		t.Fatalf("unexpected text content: %+v", res.Content[0])
 	}
-	if !strings.Contains(seenDialog, "dev-vps") || !strings.Contains(seenDialog, "local-echo") {
+	if !strings.Contains(seenDialog, "dev-vps") || !strings.Contains(seenDialog, "use-cage") {
 		t.Fatalf("local approval dialog missing remote host/plugin context: %q", seenDialog)
 	}
 
 	// Unshare -> remote bridge immediately withdraws local_echo.
-	if _, err := mgr.setShared(context.Background(), "local-echo", false); err != nil {
+	if _, err := mgr.setShared(context.Background(), "use-cage", false); err != nil {
 		t.Fatal(err)
 	}
 	deadline = time.Now().Add(5 * time.Second)
@@ -472,7 +461,7 @@ for line in sys.stdin:
 		}
 		stillPresent := false
 		for _, tool := range listed.Tools {
-			if tool.Name == "local_echo" {
+			if tool.Name == "workspace_list_capabilities" {
 				stillPresent = true
 			}
 		}

@@ -52,7 +52,7 @@ async function until(predicate) {
 try {
   await page.getByRole("button", { name: "打开浏览器", exact: true }).click();
   await page.getByText("正在连接画面", { exact: true }).waitFor({ state: "hidden" });
-  await page.waitForFunction(() => window.cageSharedClipboardActive === true);
+  assert.equal(await page.evaluate(() => Boolean(window.cageSharedClipboardActive)), false);
   const canvas = page.locator(".browser-lane .remote-canvas canvas");
   await canvas.click({ position: { x: 40, y: 40 } });
   display.stats.keys.length = 0;
@@ -124,7 +124,7 @@ try {
   assert.deepEqual(errors, []);
   console.log(JSON.stringify({ result: "PASS", browser: browser.version(), textBytes: Buffer.byteLength(longText), checks: [
     "Mac browser Command and physical Control keep separate RFB modifiers",
-    "private clipboard stays reachable while OS sharing is active", "preparation precedes clipboard read and bitmap decode",
+    "private clipboard remains available for explicit paste", "preparation precedes clipboard read and bitmap decode",
     "long Unicode text uses bound text transfer before Enter", "tab change rejects a pending PNG", "successive pastes stay ordered", "unused and completed preparations are cancelled",
   ], deliveries: delivered.map(item => ({ kind: item.kind, id: item.body.id, context: item.body.context })) }));
 } finally { await browser.close(); await display.close(); }

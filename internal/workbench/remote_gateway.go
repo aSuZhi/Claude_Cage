@@ -1,8 +1,11 @@
 package workbench
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"mime"
 	"net/http"
 	"net/http/httputil"
@@ -250,6 +253,21 @@ func (s *Server) routeRemote(w http.ResponseWriter, r *http.Request) bool {
 	if s.remote == nil || !strings.HasPrefix(r.URL.Path, "/api/") {
 		return false
 	}
+	// Enforce local desktop policy even when forwarding to an older workload.
+	path := r.URL.Path
+	if path == "/api/clipboard" || (strings.HasSuffix(path, "/clipboard") &&
+		(strings.HasPrefix(path, "/api/desktop-instances/") || strings.HasPrefix(path, "/api/desktop-apps/"))) {
+		s.sharedClipboard(w, r)
+		return true
+	}
+	if path == "/api/host-tools/market" {
+		s.getHostMarket(w, r)
+		return true
+	}
+	if path == hostPluginIconPath && r.URL.Query().Get("market") == "1" {
+		http.NotFound(w, r)
+		return true
+	}
 	if strings.HasPrefix(r.URL.Path, "/api/client/") {
 		s.clientRequest(w, r)
 		return true
@@ -292,6 +310,19 @@ func (s *Server) routeRemote(w http.ResponseWriter, r *http.Request) bool {
 	if remote && r.Method == http.MethodPost && (r.URL.Path == "/api/host-tools" || r.URL.Path == "/api/host-tools/sync" || r.URL.Path == "/api/host-tools/drafts/install" || r.URL.Path == "/api/host-tools/drafts/discard") && !s.hasTrustedView(r) {
 		http.Error(w, "请在本机 Cage 窗口管理远程插件", http.StatusForbidden)
 		return true
+	}
+	if r.Method == http.MethodPost && path == "/api/host-tools" {
+		raw, err := readLimitedBody(r, 1<<20)
+		var change struct{ Install string }
+		if err != nil || json.Unmarshal(raw, &change) != nil {
+			http.Error(w, "插件操作无效", http.StatusBadRequest)
+			return true
+		}
+		if change.Install != "" {
+			http.Error(w, "此构建已关闭在线插件市场", http.StatusForbidden)
+			return true
+		}
+		r.Body = io.NopCloser(bytes.NewReader(raw))
 	}
 	if remote && (r.URL.Path == "/api/environment/storage" || r.URL.Path == "/api/environment/storage/recover") {
 		http.Error(w, "请在虚拟机所在电脑上调整环境存储", http.StatusForbidden)
@@ -343,6 +374,9 @@ func (s *Server) routeRemote(w http.ResponseWriter, r *http.Request) bool {
 			p.SetURL(target)
 			p.Out.Host = target.Host
 			p.Out.Header.Del(connectionHeader)
+			if path == "/api/settings" && r.Method == http.MethodPost && !s.hasTrustedView(r) {
+				p.Out.Header.Set("X-Cage-Untrusted-Settings", "1")
+			}
 			query := p.Out.URL.Query()
 			query.Del("connection")
 			p.Out.URL.RawQuery = query.Encode()

@@ -136,7 +136,7 @@ try {
     Enter-CiPhase 'Install, update and uninstall with isolated data'
     & (Join-Path $PSScriptRoot 'test-windows-install.ps1') -Installer "$repository/_output/releases/$version/windows/Cage-$version-windows-amd64-setup$suffix.exe" -RequireSignedQemu:$Release
     if ($Release) {
-        Enter-CiPhase 'Signed automatic update and rollback transactions'
+        Enter-CiPhase 'Disabled host update admission'
         & (Join-Path $PSScriptRoot 'test-windows-update-flow.ps1')
         Invoke-BuildTool 'node' @('scripts/release-version.mjs', 'metadata', 'windows', "_output/releases/$version/windows/build-metadata.json")
     }

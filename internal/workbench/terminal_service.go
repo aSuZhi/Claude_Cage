@@ -376,6 +376,7 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 	closing := s.closing
 	componentUpdate := s.guestUpdateRequired
 	command := claudeTerminalCommand(s.preferences)
+	mode := permissionModeOrDefault(s.preferences.ClaudePermissionMode)
 	s.mu.Unlock()
 	if closing {
 		return nil, errTerminalsClosed
@@ -485,7 +486,7 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 	}
 	var conversation *mobileRecord
 	if input.Kind == "claude" && sharedCLILauncher(command) {
-		script, conversation, err = s.prepareTerminalConversation(workspace, selection, input.sharedID, input.AutoHandoff)
+		script, conversation, err = s.prepareTerminalConversation(workspace, selection, input.sharedID, input.AutoHandoff, command, mode)
 		if err != nil {
 			return nil, err
 		}

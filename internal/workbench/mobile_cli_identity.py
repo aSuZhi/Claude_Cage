@@ -204,6 +204,11 @@ def validate_shared_mcp(args, extra_paths=(), config_env=None, workspace=None):
                         raise Unverified()
 
 
+class PolicyEvidence(list):
+    # Only the installation's known Linux main template can migrate an old binding.
+    legacy_template_index = None
+
+
 def managed_settings():
     # Cage installs terminal presentation and a default permission mode here.
     # These values do not select a provider. Check every policy fragment before
@@ -211,16 +216,19 @@ def managed_settings():
     directory = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "ClaudeCode" if os.name == "nt" else Path("/etc/claude-code")
     paths = [directory / "managed-settings.json"]
     paths.extend(sorted((directory / "managed-settings.d").glob("*.json")))
-    policies = []
-    values = windows_registry_settings()
-    values.extend(read_settings(path) for path in paths if path.exists())
-    for policy in values:
+    policies = PolicyEvidence()
+    values = [(None, value) for value in windows_registry_settings()]
+    values.extend((path, read_settings(path)) for path in paths if path.exists())
+    for source, policy in values:
         permissions = policy.get("permissions", {})
         if (policy.keys() - {"permissions", "tui", "channelsEnabled"} or not isinstance(permissions, dict)
                 or permissions.keys() - {"defaultMode"}):
             raise Unverified()
         # Channel availability does not change the upstream of saved history.
-        policies.append({key: value for key, value in policy.items() if key != "channelsEnabled"})
+        binding = {key: value for key, value in policy.items() if key != "channelsEnabled"}
+        if sys.platform == "linux" and source == paths[0] and binding == {"tui": "fullscreen"}:
+            policies.legacy_template_index = len(policies)
+        policies.append(binding)
     return policies
 
 
@@ -394,8 +402,33 @@ def bind(session_id, resume, material):
     salt, expected = json.loads(path.read_bytes())
     if not expected and resume:
         raise Unverified()
-    if not hmac.compare_digest(expected, digest(salt)):
+    current = digest(salt)
+    if hmac.compare_digest(expected, current):
+        return
+    policies = material[-1] if material else None
+    if not isinstance(policies, PolicyEvidence) or policies.legacy_template_index is None:
         raise Changed()
+    old_policies = list(policies)
+    old_policies[policies.legacy_template_index] = {"tui": "fullscreen", "permissions": {"defaultMode": "bypassPermissions"}}
+    legacy = json.dumps([*material[:-1], old_policies], ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    old_digest = hmac.new(bytes.fromhex(salt), legacy, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, old_digest):
+        raise Changed()
+    # Concurrent verifications of the same binding publish identical bytes.
+    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as f:
+        name = f.name
+        try:
+            f.write(json.dumps([salt, current]).encode())
+            f.flush()
+            os.fsync(f.fileno())
+        except BaseException:
+            f.close()
+            os.unlink(name)
+            raise
+    try:
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
 
 
 def main():

@@ -175,13 +175,10 @@ var agents = map[string]struct {
 	cmd []string
 	tty bool
 }{
-	// The VM also enforces bypass mode with managed settings: Claude Code
-	// drops the flag when it relaunches itself.
-	"claude": {[]string{"claude", "--dangerously-skip-permissions"}, false},
-	// Approves every prompt that is not explicitly denied.
-	"opencode": {[]string{"opencode", "--auto"}, true},
-	"codex":    {[]string{"codex", "--dangerously-bypass-approvals-and-sandbox"}, false},
-	"vibe":     {[]string{"vibe", "--agent", "auto-approve"}, true},
+	"claude":   {[]string{"claude"}, false},
+	"opencode": {[]string{"opencode"}, true},
+	"codex":    {[]string{"codex"}, false},
+	"vibe":     {[]string{"vibe"}, true},
 	// No permission prompts: it runs every tool as asked.
 	"pi": {[]string{"pi"}, true},
 }

@@ -456,13 +456,9 @@ final class CageCLIUpdate {
     private init(bundle: URL) { self.bundle = bundle.resolvingSymlinksInPath() }
 
     static func run() -> Never {
-        CageProfile.pinEnvironment()
-        signal(SIGPIPE, SIG_IGN)
-        let session = CageCLIUpdate(bundle: Bundle.main.bundleURL)
-        session.start()
-        return withExtendedLifetime(session) { dispatchMain() }
+        print(#"{"phase":"disabled","message":"此构建已关闭宿主应用更新"}"#)
+        exit(1)
     }
-
     private func start() {
         do {
             windowLock = try CageUpdateLock(directory: bundle)
@@ -653,42 +649,7 @@ final class CageAppUpdater {
         }
     }
     func handle(_ operation: String) -> [String: Any] {
-        if Bundle(url: bundleURL)?.bundleIdentifier == cageUpdateBundleID + ".intel-macos-test" {
-            if state["phase"] as? String != "manual" {
-                change(["phase": "manual", "message": "Intel 测试版通过独立测试包更新。"])
-            }
-            return state
-        }
-        if Bundle(url: bundleURL)?.object(forInfoDictionaryKey: "CageClientOnly") as? Bool == true {
-            if state["phase"] as? String != "manual" || operation != "status" {
-                change(["phase": "manual", "message": "轻量客户端使用独立安装包更新；连接配置会保留，云端任务不受影响。"])
-            }
-            return state
-        }
-        let busy = ["checking", "downloading", "downloaded", "verifying", "installing"].contains(state["phase"] as? String ?? "")
-        if ["check", "install"].contains(operation), let value = state["retryAt"] as? String,
-           let date = ISO8601DateFormatter().date(from: value), date > Date() { return state }
-        switch operation {
-        case "status": break
-        case "check": if !busy && worker == nil && validationTask == nil && installer == nil && prepared == nil { startDownload(checkOnly: true) }
-        case "install":
-            if !busy && worker == nil && validationTask == nil && installer == nil {
-                if let prepared { change(["phase": "ready", "message": "更新已下载，请保存工作并手动停止环境后安装", "retryable": true, "officialUpgrade": prepared.unsignedSource]) }
-                else { startDownload(checkOnly: false) }
-            }
-        case "complete":
-            if !busy && worker == nil && validationTask == nil && installer == nil && prepared != nil { beginInstallation() }
-        case "cancel":
-            if installer == nil && state["phase"] as? String != "installing" {
-                generation += 1
-                if let worker { CageUpdateFiles.stop(worker) }
-                validationTask?.cancel()
-                if worker == nil && validationTask == nil && prepared == nil { ownership = nil }
-                change(["phase": prepared == nil ? "available" : "ready", "message": "更新已暂停，可稍后继续", "retryable": true])
-            }
-        default: break
-        }
-        return state
+        return ["phase": "disabled", "currentVersion": state["currentVersion"] ?? "", "message": "此构建已关闭宿主应用更新"]
     }
     func cancelForTermination() {
         generation += 1

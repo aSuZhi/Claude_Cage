@@ -772,14 +772,17 @@ class ChannelTests(unittest.TestCase):
             exec(code, {"__name__": "migration_test"})
         with patch.object(channel, "Path", path), patch.object(channel.sys, "platform", "linux"), patch.object(channel.subprocess, "run", side_effect=migrate) as run:
             self.assertTrue(channel.migrate_cage_policy())
-            self.assertTrue(json.loads(policy.read_text())["channelsEnabled"])
+            self.assertEqual(json.loads(policy.read_text()), {"tui":"fullscreen","channelsEnabled":True})
+            policy.write_text(json.dumps({**original, "channelsEnabled":True}))
+            self.assertTrue(channel.migrate_cage_policy())
+            self.assertNotIn("permissions", json.loads(policy.read_text()))
             backup = policy.with_name("managed-settings.json.cage-before-channels")
             self.assertEqual(json.loads(backup.read_text()), original)
             blocked = {**original, "channelsEnabled": False}
             policy.write_text(json.dumps(blocked))
             channel.migrate_cage_policy()
             self.assertEqual(json.loads(policy.read_text()), blocked)
-            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_count, 2)
 
     @patch.object(channel, "running_sessions", return_value=[])
     def test_history_projects_and_channel_identity(self, _registry):

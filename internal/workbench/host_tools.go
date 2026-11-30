@@ -151,7 +151,7 @@ func (s *Server) startHostTools(serving bool) error {
 	approvals.checkProject = s.checkCLIHostProject
 	approvals.remoteAsk = s.remoteApprovals.ask
 	approvals.neverAlways[workspaceControlPlugin+"/"+workspaceControlManageTool] = true
-	// Preferences include the command every new terminal runs.
+	// Workbench preferences require a fresh user decision.
 	approvals.neverAlways[workspaceControlPlugin+"/"+workspaceControlPreferencesTool] = true
 	jobs := hostbridge.NewJobs()
 	ctx, cancel := context.WithCancel(s.lifetimeContext())

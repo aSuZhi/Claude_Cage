@@ -35,6 +35,7 @@ type Preferences struct {
 	MobileRelay           string `json:"mobile_relay,omitempty"`
 	Workspace             string `json:"workspace"`
 	BrowserHomeURL        string `json:"browser_home_url"`
+	ClaudePermissionMode  string `json:"claude_permission_mode"`
 	ClaudeTerminalCommand string `json:"claude_terminal_command"`
 	Keyboard              string `json:"keyboard"`
 	Clock12Hour           bool   `json:"clock_12_hour"`
@@ -220,11 +221,9 @@ func nonNil(list []string) []string {
 }
 
 func settingsView(c cage.Config, p Preferences) Settings {
-	if p.MobileRelay == mobilelink.OfficialRelay {
-		p.MobileRelay = ""
-	}
 	p.BrowserHomeURL = browserHomeURL(p)
 	p.ClaudeTerminalCommand = claudeTerminalCommand(p)
+	p.ClaudePermissionMode = permissionModeOrDefault(p.ClaudePermissionMode)
 	return Settings{Preferences: p, DNSURL: c.DNSURL, DNSFallbackURLs: nonNil(c.DNS.FallbackURLs()), DNSPublicFallback: c.DNS.PublicFallback, DNSBootstrapURLs: nonNil(c.DNS.BootstrapURLs()), Timezone: c.Timezone, Locale: c.Locale, BrowserLanguage: c.BrowserLanguage, ExitPolicy: c.ExitPolicy.Normalized()}
 }
 func proposedSettings(input Settings, old cage.Config, profile string) (cage.Config, Preferences, error) {
@@ -242,6 +241,10 @@ func proposedSettings(input Settings, old cage.Config, profile string) (cage.Con
 		return c, input.Preferences, errors.New("Debian 软件源只能选择官方源优先、指定国内镜像优先或固定官方源")
 	}
 	p := input.Preferences
+	if p.ClaudePermissionMode != "" && !validClaudePermissionMode(p.ClaudePermissionMode) {
+		return c, p, errors.New("Claude 权限模式无效")
+	}
+	p.ClaudePermissionMode = permissionModeOrDefault(p.ClaudePermissionMode)
 	p.MobileRelay = strings.TrimSuffix(strings.TrimSpace(p.MobileRelay), "/")
 	if p.MobileRelay != "" && (!strings.HasPrefix(p.MobileRelay, "https://") || !mobilelink.ValidRelayOrigin(p.MobileRelay)) {
 		return c, p, errors.New("中继地址须为 HTTPS 地址，只包含主机和可选端口")

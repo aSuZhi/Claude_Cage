@@ -371,6 +371,10 @@ func (s *Server) hostCLIStart(ctx context.Context, c *hostCLIConn, in hostCLIReq
 			return nil, err
 		}
 	}
+	s.mu.Lock()
+	mode := s.preferences.ClaudePermissionMode
+	s.mu.Unlock()
+	args = officialInteractiveArgs(args, in.TTY, mode)
 	prefix, err := claudeProfileArgs("native", account)
 	if err != nil {
 		return nil, err

@@ -130,29 +130,10 @@ func TestGuestMarketCatalogIsNeutralAndFolderIsSanitized(t *testing.T) {
 
 	s := &Server{profile: t.TempDir(), token: randomToken(), origin: "http://localhost:19004"}
 	s.bundledPlugins().ensure()
-	s.hostMarket.entries = []hostbridge.MarketEntry{
-		{
-			Name:        "blender",
-			DisplayName: "Blender",
-			Version:     "1.0.0",
-			Description: "Operate a running Blender 3D app.",
-			Kind:        hostbridge.KindHost,
-			Permissions: []string{"network"},
-			Categories:  []string{"desktop"},
-		},
-		{
-			Name:        "excel-workbooks",
-			DisplayName: "Excel Workbooks",
-			Version:     "1.0.0",
-			Description: "Read and write spreadsheets in Cage guest VM.",
-			Kind:        hostbridge.KindGuest,
-			Permissions: []string{},
-			Categories:  []string{"files"},
-		},
-	}
-	raw := s.guestMarketCatalogJSON(nil)
+	writeRemoteTestPlugin(t, s.hostPluginDir(), "local-notes", "1.0.0", hostbridge.KindGuest, []string{}, nil, "")
+	raw := s.guestMarketCatalogJSON()
 	text := string(raw)
-	if !strings.Contains(text, `"blender"`) || !strings.Contains(text, `"excel-workbooks"`) {
+	if !strings.Contains(text, `"local-notes"`) || strings.Contains(text, `"blender"`) {
 		t.Fatalf("expected market entries in catalog: %s", text)
 	}
 	for _, forbidden := range []string{"cage", "guest", "vm"} {

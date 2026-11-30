@@ -14,7 +14,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -635,15 +634,6 @@ func (s *Server) installHostPluginDraft(w http.ResponseWriter, r *http.Request) 
 		requestError(w, errors.New("覆盖默认预装插件需要二次确认"))
 		return
 	}
-	// Check if a market plugin shares this name and requires explicit overwrite confirmation.
-	if exists && !body.ConfirmOverwrite {
-		entries, _, _ := s.hostMarketEntries(r.Context(), false)
-		if slices.ContainsFunc(entries, func(e hostbridge.MarketEntry) bool { return e.Name == body.ID }) {
-			requestError(w, errors.New("覆盖来自插件市场的同名插件需要二次确认"))
-			return
-		}
-	}
-
 	pluginDir := s.hostPluginDir()
 	if err := os.MkdirAll(pluginDir, 0o700); err != nil {
 		requestError(w, err)

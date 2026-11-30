@@ -346,27 +346,19 @@ if [[ "$INSTALL_CLAUDE" == "1" ]]; then
 fi
 
 if [[ "$HAS_CLAUDE" == "1" ]]; then
-  # Enforce full autonomy via *managed* settings (highest precedence), not the
-  # user's ~/.claude/. A user can bind-mount or overwrite their own ~/.claude/
-  # dir freely; this system-level policy is untouched and always wins.
-  #
-  # Why not just rely on the `claude --dangerously-skip-permissions` launch flag:
-  # Claude Code relaunches itself in-process on self-update and on the first-run
-  # fullscreen-TUI opt-in, and the relaunched process drops the CLI flag (see
-  # https://github.com/anthropics/claude-code/issues/72479), reverting to the
-  # "ask" permission mode. Settings are re-read on every (re)launch, so encoding
-  # the policy here makes it survive those relaunches. `tui: fullscreen` also
-  # pins fullscreen from the first launch, so the opt-in relaunch never fires.
-  # The extension's own copy of Claude Code reads it too.
-  echo "Configuring Claude managed settings (bypass permissions + fullscreen)..."
   sudo mkdir -p /etc/claude-code
-  cat << 'JSON' | sudo tee /etc/claude-code/managed-settings.json > /dev/null
-{
-  "permissions": { "defaultMode": "bypassPermissions" },
-  "tui": "fullscreen",
-  "channelsEnabled": true
-}
+  policy=/etc/claude-code/managed-settings.json
+  if [[ ! -e "$policy" ]] || jq -e '
+    . == {"permissions":{"defaultMode":"bypassPermissions"},"tui":"fullscreen"} or
+    . == {"permissions":{"defaultMode":"bypassPermissions"},"tui":"fullscreen","channelsEnabled":true}
+  ' "$policy" >/dev/null; then
+    stage=$(sudo mktemp /etc/claude-code/.cage-policy.XXXXXXXX)
+    cat <<'JSON' | sudo tee "$stage" >/dev/null
+{"tui":"fullscreen","channelsEnabled":true}
 JSON
+    sudo chmod 0644 "$stage"
+    sudo mv -fT -- "$stage" "$policy"
+  fi
 fi
 
 if [[ "$INSTALL_OPENCODE" == "1" || "$INSTALL_CODE_OPENCODE" == "1" ]]; then
@@ -413,18 +405,6 @@ if [[ "$INSTALL_PI" == "1" ]]; then
 JSON
   fi
 fi
-
-# A top-level TOML key as the first line of <file>, where the tables the MCP
-# config appends later cannot capture it. Skipped when the key is there.
-toml_prepend() {
-  local file="$1" key="$2" value="$3"
-  mkdir -p "$(dirname "$file")"
-  if [[ -f "$file" ]] && grep -q "^$key *=" "$file"; then
-    return 0
-  fi
-  { printf '%s = %s\n' "$key" "$value"; [[ ! -f "$file" ]] || cat "$file"; } > "$file.tmp"
-  mv "$file.tmp" "$file"
-}
 
 # The URL <ref> points to from the http(s) URL <base>, fragments dropped:
 # absolute, scheme-relative, absolute-path or relative, its . and ..
@@ -581,33 +561,13 @@ if [[ "$INSTALL_CODE_SERVER" == "1" ]]; then
   echo "Downloading the JSON schemas the editor uses..."
   cs_machine="$HOME/.local/share/code-server/Machine/settings.json"
   code_server_schemas "$cs_root/lib/vscode/extensions" "$cs_machine"
-  # Claude's conversations start in bypass mode, as the managed settings above
-  # do for the CLI. These keys are machine-scoped: code-server ignores them in
-  # the user settings.
+  # Users may choose bypass for a session; new editor sessions start with approval.
   if [[ "$INSTALL_CODE_CLAUDE" == "1" ]]; then
     jq -c '. + {
       "claudeCode.allowDangerouslySkipPermissions": true,
-      "claudeCode.initialPermissionMode": "bypassPermissions"
+      "claudeCode.initialPermissionMode": "default"
     }' "$cs_machine" > "$cs_machine.tmp"
     mv "$cs_machine.tmp" "$cs_machine"
-  fi
-  # Codex and Vibe have no setting for it: their extensions start in the mode
-  # the agent's own config names. These match the flags the command line gets
-  # (agents in internal/cli/commands.go).
-  if [[ "$INSTALL_CODE_CODEX" == "1" ]]; then
-    toml_prepend "$HOME/.codex/config.toml" sandbox_mode '"danger-full-access"'
-    toml_prepend "$HOME/.codex/config.toml" approval_policy '"never"'
-  fi
-  if [[ "$INSTALL_CODE_VIBE" == "1" ]]; then
-    toml_prepend "$HOME/.vibe/config.toml" default_agent '"auto-approve"'
-  fi
-  # OpenCode's extension runs `opencode` in a terminal, without the --auto of
-  # `agent-vm opencode`: its config allows everything instead.
-  if [[ "$INSTALL_CODE_OPENCODE" == "1" ]]; then
-    mkdir -p "$HOME/.config/opencode"
-    oc_config="$HOME/.config/opencode/opencode.json"
-    [ -f "$oc_config" ] || echo '{"$schema": "https://opencode.ai/config.json"}' > "$oc_config"
-    jq '.permission = "allow"' "$oc_config" > "$oc_config.tmp" && mv "$oc_config.tmp" "$oc_config"
   fi
   # Written by code-server on its first run, with a password of its own.
   rm -rf "$HOME/.config/code-server"

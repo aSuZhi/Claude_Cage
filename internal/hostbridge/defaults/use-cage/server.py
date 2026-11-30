@@ -47,7 +47,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "workspace_update_preferences",
-        "description": "Update safe display and terminal preferences such as balanced display, clock format, automatic timezone/language, project file cache, browser home URL, or terminal command.",
+        "description": "Update display and browser preferences such as balanced display, clock format, automatic timezone/language, project file cache, or browser home URL.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -57,7 +57,6 @@ TOOLS: list[dict[str, Any]] = [
                 "auto_language": {"type": "boolean", "description": "Automatically follow system language."},
                 "project_file_cache": {"type": "boolean", "description": "Enable workspace project file caching."},
                 "browser_home_url": {"type": "string", "description": "Default homepage URL for the built-in browser (http or https)."},
-                "claude_terminal_command": {"type": "string", "description": "Default CLI launch command in new terminals."},
             },
         },
         "_meta": {"ui": {"visibility": ["model"]}},
@@ -94,7 +93,6 @@ CAPABILITIES_INFO = {
         "auto_language": "boolean",
         "project_file_cache": "boolean",
         "browser_home_url": "http(s):// URL",
-        "claude_terminal_command": "non-empty command string",
     },
     "extensions": {
         "actions": ["enable", "disable", "reload"],
@@ -157,8 +155,8 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         ok, res = api_call("POST", "/appearance", args)
         return ok_json(res) if ok else err_result(str(res))
     if name == "workspace_update_preferences":
-        if not args:
-            return err_result("provide at least one preference field to update")
+        if not args or not args.keys() <= CAPABILITIES_INFO["preferences"].keys():
+            return err_result("unsupported preference field")
         ok, res = api_call("POST", "/preferences", args)
         return ok_json(res) if ok else err_result(str(res))
     if name == "workspace_manage_extension":

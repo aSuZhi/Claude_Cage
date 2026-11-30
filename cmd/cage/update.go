@@ -32,10 +32,16 @@ func parseHostUpdateArgs(args []string) (hostUpdateOptions, error) {
 }
 
 func runHostUpdate(ctx context.Context, config string, opts hostUpdateOptions, stdin, stdout, stderr *os.File) error {
-	fmt.Fprintln(stderr, "正在检查 Cage 应用更新…")
 	release, err := appupdate.Check(ctx, config)
 	if err != nil {
 		return err
+	}
+	if release.Phase == "disabled" {
+		fmt.Fprintln(stdout, release.Message)
+		if opts.check {
+			return nil
+		}
+		return errors.New(release.Message)
 	}
 	if release.Phase == "current" {
 		fmt.Fprintf(stdout, "Cage %s 已是当前更新通道的最新版本。\n", release.CurrentVersion)

@@ -2,6 +2,7 @@ package workbench
 
 import (
 	"context"
+	"github.com/Lee-xeo/Claude-Cage/internal/testrelay"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -71,7 +72,7 @@ func TestMobileTranscriptInBrowser(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer service.Close()
-	relayHTTP := httptest.NewServer(service)
+	relayHTTP := testrelay.New(t, service)
 	defer relayHTTP.Close()
 	room, err := mobilelink.CreateRoom(ctx, relayHTTP.URL, admin)
 	if err != nil {

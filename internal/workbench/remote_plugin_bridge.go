@@ -613,6 +613,7 @@ func (m *clientPluginBridgeManager) setShared(ctx context.Context, name string, 
 	m.mu.Unlock()
 
 	if already == nil {
+		// Start verifies bundled content here as well as in the local loader.
 		ext := &hostbridge.External{
 			Manifest: manifest,
 			Dir:      dir,

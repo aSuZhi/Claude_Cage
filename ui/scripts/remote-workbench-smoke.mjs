@@ -86,11 +86,11 @@ try {
   await page.getByRole("button", { name: "浏览器下载", exact: true }).click();
   const downloads = page.getByRole("dialog", { name: "下载文件" });
   await downloads.getByText("已保存到云端", { exact: true }).waitFor();
-  assert.equal(await downloads.getByRole("button", { name: "打开文件", exact: true }).count(), 0, "cloud path must not offer a local open action");
+  assert.equal(await downloads.getByRole("button", { name: "在文件夹中显示", exact: true }).count(), 0, "cloud path must not offer a local open action");
   saved = [{ id: downloadID, name: "report.pdf", path: "/tmp/cage-ui/report.pdf", instance_id: instance }];
   await page.evaluate(() => window.dispatchEvent(new Event("cage-download-saved")));
   await downloads.getByText("已保存到本机", { exact: true }).waitFor();
-  await downloads.getByRole("button", { name: "打开文件", exact: true }).click();
+  await downloads.getByRole("button", { name: "在文件夹中显示", exact: true }).click();
   assert.ok(nativeCalls.some((item) => item.action === "browserDownloadAction" && item.connection_id === connection));
   state.account.unlocked = false;
   await page.reload();

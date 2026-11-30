@@ -87,6 +87,8 @@ export function createPluginViewHost({
     },
     "ui/copy": async params => {
       if (typeof params?.text !== "string" || params.text.length > COPY_LIMIT) throw new ProtocolError(ERRORS.invalidParams, "text up to 64 KiB is expected");
+      const approved = await confirm({ title: "复制到本机剪贴板？", message: params.text, confirmLabel: "复制" });
+      if (!approved) throw new ProtocolError(ERRORS.notAllowed, "clipboard copy was declined");
       await copy(params.text);
       return {};
     },

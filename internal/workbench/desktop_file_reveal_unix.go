@@ -23,11 +23,5 @@ func revealHostFile(ctx context.Context, path string) error {
 	if err := hostRevealCommand(ctx, runtime.GOOS, path).Run(); err == nil {
 		return nil
 	}
-	if runtime.GOOS == "linux" {
-		if exec.CommandContext(ctx, "gio", "open", filepath.Dir(path)).Run() == nil {
-			return nil
-		}
-		return errors.New("无法打开本机文件管理器，请检查桌面环境和文件权限")
-	}
-	return errors.New("无法打开本机文件或文件管理器，请检查默认应用和文件权限")
+	return errors.New("无法在文件管理器中定位此项目，请检查桌面环境和文件权限")
 }

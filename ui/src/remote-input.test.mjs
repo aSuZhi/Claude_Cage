@@ -88,7 +88,7 @@ function fixture(native = false, browserComposition = false, options = {}) {
     api: options.api || (async () => { throw new Error("unexpected API request"); }),
     native: options.native || (async (operation, value) => {
       if (operation === "clipboardRevision") return 1;
-      if (operation === "clipboardSyncWrite") { writes.push(value.text || value.png); return { revision: 2 }; }
+      if (operation === "clipboardCopyContent") { writes.push(value.text || value.png); return { revision: 2 }; }
       return true;
     }),
     readClipboardContent: async () => {
@@ -266,7 +266,7 @@ test("Mac find and redo preserve the Linux Ctrl/Shift chord", () => {
   }
 });
 
-test("a private browser clipboard uses its surface path while OS sharing is active", async () => {
+test("a private browser clipboard uses its surface path after a user gesture", async () => {
   const order = [];
   const f = fixture(true, false, {
     preparePaste: () => { order.push("prepare"); return { dispose() { order.push("dispose"); } }; },
@@ -285,39 +285,16 @@ test("a private browser clipboard uses its surface path while OS sharing is acti
   } finally { f.controller.dispose(); }
 });
 
-test("a desktop uses its scoped clipboard and preserves held Control during paste", async () => {
-  let synced = 0;
-  const f = fixture(true, false, { clipboardActive: () => true, syncClipboard: async () => { synced++; } });
+test("a stale shared-clipboard flag cannot start automatic synchronization", async () => {
+  const calls = [];
+  const f = fixture(true, false, { native: async op => { calls.push(op); return 1; } });
   try {
-    f.key("keydown", "Control", "ControlLeft", { ctrlKey: true });
-    await f.controller.readAndPaste();
-    assert.equal(synced, 1);
-    assert.equal(f.reads(), 0);
-    assert.ok(!f.keys.some(([sym, , down]) => sym === 0xffe3 && down === false));
-  } finally { f.controller.dispose(); }
-});
-
-test("shared clipboard input skips fallback copy setup and resumes it after disconnect", async () => {
-  const nativeCalls = [];
-  const f = fixture(true, false, {
-    native: async operation => { nativeCalls.push(operation); return 1; },
-  });
-  try {
-    const beforeSharing = f.armCopy();
-    assert.ok(beforeSharing);
     f.win.cageSharedClipboardActive = true;
-    nativeCalls.length = 0;
-    f.armCopy();
-    for (const [key, code] of [[" ", "Space"], ["Enter", "Enter"], ["Tab", "Tab"]]) {
-      f.key("keydown", key, code, { cageNativeInput: true });
-    }
-    assert.deepEqual(nativeCalls, []);
-    assert.deepEqual(f.copyContexts, [beforeSharing]);
-    f.win.cageSharedClipboardActive = false;
-    await f.controller.receiveCopy({ id: "tab-1", text: "obsolete", context: beforeSharing });
-    assert.deepEqual(nativeCalls, []);
-    assert.notEqual(f.armCopy(), beforeSharing);
-    assert.deepEqual(nativeCalls, ["clipboardRevision"]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, []);
+    const context = f.armCopy();
+    assert.ok(context);
+    assert.deepEqual(calls, ["clipboardRevision"]);
   } finally { f.controller.dispose(); }
 });
 
@@ -1099,7 +1076,7 @@ test("native copied PNG uses the host revision captured by its user gesture", as
   try {
     const context = f.armCopy();
     await f.controller.receiveCopy({ id: "tab-1", context, document: "page-a", clipboard: { id: "opaque-id", mime: "image/png", size: 5 } });
-    assert.deepEqual(calls, [["/browser/clipboard", "opaque-id"], ["clipboardSyncWrite", 7]]);
+    assert.deepEqual(calls, [["/browser/clipboard", "opaque-id"], ["clipboardCopyContent", 7]]);
     assert.ok(f.statuses.at(-1).includes("剪贴板已更新"));
   } finally { f.controller.dispose(); }
 });
@@ -1284,7 +1261,7 @@ test('remote hover shape updates even without an editable focus and rejects arbi
       caretRect: async () => ({ available: true, context: "b".repeat(32), rect: [240, 120, 0, 24] }),
       native: async (name, value) => {
         if (name === "clipboardRevision") return 7;
-        if (name === "clipboardSyncWrite") { nativeWrites.push(value); return { revision: 8 }; }
+        if (name === "clipboardCopyContent") { nativeWrites.push(value); return { revision: 8 }; }
         return true;
       },
     });

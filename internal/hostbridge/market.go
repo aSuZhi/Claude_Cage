@@ -5,14 +5,11 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -32,12 +29,10 @@ type Market struct {
 	IconPrefix string
 }
 
-// CommunityMarket is the public plugin repository.
-var CommunityMarket = Market{
-	IndexURL:      "https://raw.githubusercontent.com/Lee-xeo/cage-plugins/main/index.json",
-	ArchivePrefix: "https://raw.githubusercontent.com/Lee-xeo/cage-plugins/main/dist/",
-	IconPrefix:    "https://raw.githubusercontent.com/Lee-xeo/cage-plugins/main/plugins/",
-}
+// CommunityMarket has no online source in this distribution.
+var CommunityMarket Market
+
+var ErrMarketDisabled = errors.New("此构建已关闭在线插件市场")
 
 // MarketEntry is one plugin in the list.
 type MarketEntry struct {
@@ -48,8 +43,8 @@ type MarketEntry struct {
 	Author      *MarketAuthor            `json:"author,omitempty"`
 	I18n        map[string]LocalizedText `json:"i18n,omitempty"`
 	Platforms   []string                 `json:"platforms,omitempty"`
-	Permissions []string      `json:"permissions"`
-	Categories  []string      `json:"categories,omitempty"`
+	Permissions []string                 `json:"permissions"`
+	Categories  []string                 `json:"categories,omitempty"`
 	// Kind, Engines and Contributes repeat the plugin's manifest. Kind is
 	// host when the list leaves it out.
 	Kind        string       `json:"kind,omitempty"`
@@ -83,26 +78,6 @@ type Source struct {
 	License string `json:"license,omitempty"`
 	// URL is the project's https home page.
 	URL string `json:"url,omitempty"`
-}
-
-var sourceLicense = regexp.MustCompile(`^[A-Za-z0-9.+-]+( (AND|OR|WITH) [A-Za-z0-9.+-]+)*$`)
-
-// valid reports whether every field is short plain text, and the address
-// https to a named host.
-func (s *Source) valid() bool {
-	plain := func(text string, limit int) bool {
-		return len(text) <= limit && !strings.ContainsFunc(text, func(r rune) bool { return r < 0x20 || r == 0x7f })
-	}
-	if strings.TrimSpace(s.Project) == "" || !plain(s.Project, 100) || !plain(s.Version, 40) || len(s.License) > 60 ||
-		s.License != "" && !sourceLicense.MatchString(s.License) {
-		return false
-	}
-	if s.URL == "" {
-		return true
-	}
-	address, err := url.Parse(s.URL)
-	return err == nil && len(s.URL) <= 300 && address.Scheme == "https" && hostName.MatchString(address.Hostname()) &&
-		address.User == nil && address.Port() == ""
 }
 
 // MarketAuthor is the attribution published by the market for a listing.
@@ -180,12 +155,8 @@ func LoadI18n(dir string) map[string]LocalizedText {
 }
 
 // FetchIcon downloads the entry's picture and returns it with its media type.
-func (m Market) FetchIcon(ctx context.Context, client *http.Client, entry MarketEntry) ([]byte, string, error) {
-	if entry.Icon == "" {
-		return nil, "", os.ErrNotExist
-	}
-	data, err := fetchLimited(ctx, client, entry.Icon, IconLimit)
-	return data, IconType(entry.Icon), err
+func (m Market) FetchIcon(context.Context, *http.Client, MarketEntry) ([]byte, string, error) {
+	return nil, "", ErrMarketDisabled
 }
 
 // Supported reports whether the plugin runs on this system.
@@ -198,33 +169,7 @@ func (e MarketEntry) EngineSatisfied(version string) bool {
 	return Manifest{Engines: e.Engines, Contributes: e.Contributes}.EngineSatisfied(version)
 }
 
-var (
-	marketTarget  = regexp.MustCompile(`^(darwin|linux|win32)-(x64|arm64)$`)
-	marketRuntime = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
-)
-
-func mergePlatforms(existing, added []string, allKnown bool) ([]string, bool) {
-	order := []string{"darwin", "windows", "linux"}
-	if allKnown || len(added) == 0 {
-		return slices.Clone(order), true
-	}
-	merged := slices.Clone(existing)
-	for _, p := range added {
-		if !slices.Contains(merged, p) {
-			merged = append(merged, p)
-		}
-	}
-	var ordered []string
-	for _, p := range order {
-		if slices.Contains(merged, p) {
-			ordered = append(ordered, p)
-		}
-	}
-	return ordered, len(ordered) == len(order)
-}
-
 const (
-	marketIndexLimit   = 4 << 20
 	marketArchiveLimit = 20 << 20
 	// What an archive may unpack to.
 	marketUnpackedLimit = 100 << 20
@@ -232,148 +177,15 @@ const (
 )
 
 // Fetch reads the list. Entries that are not well formed are left out.
-func (m Market) Fetch(ctx context.Context, client *http.Client) ([]MarketEntry, error) {
-	data, err := fetchLimited(ctx, client, m.IndexURL, marketIndexLimit)
-	if err != nil {
-		return nil, err
-	}
-	var index struct {
-		Version int           `json:"version"`
-		Plugins []MarketEntry `json:"plugins"`
-	}
-	if err := json.Unmarshal(data, &index); err != nil {
-		return nil, fmt.Errorf("plugin list: %w", err)
-	}
-	if index.Version != 1 {
-		return nil, fmt.Errorf("plugin list has version %d; this application reads version 1", index.Version)
-	}
-	var entries []MarketEntry
-	seen := map[string]int{}
-	allPlats := map[string]bool{}
-	for _, entry := range index.Plugins {
-		if entry.Kind == "" {
-			entry.Kind = KindHost
-		}
-		// A plugin may be listed once for each target; the one for this
-		// system is kept, or the first if none is.
-		if !m.valid(entry) {
-			continue
-		}
-		if at, listed := seen[entry.Name]; listed {
-			merged, anyAll := mergePlatforms(entries[at].AllPlatforms, entry.Platforms, allPlats[entry.Name])
-			allPlats[entry.Name] = anyAll
-			if !entries[at].Supported() && entry.Supported() {
-				entries[at] = m.shown(entry)
-			}
-			entries[at].AllPlatforms = merged
-			continue
-		}
-		shown := m.shown(entry)
-		merged, anyAll := mergePlatforms(nil, entry.Platforms, entry.Kind == KindGuest)
-		allPlats[entry.Name] = anyAll
-		shown.AllPlatforms = merged
-		seen[entry.Name] = len(entries)
-		entries = append(entries, shown)
-	}
-	return entries, nil
-}
-
-// shown is the entry as kept from the list.
-func (m Market) shown(entry MarketEntry) MarketEntry {
-	if entry.Permissions == nil {
-		entry.Permissions = []string{}
-	}
-	// A source that is not well formed is not shown; the plugin still is.
-	if entry.Source != nil && !entry.Source.valid() {
-		entry.Source = nil
-	}
-	if entry.Runtime != "" && !marketRuntime.MatchString(entry.Runtime) {
-		entry.Runtime = ""
-	}
-	if entry.Author != nil {
-		if name, ok := plainText(entry.Author.Name, 80); ok {
-			entry.Author = &MarketAuthor{Name: name, Official: entry.Author.Official}
-		} else {
-			entry.Author = nil
-		}
-	}
-	entry.I18n = sanitizeI18n(entry.I18n)
-	// A picture from anywhere else is not shown; the plugin still is.
-	if rest := strings.TrimPrefix(entry.Icon, m.IconPrefix+entry.Name+"/"); m.IconPrefix == "" || rest == entry.Icon || !validIcon(rest) || strings.ContainsAny(rest, "?#%") {
-		entry.Icon = ""
-	}
-	return entry
-}
-
-func (m Market) valid(entry MarketEntry) bool {
-	if !pluginName.MatchString(entry.Name) || len(entry.Name) > 40 || entry.Version == "" || len(entry.Version) > 40 {
-		return false
-	}
-	if digest, err := hex.DecodeString(entry.SHA256); err != nil || len(digest) != sha256.Size {
-		return false
-	}
-	if entry.Bytes <= 0 || entry.Bytes > marketArchiveLimit {
-		return false
-	}
-	if !strings.HasPrefix(entry.Archive, m.ArchivePrefix) || strings.ContainsAny(strings.TrimPrefix(entry.Archive, m.ArchivePrefix), "/?#%\\") {
-		return false
-	}
-	for _, permission := range entry.Permissions {
-		if !slices.Contains(KnownPermissions, permission) {
-			return false
-		}
-	}
-	if entry.Kind != "" && entry.Kind != KindHost && entry.Kind != KindGuest || len(entry.DisplayName) > 80 {
-		return false
-	}
-	if entry.Engines != nil && !engineRange.MatchString(entry.Engines.Cage) {
-		return false
-	}
-	return entry.Target == "" || marketTarget.MatchString(entry.Target)
+func (m Market) Fetch(context.Context, *http.Client) ([]MarketEntry, error) {
+	return nil, ErrMarketDisabled
 }
 
 // Install downloads the entry's archive, checks it against the digest in the
 // list and unpacks it into the plugin's own folder under dir. It never
 // replaces a folder that is already there.
-func (m Market) Install(ctx context.Context, client *http.Client, entry MarketEntry, dir string) error {
-	if !m.valid(entry) {
-		return errors.New("the plugin list entry is not valid")
-	}
-	target := filepath.Join(dir, entry.Name)
-	if _, err := os.Lstat(target); err == nil {
-		return fmt.Errorf("plugin %s is already installed", entry.Name)
-	} else if !os.IsNotExist(err) {
-		return err
-	}
-	data, err := fetchLimited(ctx, client, entry.Archive, entry.Bytes)
-	if err != nil {
-		return err
-	}
-	if digest := sha256.Sum256(data); hex.EncodeToString(digest[:]) != strings.ToLower(entry.SHA256) {
-		return errors.New("the downloaded plugin does not match the digest in the plugin list")
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	staging, err := os.MkdirTemp(dir, ".installing-*")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(staging)
-	if err := unpackPlugin(data, entry.Name, staging); err != nil {
-		return err
-	}
-	manifest, err := LoadManifest(filepath.Join(staging, entry.Name))
-	if err != nil {
-		return err
-	}
-	if manifest.Name != entry.Name || manifest.Version != entry.Version || entry.Kind != "" && manifest.Kind != entry.Kind {
-		return errors.New("the plugin's own manifest does not match the plugin list")
-	}
-	if !slices.Equal(slices.Sorted(slices.Values(manifest.Permissions)), slices.Sorted(slices.Values(entry.Permissions))) {
-		return errors.New("the plugin declares other permissions than the plugin list shows")
-	}
-	return os.Rename(filepath.Join(staging, entry.Name), target)
+func (m Market) Install(context.Context, *http.Client, MarketEntry, string) error {
+	return ErrMarketDisabled
 }
 
 // unpackPlugin writes the archive's files under into. Everything must be a
@@ -430,27 +242,4 @@ func unpackPlugin(data []byte, name, into string) error {
 		}
 	}
 	return nil
-}
-
-func fetchLimited(ctx context.Context, client *http.Client, address string, limit int64) ([]byte, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
-	if err != nil {
-		return nil, err
-	}
-	response, err := client.Do(request)
-	if err != nil {
-		return nil, err
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s answered %s", request.URL.Host, response.Status)
-	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > limit {
-		return nil, errors.New("the download is larger than expected")
-	}
-	return data, nil
 }

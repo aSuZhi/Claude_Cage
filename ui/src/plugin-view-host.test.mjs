@@ -116,3 +116,12 @@ test("malformed messages, notifications, unknown methods and floods are answered
   releases.at(-1)({ tools: [] });
   assert.deepEqual((await again).result, { tools: [] });
 });
+
+test("declining a plugin clipboard request performs zero host writes", async () => {
+  let writes = 0;
+  const page = host({ confirm: async () => false, copy: async () => { writes++; } });
+  await page.handle(request(1, "ui/initialize", { protocolVersion: 1 }));
+  const response = await page.handle(request(2, "ui/copy", { text: "fixture" }));
+  assert.equal(response.error.code, ERRORS.notAllowed);
+  assert.equal(writes, 0);
+});

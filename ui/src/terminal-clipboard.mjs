@@ -11,3 +11,17 @@ export function terminalClipboardText(data) {
     return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   } catch { /* Ignore malformed terminal output. */ }
 }
+
+// Only the terminal program handling an explicit Copy may answer with OSC 52.
+export function terminalCopyRequest(now = () => performance.now()) {
+  let deadline = 0;
+  return {
+    arm() { deadline = now() + 2000; },
+    cancel() { deadline = 0; },
+    take(data) {
+      if (!deadline || now() >= deadline) return;
+      deadline = 0;
+      return terminalClipboardText(data);
+    },
+  };
+}

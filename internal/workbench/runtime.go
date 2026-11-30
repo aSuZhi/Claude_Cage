@@ -764,15 +764,19 @@ func (s *Server) applyWithOptions(v savedProfile, validate, saveStaticDraft bool
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
 	if err = writePrivate(filepath.Join(s.profile, "workbench.json"), v.Preferences); err != nil {
+		s.mu.Unlock()
 		_ = writePrivate(s.configPath, old)
 		_ = cage.SaveDNSOptions(s.configPath, old.DNS)
 		return err
 	}
 	loginPrefsCommitted = true
-	s.mu.Lock()
 	s.preferences = v.Preferences
 	token, ready := s.credentials.Token, s.ready
+	if oldPrefs.MobileRelay != v.Preferences.MobileRelay {
+		s.changePhoneRelay(v.Preferences.MobileRelay)
+	}
 	s.mu.Unlock()
 	s.jobs.execution().settingsSaved()
 	if !changed && ready && browserHomeURL(oldPrefs) != browserHomeURL(v.Preferences) {

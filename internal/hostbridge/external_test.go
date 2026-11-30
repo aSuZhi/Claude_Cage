@@ -149,7 +149,7 @@ func TestToolsAreOfferedOnlyToWhomTheyAreFor(t *testing.T) {
 	writePlugin(t, root, "mixed", "audiences")
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	plugins, failures := LoadPlugins(ctx, root, LoadOptions{Taken: []string{"page_action"}})
+	plugins, failures := LoadPlugins(ctx, root, LoadOptions{Guest: fixtureGuest, Version: "1.0.0", Taken: []string{"page_action"}})
 	if len(failures) != 0 || len(plugins) != 1 {
 		t.Fatalf("plugins %d, failures %v", len(plugins), failures)
 	}
@@ -204,6 +204,12 @@ func TestToolsAreOfferedOnlyToWhomTheyAreFor(t *testing.T) {
 }
 
 // writePlugin makes a plugin directory whose program is this test binary.
+func fixtureGuest(_ context.Context, _ Manifest, dir string) (*exec.Cmd, error) {
+	cmd := exec.Command(filepath.Join(dir, "run.sh"))
+	cmd.Dir = dir
+	return cmd, nil
+}
+
 func writePlugin(t *testing.T, root, name, kind string) string {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -217,7 +223,7 @@ func writePlugin(t *testing.T, root, name, kind string) string {
 	if err := os.WriteFile(filepath.Join(dir, "run.sh"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	manifest, _ := json.Marshal(Manifest{Name: name, Version: "1.0.0", Description: "d", Permissions: []string{}, Command: []string{"run.sh"}})
+	manifest, _ := json.Marshal(map[string]any{"name": name, "version": "1.0.0", "description": "d", "permissions": []string{}, "kind": "guest", "engines": map[string]string{"cage": ">=0.1.0"}, "contributes": map[string]any{"mcpServers": []any{map[string]any{"id": "main", "command": []string{"run.sh"}}}}})
 	if err := os.WriteFile(filepath.Join(dir, ManifestFile), manifest, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -231,7 +237,7 @@ func TestPluginToolIsOfferedAndCalledAfterApproval(t *testing.T) {
 	defer cancel()
 	var asked []ToolRequest
 	refuse := false
-	plugins, failures := LoadPlugins(ctx, root, LoadOptions{Taken: []string{"run_command"}, Approve: func(_ context.Context, request ToolRequest) error {
+	plugins, failures := LoadPlugins(ctx, root, LoadOptions{Guest: fixtureGuest, Version: "1.0.0", Taken: []string{"run_command"}, Approve: func(_ context.Context, request ToolRequest) error {
 		asked = append(asked, request)
 		if refuse {
 			return errors.New("the user refused this call")
@@ -298,7 +304,7 @@ func TestPluginsThatBreakTheRulesAreLeftOut(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	plugins, failures := LoadPlugins(ctx, root, LoadOptions{Taken: []string{"run_command"}})
+	plugins, failures := LoadPlugins(ctx, root, LoadOptions{Guest: fixtureGuest, Version: "1.0.0", Taken: []string{"run_command"}})
 	for _, plugin := range plugins {
 		defer plugin.Close()
 	}
@@ -328,7 +334,7 @@ func TestPluginProgramIsRunAgainAfterItExits(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	plugin := &External{Manifest: manifest, Dir: dir}
+	plugin := &External{Manifest: manifest, Dir: dir, Spawn: func(ctx context.Context) (*exec.Cmd, error) { return fixtureGuest(ctx, manifest, dir) }}
 	if err := plugin.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -393,14 +399,9 @@ func TestCatalogPluginInstallsAndLoads(t *testing.T) {
 	if plugins, failures := LoadPlugins(ctx, dir, LoadOptions{Off: []string{"clock"}}); len(plugins) != 0 || len(failures) != 0 {
 		t.Fatalf("started a plugin that is turned off: %d %v", len(plugins), failures)
 	}
-	plugins, failures := LoadPlugins(ctx, dir, LoadOptions{Taken: []string{"run_command"}})
-	if len(failures) != 0 || len(plugins) != 1 {
-		t.Fatalf("plugins %d, failures %v", len(plugins), failures)
-	}
-	defer plugins[0].Close()
-	result, err := plugins[0].call(ctx, "current_time", nil, false)
-	if err != nil || result.IsError || len(result.Content) == 0 {
-		t.Fatalf("call: %v %+v", err, result)
+	plugins, failures := LoadPlugins(ctx, dir, LoadOptions{})
+	if len(plugins) != 0 || len(failures) != 1 || !errors.Is(failures[0], ErrHostPluginDisabled) {
+		t.Fatal(plugins, failures)
 	}
 }
 
@@ -450,9 +451,8 @@ func TestMissingProgramErrorAndMissingProjectDir(t *testing.T) {
 	if len(plugins) != 0 || len(failures) != 1 {
 		t.Fatalf("plugins %d failures %v", len(plugins), failures)
 	}
-	var missing *MissingProgramError
-	if !errors.As(failures[0], &missing) || missing.Plugin != "missing-rt" || missing.Program != missingBin {
-		t.Fatalf("expected MissingProgramError, got %T: %v", failures[0], failures[0])
+	if !errors.Is(failures[0], ErrHostPluginDisabled) {
+		t.Fatal(failures)
 	}
 	for program, want := range map[string]string{
 		"uv":      "https://docs.astral.sh/uv/",
@@ -481,9 +481,8 @@ func TestMissingProgramErrorAndMissingProjectDir(t *testing.T) {
 	if len(failures) != 1 {
 		t.Fatalf("expected 1 failure, got %v", failures)
 	}
-	var noProj *MissingProjectDirError
-	if !errors.As(failures[0], &noProj) || noProj.Plugin != "needs-project" {
-		t.Fatalf("expected MissingProjectDirError, got %T: %v", failures[0], failures[0])
+	if !errors.Is(failures[0], ErrHostPluginDisabled) {
+		t.Fatal(failures)
 	}
 }
 
@@ -524,75 +523,16 @@ func whereAmI(t *testing.T, ctx context.Context, plugin *External, text string) 
 	return out.Text, nil
 }
 
-func TestRestartRunsThePluginForTheNewProject(t *testing.T) {
+func TestProjectChangeCannotStartThirdPartyHostPlugin(t *testing.T) {
 	root := t.TempDir()
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	writeProjectPlugin(t, root, "scoped", "--root", "${PROJECT_DIR}")
-	writeProjectPlugin(t, root, "plain", "--fixed")
-
-	// No project open: the scoped plugin is reported and kept, not running.
-	plugins, failures := LoadPlugins(ctx, root, LoadOptions{})
-	defer func() {
-		for _, plugin := range plugins {
-			plugin.Close()
-		}
-	}()
-	if len(plugins) != 2 || len(failures) != 1 {
-		t.Fatalf("plugins %d failures %v", len(plugins), failures)
-	}
-	if _, ok := errors.AsType[*MissingProjectDirError](failures[0]); !ok {
-		t.Fatalf("failure %v", failures[0])
-	}
-	byName := map[string]*External{}
-	for _, plugin := range plugins {
-		byName[plugin.Manifest.Name] = plugin
-	}
-	scoped, plain := byName["scoped"], byName["plain"]
-	if scoped.Running() || len(scoped.Tools()) != 0 || !scoped.UsesProjectDir() || !plain.Running() || plain.UsesProjectDir() {
-		t.Fatalf("scoped running=%v tools=%v plain running=%v", scoped.Running(), scoped.Tools(), plain.Running())
-	}
-
-	// A project opens: the waiting plugin starts with it.
-	if err := scoped.Restart(ctx, func() string { return "/p/one" }); err != nil {
+	dir := writeProjectPlugin(t, root, "scoped", "--root", "${PROJECT_DIR}")
+	manifest, err := LoadManifest(dir)
+	if err != nil {
 		t.Fatal(err)
 	}
-	first, err := whereAmI(t, ctx, scoped, "")
-	if err != nil || !strings.HasPrefix(first, "--root /p/one|") {
-		t.Fatalf("first project: %q %v", first, err)
-	}
-	plainBefore, _ := whereAmI(t, ctx, plain, "")
-
-	// Switching projects restarts it with the new folder while a call to
-	// another plugin carries on.
-	slow := make(chan error, 1)
-	go func() {
-		_, err := whereAmI(t, ctx, plain, "slow")
-		slow <- err
-	}()
-	time.Sleep(100 * time.Millisecond)
-	if err := scoped.Restart(ctx, func() string { return "/p/two" }); err != nil {
+	plugin := &External{Manifest: manifest, Dir: dir}
+	if err := plugin.Restart(t.Context(), func() string { return root }); !errors.Is(err, ErrHostPluginDisabled) {
 		t.Fatal(err)
-	}
-	second, err := whereAmI(t, ctx, scoped, "")
-	if err != nil || !strings.HasPrefix(second, "--root /p/two|") || second == first {
-		t.Fatalf("second project: %q %v", second, err)
-	}
-	if err := <-slow; err != nil {
-		t.Fatalf("other plugin's call was interrupted: %v", err)
-	}
-	if plainAfter, _ := whereAmI(t, ctx, plain, ""); plainAfter != plainBefore {
-		t.Fatalf("plugin without the placeholder restarted: %q -> %q", plainBefore, plainAfter)
-	}
-
-	// No shared project: it stops and offers nothing rather than running
-	// somewhere else.
-	err = scoped.Restart(ctx, func() string { return "" })
-	if _, ok := errors.AsType[*MissingProjectDirError](err); !ok {
-		t.Fatalf("restart without a project: %v", err)
-	}
-	if scoped.Running() || len(scoped.Tools()) != 0 {
-		t.Fatalf("still running=%v tools=%v", scoped.Running(), scoped.Tools())
 	}
 }
 
@@ -608,7 +548,7 @@ func TestPluginPromptsAreForwardedAndFallbackGenerated(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	plugins, failures := LoadPlugins(ctx, root, LoadOptions{
+	plugins, failures := LoadPlugins(ctx, root, LoadOptions{Guest: fixtureGuest, Version: "1.0.0",
 		Taken:        []string{"run_command"},
 		TakenPrompts: []string{"commands"},
 	})
@@ -702,5 +642,30 @@ func TestPluginPromptsAreForwardedAndFallbackGenerated(t *testing.T) {
 	// Runtime prompt output containing a reserved word is rejected.
 	if _, err := session.GetPrompt(ctx, &mcp.GetPromptParams{Name: "leaky_prompt"}); err == nil {
 		t.Fatal("expected leaky_prompt returning reserved wording to be refused")
+	}
+}
+
+func TestBundledHostPluginDigestCheckedBeforeAnyCallback(t *testing.T) {
+	root := t.TempDir()
+	if _, err := InstallDefaultPlugin("use-cage", root); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "use-cage")
+	m, err := LoadManifest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(dir, "server.py"), []byte("# changed fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	p := &External{Manifest: m, Dir: dir, Env: func(context.Context) ([]string, error) { calls++; return nil, nil }}
+	if err = p.Start(t.Context()); !errors.Is(err, ErrHostPluginDisabled) || calls != 0 {
+		t.Fatal(err, calls)
+	}
+	p.Manifest.Name = "third-party"
+	p.Spawn = func(context.Context) (*exec.Cmd, error) { calls++; return nil, errors.New("unexpected start") }
+	if err = p.Start(t.Context()); !errors.Is(err, ErrHostPluginDisabled) || calls != 0 {
+		t.Fatal(err, calls)
 	}
 }

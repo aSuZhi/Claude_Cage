@@ -1,14 +1,9 @@
 package workbench
 
 import (
-	"archive/tar"
 	"bufio"
-	"bytes"
-	"compress/gzip"
-	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,7 +15,6 @@ import (
 	"time"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
-	"github.com/Lee-xeo/Claude-Cage/internal/version"
 )
 
 func TestHostToolDirsListsTheCurrentProjectFirst(t *testing.T) {
@@ -204,10 +198,10 @@ func TestHostToolsViewListsPluginFolders(t *testing.T) {
 	if want := []string{"commands", "broken", "clock", "renamed"}; !reflect.DeepEqual(names, want) {
 		t.Fatalf("plugins %v, want %v", names, want)
 	}
-	if clock := byName["clock"]; clock.Loaded || !clock.Supported || clock.Problem != "" || clock.Version != "1.0.0" || clock.Permissions == nil {
+	if clock := byName["clock"]; clock.Loaded || clock.Supported || clock.Problem == "" || clock.Version != "1.0.0" || clock.Permissions == nil {
 		t.Fatalf("clock %+v", clock)
 	}
-	if !byName["clock"].Enabled || !byName["commands"].Enabled {
+	if byName["clock"].Enabled || !byName["commands"].Enabled {
 		t.Fatalf("plugins start turned on: %+v", view.Plugins)
 	}
 	if err := s.setHostPluginOn("clock", false); err != nil {
@@ -228,7 +222,7 @@ func TestHostToolsViewListsPluginFolders(t *testing.T) {
 			t.Fatalf("%s still shown as on", plugin.Name)
 		}
 	}
-	if err := s.setHostPluginOn("clock", true); err != nil || s.preferences.HostPluginsOff != "commands" {
+	if err := s.setHostPluginOn("clock", true); !errors.Is(err, hostbridge.ErrHostPluginDisabled) || s.preferences.HostPluginsOff != "clock,commands" {
 		t.Fatalf("off %v: %v", s.preferences.HostPluginsOff, err)
 	}
 	if view.Catalog == nil || len(view.Catalog) != 0 {
@@ -251,102 +245,23 @@ func TestHostToolsViewListsPluginFolders(t *testing.T) {
 	}
 }
 
-// A newer version replaces the installed one, which is kept aside; when the
-// new one cannot be installed the old one is put back.
-func TestMarketViewKeepsListingAttribution(t *testing.T) {
+func TestOfflineMarketListsNothingAndRefusesRemoteIcons(t *testing.T) {
 	s := &Server{profile: t.TempDir()}
-	s.hostMarket.fetched = time.Now()
-	s.hostMarket.entries = []hostbridge.MarketEntry{
-		{
-			Name:   "official",
-			Author: &hostbridge.MarketAuthor{Name: "Lee-xeo", Official: true},
-			I18n:   map[string]hostbridge.LocalizedText{"zh-CN": {DisplayName: "官方插件", Description: "官方说明"}},
-		},
-		{Name: "community", Author: &hostbridge.MarketAuthor{Name: "Lin"}},
-		{Name: "legacy"},
-	}
-	recorder := httptest.NewRecorder()
-	s.getHostMarket(recorder, httptest.NewRequest(http.MethodGet, "/api/host-tools/market", nil))
-	var view struct {
-		Entries []struct {
-			Author *hostbridge.MarketAuthor             `json:"author"`
-			I18n   map[string]hostbridge.LocalizedText `json:"i18n"`
-		} `json:"entries"`
-	}
-	if err := json.Unmarshal(recorder.Body.Bytes(), &view); err != nil || len(view.Entries) != len(s.hostMarket.entries) {
-		t.Fatalf("unexpected market response: %s", recorder.Body.String())
-	}
-	for i, entry := range view.Entries {
-		if !reflect.DeepEqual(entry.Author, s.hostMarket.entries[i].Author) {
-			t.Errorf("%s: got author %+v, want %+v", s.hostMarket.entries[i].Name, entry.Author, s.hostMarket.entries[i].Author)
+	for _, path := range []string{"/api/host-tools/market", "/api/host-tools/market?refresh=1"} {
+		rec := httptest.NewRecorder()
+		s.getHostMarket(rec, httptest.NewRequest("GET", path, nil))
+		var result struct {
+			Disabled bool
+			Entries  []json.RawMessage
 		}
-		if !reflect.DeepEqual(entry.I18n, s.hostMarket.entries[i].I18n) {
-			t.Errorf("%s: got i18n %+v, want %+v", s.hostMarket.entries[i].Name, entry.I18n, s.hostMarket.entries[i].I18n)
+		if json.Unmarshal(rec.Body.Bytes(), &result) != nil || !result.Disabled || len(result.Entries) != 0 {
+			t.Fatal(rec.Body.String())
 		}
 	}
-}
-
-func TestInstallFromMarketReplacesAndRestores(t *testing.T) {
-	manifest := func(version string) string {
-		return `{"name":"notes","version":"` + version + `","description":"Notes.","permissions":[],"command":["python3","server.py"]}`
-	}
-	pack := func(version string) []byte {
-		var packed bytes.Buffer
-		compressed := gzip.NewWriter(&packed)
-		archive := tar.NewWriter(compressed)
-		body := manifest(version)
-		_ = archive.WriteHeader(&tar.Header{Name: "notes/plugin.json", Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(body))})
-		_, _ = archive.Write([]byte(body))
-		_ = archive.Close()
-		_ = compressed.Close()
-		return packed.Bytes()
-	}
-	good := pack("2.0.0")
-	digest := sha256.Sum256(good)
-	served := good
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(served) }))
-	defer server.Close()
-	previous := hostbridge.CommunityMarket
-	hostbridge.CommunityMarket = hostbridge.Market{IndexURL: server.URL + "/index.json", ArchivePrefix: server.URL + "/dist/"}
-	defer func() { hostbridge.CommunityMarket = previous }()
-
-	s := &Server{profile: t.TempDir()}
-	s.hostMarket.fetched = time.Now()
-	s.hostMarket.entries = []hostbridge.MarketEntry{{Name: "notes", Version: "2.0.0", Permissions: []string{},
-		Archive: server.URL + "/dist/notes-2.0.0.tar.gz", SHA256: hex.EncodeToString(digest[:]), Bytes: int64(len(good))}}
-	installed := filepath.Join(s.hostPluginDir(), "notes")
-	if err := os.MkdirAll(installed, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(installed, hostbridge.ManifestFile), []byte(manifest("1.0.0")), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	version := func() string {
-		m, err := hostbridge.LoadManifest(installed)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return m.Version
-	}
-	if err := s.installFromMarket(context.Background(), "notes", false); err == nil || version() != "1.0.0" {
-		t.Fatalf("replaced without being asked: %v", err)
-	}
-	served = pack("3.0.0") // not what the list's digest is for
-	if err := s.installFromMarket(context.Background(), "notes", true); err == nil || version() != "1.0.0" {
-		t.Fatalf("a failed update did not put the old version back: %v", err)
-	}
-	if kept, _ := filepath.Glob(filepath.Join(s.profile, "plugins-removed", "*")); len(kept) != 0 {
-		t.Fatalf("old version left aside after being restored: %v", kept)
-	}
-	served = good
-	if err := s.installFromMarket(context.Background(), "notes", true); err != nil || version() != "2.0.0" {
-		t.Fatalf("update: %v", err)
-	}
-	if kept, _ := filepath.Glob(filepath.Join(s.profile, "plugins-removed", "notes-*", hostbridge.ManifestFile)); len(kept) != 1 {
-		t.Fatalf("old version was not kept: %v", kept)
-	}
-	if err := s.installFromMarket(context.Background(), "missing", false); err == nil {
-		t.Fatal("installed a plugin the list does not have")
+	rec := httptest.NewRecorder()
+	s.hostPluginIcon(rec, httptest.NewRequest("GET", "/api/host-tools/icon?market=1&name=use-cage", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatal(rec.Code)
 	}
 }
 
@@ -416,73 +331,5 @@ func TestMissingProgramMessageAndProjectPlaceholderHelpers(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("blender not found in hostToolsView")
-	}
-}
-
-func TestMarketFloatingViewFloorRejectsUpdateBeforeDownload(t *testing.T) {
-	prevVersion := version.Version
-	version.Version = "0.2.0"
-	defer func() { version.Version = prevVersion }()
-
-	downloaded := false
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		downloaded = true
-		http.Error(w, "unexpected download", http.StatusInternalServerError)
-	}))
-	defer server.Close()
-	previous := hostbridge.CommunityMarket
-	hostbridge.CommunityMarket = hostbridge.Market{IndexURL: server.URL + "/index.json", ArchivePrefix: server.URL + "/dist/"}
-	defer func() { hostbridge.CommunityMarket = previous }()
-
-	s := &Server{profile: t.TempDir()}
-	s.hostMarket.fetched = time.Now()
-	s.hostMarket.entries = []hostbridge.MarketEntry{{
-		Name:        "system-status",
-		Version:     "0.2.0",
-		Kind:        hostbridge.KindGuest,
-		Permissions: []string{},
-		Engines:     &hostbridge.Engines{Cage: ">=0.2.0"},
-		Contributes: &hostbridge.Contributes{
-			Views: []hostbridge.View{{
-				ID:           "status",
-				Title:        "System Status",
-				Entry:        "view/index.html",
-				Presentation: hostbridge.ViewPresentationFloating,
-				Width:        316,
-				Height:       286,
-			}},
-		},
-		Archive: server.URL + "/dist/system-status-0.2.0.tar.gz",
-		SHA256:  strings.Repeat("a", 64),
-		Bytes:   128,
-	}}
-	installed := filepath.Join(s.hostPluginDir(), "system-status")
-	if err := os.MkdirAll(installed, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	oldManifest := `{"name":"system-status","version":"0.1.0","description":"Status.","permissions":[],"engines":{"cage":">=0.1.9"},"kind":"guest","contributes":{"mcpServers":[{"id":"status","command":["python3","server.py"]}]}}`
-	if err := os.WriteFile(filepath.Join(installed, hostbridge.ManifestFile), []byte(oldManifest), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	rec := httptest.NewRecorder()
-	s.getHostMarket(rec, httptest.NewRequest(http.MethodGet, "/api/host-tools/market", nil))
-	var view struct {
-		Entries []hostMarketEntryView `json:"entries"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil || len(view.Entries) != 1 {
-		t.Fatalf("unexpected market response: %s", rec.Body.String())
-	}
-	if view.Entries[0].Supported || !view.Entries[0].Update || view.Entries[0].Problem == "" {
-		t.Fatalf("expected unsupported floating update on 0.2.0, got %+v", view.Entries[0])
-	}
-	if err := s.installFromMarket(context.Background(), "system-status", true); err == nil {
-		t.Fatal("expected installFromMarket to reject floating view on 0.2.0")
-	}
-	if downloaded {
-		t.Fatal("installFromMarket downloaded archive before checking feature engine floor")
-	}
-	if m, err := hostbridge.LoadManifest(installed); err != nil || m.Version != "0.1.0" {
-		t.Fatalf("existing plugin was disturbed: %+v %v", m, err)
 	}
 }

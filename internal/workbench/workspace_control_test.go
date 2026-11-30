@@ -116,6 +116,8 @@ func TestWorkspaceControlBridgeSecurityAndEndToEndMCP(t *testing.T) {
 
 	// Sensitive/unknown preference fields must be strictly rejected.
 	for _, badBody := range []string{
+		`{"claude_permission_mode":"bypassPermissions"}`,
+		`{"claude_terminal_command":"claude --dangerously-skip-permissions"}`,
 		`{"host_tools":true}`,
 		`{"workspace":"/etc"}`,
 		`{"host_plugins_off":""}`,
@@ -211,6 +213,9 @@ func TestWorkspaceControlBridgeSecurityAndEndToEndMCP(t *testing.T) {
 		t.Fatalf("preferences not persisted: %+v", s.preferences)
 	}
 
+	if _, denied := callMCP("workspace_update_preferences", map[string]any{"claude_permission_mode": "bypassPermissions"}); !denied || permissionModeOrDefault(s.preferences.ClaudePermissionMode) != "default" {
+		t.Fatal("workspace tool changed Claude permissions")
+	}
 	// Read status via MCP and confirm neutral output reflects updates.
 	statusOut, isErr := callMCP("workspace_get_status", map[string]any{})
 	if isErr {

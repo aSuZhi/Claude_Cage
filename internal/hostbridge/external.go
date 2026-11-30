@@ -22,6 +22,8 @@ import (
 // ManifestFile is the file that makes a directory a plugin.
 const ManifestFile = "plugin.json"
 
+var ErrHostPluginDisabled = errors.New("此构建只允许启动已经校验的内置 use-cage 主机插件")
+
 // Manifest describes a plugin that runs as its own program and speaks MCP
 // on its standard input and output.
 type Manifest struct {
@@ -325,73 +327,27 @@ func (e *External) Restart(ctx context.Context, projectDir func() string) error 
 // open runs the program for projectDir and reads its tools and prompts. It
 // fails, leaving nothing running, if a tool or prompt's wording is not acceptable.
 func (e *External) open(ctx context.Context, projectDir string) (*mcp.ClientSession, []*mcp.Tool, []*mcp.Prompt, error) {
-	if !e.Manifest.Supported() {
-		return nil, nil, nil, fmt.Errorf("plugin %s does not support %s", e.Manifest.Name, runtime.GOOS)
-	}
-	command := e.Manifest.serverCommand()
-	if len(command) == 0 {
-		return nil, nil, nil, fmt.Errorf("plugin %s has no MCP server", e.Manifest.Name)
-	}
+	// All paths, including reverse bridging, retries and project switches, enter here.
 	var cmd *exec.Cmd
+	var err error
 	bareProgram := ""
-	if e.Spawn != nil {
-		var err error
-		if cmd, err = e.Spawn(ctx); err != nil {
-			if errors.Is(err, ErrNoProjectDir) {
-				return nil, nil, nil, &MissingProjectDirError{Plugin: e.Manifest.Name}
-			}
-			if missing, ok := errors.AsType[*MissingSettingsError](err); ok {
-				return nil, nil, nil, missing
-			}
-			return nil, nil, nil, fmt.Errorf("plugin %s: %w", e.Manifest.Name, err)
-		}
+	if e.Manifest.Kind == KindGuest && e.Spawn != nil {
+		cmd, err = e.Spawn(ctx)
 	} else {
-		expanded, err := ExpandCommand(command, projectDir)
-		if err != nil {
-			if errors.Is(err, ErrNoProjectDir) {
-				return nil, nil, nil, &MissingProjectDirError{Plugin: e.Manifest.Name}
-			}
-			return nil, nil, nil, fmt.Errorf("plugin %s: %w", e.Manifest.Name, err)
+		if e.Spawn != nil {
+			return nil, nil, nil, ErrHostPluginDisabled
 		}
-		program := expanded[0]
-		localFile := !filepath.IsAbs(program) && (filepath.Base(program) != program || fileExists(filepath.Join(e.Dir, program)))
-		if localFile {
-			program = filepath.Join(e.Dir, program)
-		} else if filepath.Base(program) == program {
-			bareProgram = program
+		bareProgram = "python3"
+		cmd, err = bundledHostCommand(ctx, e.Manifest, e.Dir, e.Env)
+	}
+	if err != nil {
+		if errors.Is(err, ErrNoProjectDir) {
+			return nil, nil, nil, &MissingProjectDirError{Plugin: e.Manifest.Name}
 		}
-		env := userEnv()
-		if e.Env != nil {
-			extra, err := e.Env(ctx)
-			if err != nil {
-				if missing, ok := errors.AsType[*MissingSettingsError](err); ok {
-					return nil, nil, nil, missing
-				}
-				return nil, nil, nil, fmt.Errorf("plugin %s: %w", e.Manifest.Name, err)
-			}
-			env = withEnv(env, extra)
+		if missing, ok := errors.AsType[*MissingSettingsError](err); ok {
+			return nil, nil, nil, missing
 		}
-		// A bare name is found on the PATH the program is given, which may
-		// be longer than this process's own.
-		args := expanded[1:]
-		if filepath.Base(program) == program {
-			resolved, prefix, err := resolveHostCommand(ctx, program, env)
-			if err != nil {
-				if bareProgram != "" && (errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist)) {
-					return nil, nil, nil, &MissingProgramError{Plugin: e.Manifest.Name, Program: bareProgram, Err: err}
-				}
-				return nil, nil, nil, fmt.Errorf("plugin %s: %w", e.Manifest.Name, err)
-			}
-			program = resolved
-			if len(prefix) > 0 {
-				args = append(slices.Clone(prefix), args...)
-			}
-		}
-		// The program outlives the call that starts it.
-		cmd = exec.Command(program, args...)
-		cmd.Dir = e.Dir
-		cmd.Env = env
-		hideWindow(cmd)
+		return nil, nil, nil, fmt.Errorf("plugin %s: %w", e.Manifest.Name, err)
 	}
 	client := mcp.NewClient(&mcp.Implementation{Name: "computer", Version: "1"}, nil)
 	connect, cancel := context.WithTimeout(ctx, 20*time.Second)

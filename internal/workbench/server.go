@@ -123,7 +123,6 @@ type Server struct {
 	hostCLIBrowser                                   hostCLIFocus
 	hostTools                                        *hostTools
 	hostToolsRemoved                                 bool
-	hostMarket                                       hostMarketCache
 	hostGrants                                       *hostGrants
 	hostGrantsOnce                                   sync.Once
 	remoteApprovals                                  remoteApprovalHub
@@ -914,7 +913,10 @@ func (s *Server) proposedWithOptions(w http.ResponseWriter, r *http.Request) (sa
 	}
 	// Older clients omit preferences introduced after their release.
 	s.mu.Lock()
-	input.MobileRelay = s.preferences.MobileRelay
+	previousMode := permissionModeOrDefault(s.preferences.ClaudePermissionMode)
+	input.ClaudePermissionMode = previousMode
+	previousRelay := s.preferences.MobileRelay
+	input.MobileRelay = previousRelay
 	input.BalancedDisplay = s.preferences.BalancedDisplay
 	input.ProjectFileCache = s.preferences.ProjectFileCache
 	input.ReuseClaudeLogin = s.preferences.ReuseClaudeLogin
@@ -933,6 +935,14 @@ func (s *Server) proposedWithOptions(w http.ResponseWriter, r *http.Request) (sa
 		input.DNSBootstrapURLs = current.DNS.BootstrapURLs()
 	}
 	if !readJSON(w, r, &input) {
+		return savedProfile{}, false, false
+	}
+	if !validClaudePermissionMode(input.ClaudePermissionMode) {
+		requestError(w, errors.New("Claude 权限模式无效"))
+		return savedProfile{}, false, false
+	}
+	if (input.ClaudePermissionMode != previousMode || input.MobileRelay != previousRelay) && (r.URL.Path != "/api/settings" || r.Header.Get("X-Cage-Untrusted-Settings") != "" || !s.hasPluginControlView(r)) {
+		http.Error(w, "请在本机工作台设置中更改 Claude 权限或中继地址", http.StatusForbidden)
 		return savedProfile{}, false, false
 	}
 	// The tools that act on this computer have their own route, open only to
@@ -1049,6 +1059,13 @@ func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
 	// the environment keeps running with the other setting.
 	v.Config.TLSClientHelloSplit = v.Preferences.TLSClientHelloSplit
 	s.launchRequest(w, r, "restore", func() error {
+		// A network/environment rollback is not approval to change a terminal's
+		// trust defaults or reactivate a previously selected relay.
+		s.mu.Lock()
+		v.Preferences.ClaudePermissionMode = s.preferences.ClaudePermissionMode
+		v.Preferences.ClaudeTerminalCommand = s.preferences.ClaudeTerminalCommand
+		v.Preferences.MobileRelay = s.preferences.MobileRelay
+		s.mu.Unlock()
 		if err := s.apply(v, false); err != nil {
 			return err
 		}

@@ -180,6 +180,12 @@ class Broker:
                 request['busy'] = False
             if not accepted:
                 shutil.rmtree(directory, ignore_errors=True)
+                # Cancellation can race an open writer on filesystems that
+                # cannot remove an open file. Retry now that the handle is closed.
+                with self.lock:
+                    cancelled = self.requests.get(key) is not request
+                if cancelled:
+                    shutil.rmtree(directory.parent, ignore_errors=True)
 
     def finish(self, key):
         with self.lock:

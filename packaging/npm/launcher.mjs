@@ -1,9 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { constants, tmpdir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { constants } from 'node:os';
+import { isAbsolute } from 'node:path';
 import { promisify } from 'node:util';
-import { downloadPlan, makePlan, parseArgs } from '../../www/public/agent-bootstrap.mjs';
 import { compareVersions, parseVersion } from './version.mjs';
 
 const run = promisify(execFile);
@@ -32,18 +30,9 @@ function showLauncherHelp() {
   cage account rename 03 sarah   Name account 03 so you can run cage sarah.
   cage login             Sign in to Claude in the Cage browser.
   cage start | up | stop | restart | status   Manage the local environment.
-  cage version           Install or use the native Cage application and print its version.
-  cage update --check    Check for a release without installing.
+  cage version           Print the installed local Cage version.
+  cage update --check    Show the disabled host update policy.
   Installation guide: ${installationGuide}`);
-}
-
-function fetchOfficial(url, options) {
-  const target = new URL(url);
-  if (target.protocol !== 'https:' || target.port || target.username || target.password ||
-      !['github.com', 'api.github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com'].includes(target.hostname)) {
-    throw new Error('The release redirect is outside the official distribution service.');
-  }
-  return fetch(target, options);
 }
 
 async function installedVersion(executable) {
@@ -76,43 +65,15 @@ async function nativeHelp(adapter) {
   return capabilities.accounts ? { executable, help: capabilities.help } : null;
 }
 
-function workbenchUpdateRequired(installed) {
-  return new Error(`Cage ${installed} 尚未提供终端更新命令。请通过现有工作台的更新入口升级，再重试。`);
-}
-
 function accountRoutingRequired(installed) {
   return new Error(`Cage ${installed} 尚未支持按名称选择 Claude 账号。请在 Cage 工作台更新应用，再重试。`);
 }
 
-async function verifyInstallation(executable, version, existing, update, accounts) {
-  const installed = await installedVersion(executable);
-  if (existing && compareVersions(installed, version) < 0) {
-    throw new Error(`Cage ${version} or later is required. Complete the native update, then retry.`);
-  }
-  if (!existing && installed !== version) {
-    throw new Error(`The installed Cage reports ${installed}; the npm package requested ${version}.`);
-  }
-  if (update || accounts) {
-    const capabilities = await nativeCapabilities(executable, installed);
-    if (update && !capabilities.update) throw workbenchUpdateRequired(installed);
-    if (accounts && !capabilities.accounts) throw accountRoutingRequired(installed);
-  }
-  return executable;
-}
-
-async function pinnedRelease(options, planFor) {
-  const plan = await planFor(options, fetchOfficial);
-  if (plan.release !== options.version || plan.unsigned || !Number.isSafeInteger(plan.size) || plan.size <= 0 || plan.size > 2 ** 31) {
-    throw new Error('The release does not match this npm package or exceeds the supported installer size.');
-  }
-  return plan;
-}
-
-export async function nativeCommand(version, adapter, args = [], planFor = makePlan, download = downloadPlan) {
+export async function nativeCommand(version, adapter, args = []) {
   const first = args[0];
   const update = first === 'update';
   if (update && args.length === 2 && ['-h', '--help'].includes(args[1])) {
-    console.log(`${updateUsage}\n  --check  Check for a release without installing.\n  --yes    Confirm installation.`);
+    console.log(`${updateUsage}\n  --check  Show the disabled host update policy.\n  --yes    Confirm installation.`);
     return null;
   }
   if (update && args.slice(1).some(arg => !['--check', '--yes', '-y'].includes(arg))) {
@@ -126,61 +87,23 @@ export async function nativeCommand(version, adapter, args = [], planFor = makeP
     else return native.executable;
     return null;
   }
-  const checkOnly = update && args.includes('--check');
+  if (update || first === 'app-update') {
+    if (update && args.includes('--check')) { console.log('此构建已关闭宿主应用更新'); return null; }
+    throw new Error('此构建已关闭宿主应用更新');
+  }
   const debugHostAgent = first === '--debug' && args.find(arg => arg !== '--debug') === 'hostagent';
   if (!first || /\s/u.test(first) || (first.startsWith('-') && !legacyManagement.has(first) && !debugHostAgent)) {
     throw Object.assign(new Error('请用 cage claude [args...] 传入提示词或 Claude Code 参数，或用 cage <name> [args...] 为本次调用选择账号。'), { exitCode: 2 });
   }
   const accounts = !update && !legacyManagement.has(first) && !debugHostAgent;
-  const options = parseArgs(['plan', '--version', version]);
   const existing = await adapter.findInstallation();
-  let installed;
-  if (existing) {
-    installed = await installedVersion(existing);
-    if (compareVersions(installed, cliFloor) >= 0) {
-      const ready = compareVersions(installed, version) >= 0;
-      const usesNativeUpdater = !ready && Boolean(adapter.upgradeExisting);
-      const capabilities = update || usesNativeUpdater || (ready && accounts)
-        ? await nativeCapabilities(existing, installed) : undefined;
-      if (update || usesNativeUpdater) {
-        const supported = capabilities.update;
-        if (supported && update) return existing;
-        if (!supported && !checkOnly && (ready || usesNativeUpdater)) throw workbenchUpdateRequired(installed);
-      }
-      if (!update && ready) {
-        if (accounts && !capabilities.accounts) throw accountRoutingRequired(installed);
-        return existing;
-      }
-    }
+  if (!existing) throw new Error('请先安装经过审核的本地 Cage 构建。');
+  const installed = await installedVersion(existing);
+  if (compareVersions(installed, cliFloor) < 0 || compareVersions(installed, version) < 0) {
+    throw new Error('请先手动安装所需版本的本地 Cage 构建。');
   }
-  if (checkOnly) {
-    console.log(installed ? `本机 Cage ${installed} 尚未提供终端更新检查。` : '本机尚未安装原生 Cage。');
-    console.log(`此 npm 包对应 Cage ${version}。安装说明见 ${installationGuide}`);
-    const plan = await pinnedRelease(options, planFor);
-    console.log(`已确认当前平台的官方发行包 ${plan.asset} 可用。`);
-    return null;
-  }
-  if (compareVersions(version, cliFloor) < 0) {
-    throw new Error('The terminal launcher requires Cage 0.2.2 or later. Install the claude-cage npm package for that release once it is published.');
-  }
-  if (existing && adapter.upgradeExisting) {
-    const executable = await adapter.upgradeExisting(existing, installed, version);
-    return verifyInstallation(executable, version, existing, update, accounts);
-  }
-  console.error(`Preparing the official Cage ${version} application for ${options.platform}…`);
-  const plan = await pinnedRelease(options, planFor);
-  let directory;
-  try {
-    let installer = plan;
-    if (process.platform !== 'linux') {
-      directory = await mkdtemp(join(tmpdir(), 'claude-cage-npm-'));
-      installer = await download(plan, directory, fetchOfficial);
-    }
-    const executable = await adapter.installRelease(installer, existing);
-    return await verifyInstallation(executable, version, existing, update, accounts);
-  } finally {
-    if (directory) await rm(directory, { recursive: true, force: true });
-  }
+  if (accounts && !(await nativeCapabilities(existing, installed)).accounts) throw accountRoutingRequired(installed);
+  return existing;
 }
 
 export async function runNative(executable, args) {

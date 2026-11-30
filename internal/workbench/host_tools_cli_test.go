@@ -55,7 +55,7 @@ func TestClaudeRealCLIMCPPromptsAndRelay(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(clockDir, "server.py"), clockSrc, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	clockManifest := `{"name":"clock","displayName":"Clock","version":"0.1.0","description":"Tells the current local time.","permissions":[],"command":["python3","server.py"]}`
+	clockManifest := `{"name":"clock","displayName":"Clock","version":"0.1.0","description":"Tells the current local time.","permissions":[],"kind":"guest","engines":{"cage":">=0.1.0"},"contributes":{"mcpServers":[{"id":"clock","command":["python3","server.py"]}]}}`
 	if err := os.WriteFile(filepath.Join(clockDir, hostbridge.ManifestFile), []byte(clockManifest), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -64,6 +64,12 @@ func TestClaudeRealCLIMCPPromptsAndRelay(t *testing.T) {
 	defer cancel()
 
 	loaded, failures := hostbridge.LoadPlugins(ctx, pluginRoot, hostbridge.LoadOptions{
+		Version: "1.0.0",
+		Guest: func(_ context.Context, _ hostbridge.Manifest, dir string) (*exec.Cmd, error) {
+			cmd := exec.Command("python3", "server.py")
+			cmd.Dir = dir
+			return cmd, nil
+		},
 		Taken:        []string{"run_command", "command_job"},
 		TakenPrompts: []string{hostCommandsPlugin},
 	})

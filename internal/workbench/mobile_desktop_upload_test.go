@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"github.com/Lee-xeo/Claude-Cage/internal/testrelay"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -26,7 +28,7 @@ func TestMobileDesktopPhotoUploadLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	relayHTTP := httptest.NewServer(edge)
+	relayHTTP := testrelay.New(t, edge)
 	t.Cleanup(func() { edge.Close(); relayHTTP.Close() })
 	origin := relayHTTP.URL
 
@@ -103,7 +105,7 @@ func TestMobileDesktopPhotoUploadLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pairReq := httptest.NewRequest(http.MethodPost, s.origin+"/api/mobile-pair", strings.NewReader("{}"))
+	pairReq := httptest.NewRequest(http.MethodPost, s.origin+"/api/mobile-pair", strings.NewReader(fmt.Sprintf(`{"relay":%q}`, origin)))
 	pairReq.Header.Set("Origin", s.origin)
 	pairReq.Header.Set("Content-Type", "application/json")
 	pairReq.AddCookie(&http.Cookie{Name: s.cookieName(), Value: s.session})

@@ -14,8 +14,7 @@ import {
 export function installRemoteInput(
   transport,
   container,
-  { mode, claudeDesktop = false, systemClipboard = () => true, clipboardActive = () => window.cageSharedClipboardActive,
-    syncClipboard = () => window.cageSyncClipboard(), onStatus, onFallback, isActive,
+  { mode, claudeDesktop = false, onStatus, onFallback, isActive,
     insertText, insertComposition, caretRect, surface, inputLabel = "Cage 网页输入", tabId: getTargetId = () => "", pasteContent, preparePaste, setCopyContext, copyText },
 ) {
   const listeners = [],
@@ -68,7 +67,6 @@ export function installRemoteInput(
     isActive() &&
     (nativeOwned || container.contains(document.activeElement) ||
       document.activeElement === target);
-  const sharedClipboard = () => systemClipboard() && clipboardActive();
   const shortcutModifier = () => {
     return physical.has("ControlRight") ? [0xffe4, "ControlRight"] : [0xffe3, "ControlLeft"];
   };
@@ -80,11 +78,6 @@ export function installRemoteInput(
   };
   const prepareCopy = () => {
     if (!isActive() || disposed) return;
-    // The shared clipboard delivers guest copies independently of RFB input.
-    if (sharedClipboard()) {
-      if (copyContext) cancelCopy();
-      return;
-    }
     copyContext = crypto.randomUUID().replaceAll("-", "");
     copyRevision = nativeAvailable() ? native("clipboardRevision").catch(() => undefined) : Promise.resolve(undefined);
     const context = copyContext;
@@ -463,7 +456,6 @@ export function installRemoteInput(
     shortcutKeys(key, shift).forEach(value => transport.sendKey(...value));
   };
   const receiveCopy = async ({ id, text, clipboard, context, document: sourceDocument, error }) => {
-    if (sharedClipboard()) return;
     const valid = () => !disposed && Boolean(copyContext) && context === copyContext && id === getTargetId() && focused() &&
       document.visibilityState !== "hidden" && (nativeOwned || document.hasFocus());
     if (!valid()) return;
@@ -487,7 +479,7 @@ export function installRemoteInput(
       clearTimeout(copyTimer);
       if (nativeAvailable()) {
         if (typeof expected !== "number") throw new Error("无法确认本机剪贴板版本，请重新复制。");
-        const result = await native("clipboardSyncWrite", { ...content, revision: expected });
+        const result = await native("clipboardCopyContent", { ...content, revision: expected });
         if (result?.superseded) { if (valid()) say("本机剪贴板已更新，请重新复制客机内容。"); return; }
       } else if (typeof content.png === "string") {
         const bytes = Uint8Array.from(atob(content.png), character => character.charCodeAt(0));
@@ -517,7 +509,6 @@ export function installRemoteInput(
     copyRequested = true;
     say("正在复制所选文本…");
     clearTimeout(copyTimer);
-    if (sharedClipboard()) { chord(key); copyRequested = false; return; }
     prepareCopy();
     if (copyText) {
       const context = copyContext, id = getTargetId();
@@ -583,31 +574,22 @@ export function installRemoteInput(
   const readAndPaste = () => {
     if (disposed || !isActive()) return;
     flushText();
-    if (sharedClipboard()) {
-      const id = getTargetId();
-      say("正在粘贴…");
-      return transport.runKeyAction(async sendKey => {
-        const before = await caretRect?.();
-        await syncClipboard();
-        const after = await caretRect?.();
-        if (disposed || !isActive() || id !== getTargetId() ||
-            (before?.available && (!after?.available || before.context !== after.context))) {
-          throw new Error("粘贴位置已切换，请回到原输入位置重试");
-        }
-        for (const key of shortcutKeys("v")) await sendKey(...key);
-        say("已粘贴");
-      }).catch(error => say(error.message || "剪贴板尚未同步，请重新复制后重试"));
-    }
+    const id = getTargetId();
     const preparation = preparePaste?.();
-    return receive(readClipboardContent(), preparation);
+    const initial = caretRect?.();
+    // Read during the user's gesture, while reserving the display's input queue.
+    const content = Promise.all([initial, readClipboardContent()]).then(async ([before, value]) => {
+      const after = before?.available ? await caretRect?.() : undefined;
+      if (disposed || !isActive() || id !== getTargetId() ||
+          (before?.available && (!after?.available || before.context !== after.context))) {
+        throw new Error("粘贴位置已切换，请回到原输入位置重试");
+      }
+      return value;
+    });
+    return receive(content, preparation);
   };
   on(transport.events, "clipboard", async (event) => {
     lastText = event.detail.text;
-    if (sharedClipboard()) {
-      copyRequested = false;
-      clearTimeout(copyTimer);
-      return;
-    }
     if (copyRequested) await receiveCopy({ id: getTargetId(), text: lastText, context: copyContext });
   });
   const release = () => {

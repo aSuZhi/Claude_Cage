@@ -25,8 +25,7 @@ import {
   X,
 } from "lucide-react";
 import { api, normalizeURL, native, nativeAvailable } from "./api";
-import { clientKeyboard, clientStorageKey, getClientContext, isRemoteClient, runtimeURL, runtimeSocketURL } from "./client-context.mjs";
-import { shareClipboard } from "./shared-clipboard.mjs";
+import { clientKeyboard, clientStorageKey, getClientContext, isRemoteClient, runtimeURL } from "./client-context.mjs";
 import { RemoteView, TerminalView, Modal } from "./views";
 import { usePasswordVault } from "./password-vault";
 import { SettingsPanel } from "./settings";
@@ -84,7 +83,6 @@ import {
   dispatchDesktopNotification,
   normalizeNotificationPreferences,
 } from "./notifications.mjs";
-import { AppUpdateButton, AppUpdateDialog, useAppUpdates } from "./app-updates";
 import "./appearance.css";
 import { stopAndExit } from "./quit";
 import { useTranslation } from "./interface-language.mjs";
@@ -142,7 +140,6 @@ function App() {
     request?.controller.abort();
   }, []);
   const terminalTrigger = useRef(null);
-  const appUpdates = useAppUpdates();
   const [recoveringEditor, setRecoveringEditor] = useState(false);
   const windowVisible = useWindowVisibility();
   const windowVisibleRef = useRef(windowVisible);
@@ -552,24 +549,8 @@ function App() {
       setProjectRefreshing(false);
     }
   };
-  const clipboardConnection = getClientContext().connection_id;
-  const clipboardRef = useRef(null);
+  const workbenchConnection = getClientContext().connection_id;
   const accountDesktopControl = useRef(null);
-  useEffect(() => {
-    if (!status?.ready || viewingAccountDesktop || !nativeAvailable()) return;
-    const clipboard = shareClipboard({
-      connect: () => new WebSocket(runtimeSocketURL("/clipboard")), native,
-      onStatus: setToast,
-      setActive: active => { window.cageSharedClipboardActive = active; },
-      isVisible: () => windowVisibleRef.current,
-    });
-    clipboardRef.current = clipboard;
-    window.cageSyncClipboard = () => clipboard.sync();
-    return () => { clipboardRef.current = null; clipboard.dispose(); delete window.cageSyncClipboard; };
-  }, [status?.ready, viewingAccountDesktop, clipboardConnection]);
-  useEffect(() => {
-    clipboardRef.current?.setVisible(windowVisible);
-  }, [windowVisible]);
   const desktopFiles = useDesktopFiles(Boolean(status?.ready), notify, desktopOpen && !settingsOpen && !managementPage && !storageRecovery && windowVisible, windowVisible);
   const downloads = [...(browser.downloads || []), ...desktopFiles.downloads];
   useDownloadNotifications(downloads, notify, Boolean(browser.uploads?.length || desktopFiles.uploads.length));
@@ -1270,7 +1251,7 @@ function App() {
     return () => {
       stream.close();
     };
-  }, [status?.ready, clipboardConnection]);
+  }, [status?.ready, workbenchConnection]);
   useEffect(() => {
     if (!status?.ready) return;
     const stream = new EventSource(runtimeURL("/browser/events"));
@@ -1796,7 +1777,6 @@ function App() {
     onRecover={() => recoverEditor(tab)} />;
   const dialogs = (
     <>
-      <AppUpdateDialog updates={appUpdates} onStatus={setStatus} />
       {dialog && (
         <Modal
           title={dialog.title}
@@ -1972,7 +1952,6 @@ function App() {
               pages, pageOpen: managementPage === "plugin-view" ? pluginView : "",
               floatingOpen: floatingPages.map(page => page.key), onView: openPluginView,
               desktopRunning: pluginDesktopRunning, onDesktopStop: stopPluginDesktopApp } : null}
-            updateAction={<AppUpdateButton updates={appUpdates} />}
             workspace={selectedProject || status.workspace}
             projects={projects}
             projectGroups={groups}
@@ -2440,7 +2419,6 @@ function App() {
             )}
           </main>
           <footer className="status-bar">
-            {sidebarCollapsed && <AppUpdateButton updates={appUpdates} />}
             <button onClick={() => setSafetyOpen(true)} title={tr("网络与隔离检查")}>
               <EnvironmentShield
                 size={14}

@@ -22,26 +22,10 @@ for (const platform of ["darwin", "windows", "linux"]) {
   });
   const { page, browser, errors } = fixture;
   try {
-    await page.waitForFunction(() => document.querySelector(".app-update-button") || !document.querySelector(".loading-screen"));
-    if (platform === "linux") {
-      await page.clock.fastForward(7*60*60*1000);
-      assert.ok(calls.includes("check"), "Linux can check for newer system packages");
-      assert.ok(calls.every(operation => ["status", "check"].includes(operation)), "Linux must keep system package installation manual");
-      assert.equal(await page.locator(".app-update-button").count(), 0, "no automatic installation is offered");
-    } else {
-      await page.getByRole("button", { name: "等待重试更新", exact: true }).waitFor();
-      assert.ok(await page.getByRole("button", { name: "等待重试更新", exact: true }).isDisabled());
-      assert.deepEqual(calls, ["status"], "startup must respect the native retry deadline");
-      await page.clock.fastForward(6*60*1000);
-      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-      assert.deepEqual(calls, ["status"], "the five-minute timer and focus must not bypass cooldown");
-      await page.clock.fastForward(53*60*1000);
-      assert.deepEqual(calls, ["status"], "must not retry before the server deadline");
-      await page.clock.fastForward(2*60*1000);
-      await page.waitForFunction(() => !document.querySelector(".app-update-button"));
-      assert.deepEqual(calls, ["status", "check"], "retry once when the server deadline passes");
-    }
-    assert.deepEqual(errors, []);
-    console.log(`PASS: ${platform} update cooldown`);
+    await page.reload();
+    await page.getByRole("heading",{name:"Claude Cage"}).waitFor();
+    await page.clock.fastForward(7*60*60*1000);
+    assert.deepEqual(calls,[]);
+    assert.equal(await page.locator(".app-update-button").count(),0);
   } finally { await browser.close(); }
 }

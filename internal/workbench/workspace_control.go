@@ -8,7 +8,6 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -305,35 +304,10 @@ func (b *workspaceControlBridge) handleAppearance(w http.ResponseWriter, r *http
 }
 
 func (b *workspaceControlBridge) handlePreferences(w http.ResponseWriter, r *http.Request) {
-	var patch struct {
-		BalancedDisplay       *bool   `json:"balanced_display"`
-		Clock12Hour           *bool   `json:"clock_12_hour"`
-		AutoTimezone          *bool   `json:"auto_timezone"`
-		AutoLanguage          *bool   `json:"auto_language"`
-		ProjectFileCache      *bool   `json:"project_file_cache"`
-		BrowserHomeURL        *string `json:"browser_home_url"`
-		ClaudeTerminalCommand *string `json:"claude_terminal_command"`
-	}
-	if err := decodeStrictJSON(r, &patch, 64<<10); err != nil {
+	patch, err := readWorkspacePreferencePatch(r)
+	if err != nil {
 		http.Error(w, "invalid preferences update: "+err.Error(), http.StatusBadRequest)
 		return
-	}
-	if patch.BrowserHomeURL != nil {
-		raw := strings.TrimSpace(*patch.BrowserHomeURL)
-		parsed, err := url.Parse(raw)
-		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || len(raw) > 2048 {
-			http.Error(w, "browser_home_url must be a valid http or https URL", http.StatusBadRequest)
-			return
-		}
-		*patch.BrowserHomeURL = raw
-	}
-	if patch.ClaudeTerminalCommand != nil {
-		cmd := strings.TrimSpace(*patch.ClaudeTerminalCommand)
-		if cmd == "" || len(cmd) > 200 || strings.ContainsAny(cmd, "\r\n\x00") {
-			http.Error(w, "claude_terminal_command must be a single-line command up to 200 characters", http.StatusBadRequest)
-			return
-		}
-		*patch.ClaudeTerminalCommand = cmd
 	}
 
 	s := b.owner
@@ -357,16 +331,11 @@ func (b *workspaceControlBridge) handlePreferences(w http.ResponseWriter, r *htt
 	if patch.BrowserHomeURL != nil {
 		next.BrowserHomeURL = *patch.BrowserHomeURL
 	}
-	if patch.ClaudeTerminalCommand != nil {
-		next.ClaudeTerminalCommand = *patch.ClaudeTerminalCommand
-	}
-	s.mu.Unlock()
-
 	if err := writePrivate(filepath.Join(s.profile, "workbench.json"), next); err != nil {
+		s.mu.Unlock()
 		http.Error(w, "failed to save preferences", http.StatusInternalServerError)
 		return
 	}
-	s.mu.Lock()
 	s.preferences = next
 	s.mu.Unlock()
 

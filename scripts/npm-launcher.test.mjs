@@ -4,7 +4,7 @@ import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from '
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { nativeCommand } from '../packaging/npm/launcher.mjs';
 import { installRelease as installDebianRelease } from '../packaging/npm/linux.mjs';
 
@@ -22,28 +22,20 @@ test('compatible native install is reused offline and legacy commands remain unt
   await native('0.3.0');
   assert.equal(await nativeCommand('0.2.2', adapter, ['version'], noNetwork), cli);
   await native('0.2.1');
-  await assert.rejects(nativeCommand('0.2.1', adapter, ['version'], noNetwork), /requires Cage 0\.2\.2/);
+  await assert.rejects(nativeCommand('0.2.1', adapter, ['version'], noNetwork), /本地 Cage 构建/);
   adapter.upgradeExisting = async (_cli, old, required) => {
     assert.equal(old, '0.2.1'); assert.equal(required, '0.2.2');
     return cli;
   };
-  await assert.rejects(nativeCommand('0.2.2', adapter, ['version'], noNetwork), /Complete the native update/);
+  await assert.rejects(nativeCommand('0.2.2', adapter, ['version'], noNetwork), /本地 Cage 构建/);
 });
 
-test('first run pins the tag and verifies the installed native version', { skip: process.platform === 'win32' }, async t => {
-  const cli = join(await temp(t), 'cage');
-  await writeFile(cli, '#!/bin/sh\nprintf "0.2.3\\n"\n', { mode: 0o700 });
-  const adapter = { findInstallation: async () => null, installRelease: async () => cli };
-  let tag;
-  const planFor = async options => {
-    tag = options.version;
-    return { release: tag, unsigned: false, size: 12 };
-  };
-  await assert.rejects(nativeCommand('0.2.2', adapter, ['version'], planFor, async plan => plan), /requested 0\.2\.2/);
-  assert.equal(tag, 'v0.2.2');
-  await writeFile(cli, '#!/bin/sh\ncase "$1" in version) echo 0.2.2-qa.1;; help) echo "cage update-tools";; *) exit 68;; esac\n', { mode: 0o700 });
-  await assert.rejects(nativeCommand('0.2.2-qa.1', adapter, ['update', '--yes'], planFor, async plan => plan), /工作台的更新入口/);
-  await assert.rejects(nativeCommand('0.2.2-qa.1', adapter, ['sarah', '-p', 'private prompt'], planFor, async plan => plan), /按名称选择 Claude 账号/);
+test('a missing local build cannot trigger an official installation', async () => {
+  let called = 0;
+  const adapter = { findInstallation: async () => null, installRelease: () => called++ };
+  await assert.rejects(nativeCommand('0.2.2', adapter, ['version']), /本地 Cage 构建/);
+  await assert.rejects(nativeCommand('0.2.2', adapter, ['update','--yes']), /已关闭/);
+  assert.equal(called, 0);
 });
 
 test('npm handles read-only commands and forwards private arguments only to native builds that support them', async t => {
@@ -91,7 +83,7 @@ test('npm handles read-only commands and forwards private arguments only to nati
   const invoke = async (version, args) => {
     await writeFile(join(dir, 'requests'), '');
     await writeFile(join(dir, 'native-calls'), '');
-    const result = spawnSync(process.execPath, ['--import', preload, join(moduleDir, 'cage.mjs'), ...args], {
+    const result = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, join(moduleDir, 'cage.mjs'), ...args], {
       cwd: dir, encoding: 'utf8', env: {
         ...process.env, HOME: join(dir, 'home'), USERPROFILE: join(dir, 'home'), TMPDIR: join(dir, 'temp'),
         TMP: join(dir, 'temp'), TEMP: join(dir, 'temp'), TEST_NATIVE_VERSION: version,
@@ -101,25 +93,16 @@ test('npm handles read-only commands and forwards private arguments only to nati
     assert.deepEqual(await readdir(join(dir, 'temp')), []);
     return { ...result, calls: await readFile(join(dir, 'native-calls'), 'utf8'), requests: await readFile(join(dir, 'requests'), 'utf8') };
   };
-  for (const installed of ['', '0.2.1', '0.2.2-qa.1']) {
-    const result = await invoke(installed, ['update', '--yes', '--check']);
-    assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /0\.3\.0/);
-    assert.ok(result.stdout.includes(installed || '尚未安装'));
-    assert.equal(result.requests, `GET ${distribution}SHA256SUMS\nHEAD ${distribution}${asset}\n`);
-  }
-  for (const installed of ['0.2.2', '0.2.2-qa.4']) {
-    const current = await invoke(installed, ['update', '--check', '-y']);
-    assert.equal(current.status, 17);
-    assert.equal(current.stdout.trim(), '["--check","-y"]');
-    assert.equal(current.requests, '');
-  }
-  for (const [installed, args] of [['0.2.2-qa.1', ['update', '--yes']], ['0.3.1-qa.1', ['update']], ['0.2.2-qa.1', ['version']]]) {
-    const legacy = await invoke(installed, args);
-    assert.equal(legacy.status, 1);
-    assert.match(legacy.stderr, /工作台的更新入口/);
-    assert.equal(legacy.calls, 'version\nhelp\n');
-    assert.equal(legacy.requests, '');
+  for (const installed of ['', '0.2.1','0.2.2','0.3.1-qa.8']) {
+    const check = await invoke(installed, ['update','--check']);
+    assert.equal(check.status,0,check.stderr);
+    assert.match(check.stdout,/已关闭/);
+    assert.equal(check.requests,'');
+    assert.equal(check.calls,'');
+    const install = await invoke(installed,['update','--yes']);
+    assert.equal(install.status,1,install.stderr);
+    assert.equal(install.requests,'');
+    assert.equal(install.calls,'');
   }
   for (const [version, calls] of [['', ''], ['unverified', ''], ['0.2.1', 'version\n'], ['0.3.1-qa.4', 'version\nhelp\n']]) {
     const help = await invoke(version, []);
@@ -173,10 +156,6 @@ test('npm handles read-only commands and forwards private arguments only to nati
   const status = await invoke('0.3.1-qa.4', ['status']);
   assert.equal(status.status, 0, status.stderr);
   assert.equal(status.calls, 'version\nstatus\n');
-  const nativeUpdate = await invoke('0.2.2-qa.4', ['update', '--yes']);
-  assert.equal(nativeUpdate.status, 17);
-  assert.equal(nativeUpdate.stdout.trim(), '["--yes"]');
-  assert.equal(nativeUpdate.requests, '');
   for (const [args, code] of [[['update', '--help'], 0], [['--help'], 0], [['update', '--check', 'bad'], 2], [['update', '--help', '-y'], 2]]) {
     const result = await invoke('', args);
     assert.equal(result.status, code);
@@ -207,7 +186,9 @@ test('native handoff preserves arguments, cwd, binary stdin, stdout and exit sta
   const result = spawnSync(process.execPath, [runner, '-e', program, '--', ...args], { cwd: dir, input });
   assert.equal(result.status, 23);
   assert.deepEqual(result.stdout, input);
-  assert.deepEqual(JSON.parse(result.stderr.toString()), [await realpath(dir), ...args]);
+  const [actualDir, ...forwarded] = JSON.parse(result.stderr.toString());
+  assert.equal(await realpath(actualDir), await realpath(dir));
+  assert.deepEqual(forwarded, args);
 });
 
 test('npm tarball contains both aliases, all platform adapters and no installation lifecycle', async () => {
