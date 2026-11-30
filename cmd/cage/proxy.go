@@ -29,18 +29,24 @@ func checkProxyTransport(ctx context.Context, profile string, cfg cage.Config) e
 }
 
 func proxyCommand(command, profile string, cfg cage.Config) error {
+	return managedproxy.WithRuntimeTransaction(profile, func(tx managedproxy.RuntimeTransaction) error {
+		return changeProxyRuntime(tx, command, profile, cfg)
+	})
+}
+
+func changeProxyRuntime(tx managedproxy.RuntimeTransaction, command, profile string, cfg cage.Config) error {
 	if command == "proxy-stop" {
 		if err := closeManagedGates(profile); err != nil {
 			return err
 		}
-		return managedproxy.Stop(profile)
+		return tx.Stop()
 	}
 	p, err := managedproxy.Applied(profile, cfg.ProxyURL, cfg.ProxyRevision)
 	if managedproxy.IsRetiredRoute(err) {
 		closeErr := closeManagedGates(profile)
 		_, runtimeErr := managedproxy.BoundInterface(filepath.Join(managedproxy.Dir(profile), "config.yaml"))
 		if managedproxy.IsRetiredRoute(runtimeErr) {
-			return errors.Join(err, closeErr, managedproxy.Stop(profile))
+			return errors.Join(err, closeErr, tx.Stop())
 		}
 		return errors.Join(err, closeErr)
 	}
@@ -55,21 +61,25 @@ func proxyCommand(command, profile string, cfg cage.Config) error {
 	if managedproxy.BindingMatches(filepath.Join(managedproxy.Dir(profile), "config.yaml"), name) && managedproxy.Running(context.Background(), profile, p) {
 		return nil
 	}
-	if err = closeManagedGates(profile); err != nil {
-		return err
-	}
+	previous, previousConfig := p, cfg
 	p.Revision = managedproxy.NewRuntimeRevision()
 	p.GuestDNS, p.BootstrapDNS = cfg.DNSEndpoints(), cfg.BootstrapEndpoints()
 	cfg.ProxyRevision = p.Revision
-	if err = p.Save(profile); err != nil {
+	if err = tx.Save(&p); err != nil {
 		return err
+	}
+	if err = closeManagedGates(profile); err != nil {
+		return errors.Join(err, tx.Restore(p, previous))
 	}
 	path := os.Getenv(cage.ConfigEnv)
 	if path == "" {
 		path = filepath.Join(profile, "config.json")
 	}
 	if err = cage.SaveConfig(path, cfg); err != nil {
-		return err
+		if restoreErr := tx.Restore(p, previous); restoreErr != nil {
+			return errors.Join(err, restoreErr)
+		}
+		return errors.Join(err, cage.SaveConfig(path, previousConfig))
 	}
 	files, err := managedGateFiles(profile)
 	if err != nil {
@@ -84,7 +94,7 @@ func proxyCommand(command, profile string, cfg cage.Config) error {
 			}
 		}
 	}
-	return managedproxy.Start(context.Background(), profile, p)
+	return tx.Start(context.Background(), p)
 }
 
 func closeManagedGates(profile string) error {

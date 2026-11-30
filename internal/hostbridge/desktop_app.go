@@ -2,6 +2,7 @@ package hostbridge
 
 import (
 	"fmt"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -39,8 +40,8 @@ const (
 	SourceArchive = "archive"
 )
 
-// AppSource names the vendor's distribution. A plugin never names a version:
-// the latest release is always the one installed.
+// AppSource names the vendor's distribution. Archives must also match the
+// digest for the guest architecture in the reviewed plugin manifest.
 type AppSource struct {
 	Type string `json:"type"`
 
@@ -59,10 +60,14 @@ type AppSource struct {
 	// processor (amd64 or arm64) as its argument and prints the latest
 	// release as one JSON object:
 	// {"version": "...", "url": "https://...", "sha256": "..."}. The address
-	// must be https to one of Hosts. sha256 is optional when the vendor
-	// publishes none.
+	// must be https to one of Hosts. Resolver output cannot authorize an archive.
 	Resolve []string `json:"resolve,omitempty"`
 	Hosts   []string `json:"hosts,omitempty"`
+	// Archive pins and executable permissions are part of the reviewed host
+	// manifest. Only the declared sandbox may receive setuid.
+	SHA256      map[string]string `json:"sha256,omitempty"`
+	Executables []string          `json:"executables,omitempty"`
+	Sandbox     string            `json:"sandbox,omitempty"`
 }
 
 // desktopAppsSince is the first application version that runs desktop
@@ -73,6 +78,7 @@ var (
 	debianPackage = regexp.MustCompile(`^[a-z0-9][a-z0-9+.-]{1,62}$`)
 	aptWord       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,62}$`)
 	keyPrint      = regexp.MustCompile(`^[0-9A-F]{40}$`)
+	archiveDigest = regexp.MustCompile(`^[a-fA-F0-9]{64}$`)
 	// The application's own handlers and the system's.
 	reservedAppSchemes = []string{"claude", "tailscale", "x-scheme-handler"}
 )
@@ -91,6 +97,26 @@ func validArgument(value string) bool {
 }
 
 func (s AppSource) check(id string) error {
+	if s.Type == SourceArchive {
+		if len(s.SHA256) == 0 {
+			return fmt.Errorf("desktopApps %s: archive needs a pinned SHA-256 for each supported architecture", id)
+		}
+		for arch, digest := range s.SHA256 {
+			if (arch != "amd64" && arch != "arm64") || !archiveDigest.MatchString(digest) {
+				return fmt.Errorf("desktopApps %s: invalid archive architecture or SHA-256", id)
+			}
+		}
+		for _, program := range s.Executables {
+			if !validRelative(program) || program == "." {
+				return fmt.Errorf("desktopApps %s: invalid archive executable", id)
+			}
+		}
+		if s.Sandbox != "" && (!validRelative(s.Sandbox) || path.Base(s.Sandbox) != "chrome-sandbox") {
+			return fmt.Errorf("desktopApps %s: invalid archive sandbox path", id)
+		}
+	} else if len(s.SHA256) != 0 || len(s.Executables) != 0 || s.Sandbox != "" {
+		return fmt.Errorf("desktopApps %s: archive permissions and pins require an archive source", id)
+	}
 	switch s.Type {
 	case SourceApt:
 		switch {
@@ -161,7 +187,7 @@ func (a DesktopApp) check(schemes []string) error {
 	}
 	program := a.Command[0]
 	if a.Source.Type == SourceArchive {
-		if !validRelative(program) {
+		if !validRelative(program) || program == "." {
 			return fmt.Errorf("desktopApps %s: command must start with a program inside the release", a.ID)
 		}
 	} else if !strings.HasPrefix(program, "/usr/") && !strings.HasPrefix(program, "/opt/") || strings.Contains(program, "/../") || strings.HasSuffix(program, "/") || !validArgument(program) {

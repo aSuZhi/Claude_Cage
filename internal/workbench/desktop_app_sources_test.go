@@ -18,7 +18,7 @@ import (
 
 func TestDesktopInstallHostsRequireReviewedPluginContents(t *testing.T) {
 	dir := t.TempDir()
-	manifestJSON := `{"name":"antigravity-app","version":"0.1.1","description":"fixture","engines":{"cage":">=0.2.1"},"kind":"guest","permissions":[],"contributes":{"desktopApps":[{"id":"antigravity","title":"App","source":{"type":"archive","resolve":["resolve.py"],"hosts":["dl.example.org"]},"command":["app"]}]}}`
+	manifestJSON := `{"name":"antigravity-app","version":"0.1.1","description":"fixture","engines":{"cage":">=0.2.1"},"kind":"guest","permissions":[],"contributes":{"desktopApps":[{"id":"antigravity","title":"App","source":{"type":"archive","sha256":{"amd64":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"resolve":["resolve.py"],"hosts":["dl.example.org"]},"command":["app"]}]}}`
 	program := "print('reviewed resolver')\n"
 	if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(manifestJSON), 0600); err != nil {
 		t.Fatal(err)
@@ -33,7 +33,7 @@ func TestDesktopInstallHostsRequireReviewedPluginContents(t *testing.T) {
 	}
 	target := desktopAppTarget{plugin: manifest.Name, dir: dir, app: manifest.Contributes.DesktopApps[0], id: desktopAppInstance(manifest.Name, "antigravity")}
 	review := reviewedDesktopApps[target.plugin]
-	if plan, err := prepareDesktopAppInstall(target, review); err != nil || len(plan.httpsHosts) != 0 || plan.unreviewedPlugin != target.plugin {
+	if plan, err := prepareDesktopAppInstall(target, review); err == nil || plan.script != "" || len(plan.httpsHosts) != 0 || plan.unreviewedPlugin != target.plugin {
 		t.Fatalf("unreviewed plugin with the official name received %+v (%v)", plan, err)
 	}
 	digest, err := hostbridge.PluginDigest(dir, target.plugin)
@@ -44,17 +44,20 @@ func TestDesktopInstallHostsRequireReviewedPluginContents(t *testing.T) {
 	// An earlier lookup may have seen a different manifest. The installer must
 	// use the same snapshot as the grant, including arguments and resolver.
 	target.app.Command = []string{"stale-command"}
+	target.app.Source.SHA256 = map[string]string{"amd64": strings.Repeat("b", 64)}
 	target.app.Source.Resolve = []string{"stale.py"}
 	plan, err := prepareDesktopAppInstall(target, review)
 	if err != nil || !slices.Equal(plan.httpsHosts, review.httpsHosts) || plan.unreviewedPlugin != "" || plan.allowedAPTAppID != "" ||
-		strings.Contains(plan.script, "stale-command") || !strings.Contains(plan.script, base64.StdEncoding.EncodeToString([]byte(program))) {
+		strings.Contains(plan.script, "stale-command") || !strings.Contains(plan.script, base64.StdEncoding.EncodeToString([]byte(program))) ||
+		!strings.Contains(plan.script, "app_sha256_amd64="+strings.Repeat("a", 64)) || !strings.Contains(plan.script, "app_review_digest="+digest) ||
+		!strings.Contains(plan.script, `"$app_command" "$app_archive_executables" "$app_archive_sandbox" <"$temporary/app.archive"`) {
 		t.Fatalf("reviewed snapshot did not supply the script and hosts: %+v (%v)", plan, err)
 	}
 	target.app = manifest.Contributes.DesktopApps[0]
 	if err := os.WriteFile(resolver, []byte("print('edited')\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if plan, err := prepareDesktopAppInstall(target, review); err != nil || len(plan.httpsHosts) != 0 || plan.unreviewedPlugin != target.plugin {
+	if plan, err := prepareDesktopAppInstall(target, review); err == nil || plan.script != "" || len(plan.httpsHosts) != 0 || plan.unreviewedPlugin != target.plugin {
 		t.Fatalf("edited resolver received %+v (%v)", plan, err)
 	}
 }
@@ -79,6 +82,41 @@ func TestDesktopInstallPlanAllowsOwnAPTSource(t *testing.T) {
 	plan, err := prepareDesktopAppInstall(target, review)
 	if err != nil || plan.allowedAPTAppID != target.id || !slices.Equal(plan.httpsHosts, review.httpsHosts) || plan.unreviewedPlugin != "" {
 		t.Fatalf("unexpected APT install plan: %+v (%v)", plan, err)
+	}
+}
+
+func TestGuestPackingAndUnreviewedResolverAreBounded(t *testing.T) {
+	dir := t.TempDir()
+	resolver := filepath.Join(dir, "resolve.py")
+	if err := os.WriteFile(resolver, []byte("pass"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	target := desktopAppTarget{plugin: "fixture", dir: dir, app: hostbridge.DesktopApp{
+		ID: "app", Source: hostbridge.AppSource{Type: hostbridge.SourceDeb, Resolve: []string{"resolve.py"}},
+	}}
+	if _, err := prepareDesktopAppInstall(target, desktopAppReview{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(resolver, desktopAppResolverLimit+1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prepareDesktopAppInstall(target, desktopAppReview{}); err == nil {
+		t.Fatal("accepted oversized resolver")
+	}
+	if err := os.Truncate(resolver, guestPluginLimit+1); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := packPlugin(dir); err == nil {
+		t.Fatal("accepted oversized guest archive")
+	}
+	if err := os.Remove(resolver); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(resolver, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prepareDesktopAppInstall(target, desktopAppReview{}); err == nil {
+		t.Fatal("accepted directory as resolver")
 	}
 }
 

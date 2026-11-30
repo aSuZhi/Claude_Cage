@@ -65,54 +65,56 @@ func cliChannelDigest() string {
 
 const terminalChannelDirectory = "/usr/local/lib/cage-cli-channel"
 
-// The PTY executes the root-owned copy. Both installers authenticate the bundle on stdin.
-func cliChannelInstallCommand(terminal bool) string {
+const cliChannelEnvironment = "unset BASH_ENV ENV LD_PRELOAD LD_LIBRARY_PATH PYTHONHOME PYTHONPATH; export PATH=/usr/local/bin:/usr/bin:/bin; "
+
+func cliChannelPath(suffix string) string {
+	return terminalChannelDirectory + "/" + cliChannelDigest() + suffix
+}
+
+const cliChannelOwnershipCheck = `def protected(path, kind):
+ st=path.lstat()
+ return kind(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022
+`
+
+// Publish the core last so its presence implies the matching policy and job
+// helper have already been installed in the root-owned directory.
+func cliChannelInstallCommand() string {
 	content := sha256.Sum256(cliChannelBundle())
-	directory := `pathlib.Path.home()/".local/share/cage/cli-channel-code"`
-	command := []string{"python3", "-I", "-c"}
-	mode := "0o700"
-	if terminal {
-		directory = fmt.Sprintf("pathlib.Path(%q)", terminalChannelDirectory)
-		command = []string{"/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c"}
-		mode = "0o755"
-	}
 	script := fmt.Sprintf(`import gzip,hashlib,json,os,pathlib,stat,sys,tempfile
-b=sys.stdin.buffer.read()
+%s
+b=sys.stdin.buffer.read(%d)
 if hashlib.sha256(b).hexdigest()!="%x":sys.exit(2)
-d=%s
-d.mkdir(parents=True,exist_ok=True,mode=%s)
-st=d.lstat()
-if not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.geteuid() or st.st_mode&0o022:sys.exit(2)
-os.chmod(d,%s)
+d=pathlib.Path(%q)
+if not all(protected(path,stat.S_ISDIR) for path in (d.parent.parent,d.parent)):sys.exit(2)
+d.mkdir(exist_ok=True,mode=0o755)
+if not protected(d,stat.S_ISDIR):sys.exit(2)
+os.chmod(d,0o755)
 p=d/"%s.py"
 core,job,provider=json.loads(gzip.decompress(b))
 for target,source in [(p.with_suffix(".terminal.py"),job),(p.with_suffix(".provider.py"),provider),(p,core)]:
- if target.is_file() and not target.is_symlink() and target.read_bytes()==source.encode():continue
+ if not target.is_symlink() and target.is_file():
+  st=target.stat()
+  if st.st_uid==os.geteuid() and stat.S_IMODE(st.st_mode)==0o444 and st.st_size==len(source.encode()) and target.read_bytes()==source.encode():continue
  with tempfile.NamedTemporaryFile(dir=d,delete=False) as f:
   f.write(source.encode())
-  os.fchmod(f.fileno(),%s & 0o666)
+  os.fchmod(f.fileno(),0o444)
   t=f.name
  os.replace(t,target)
-`, content, directory, mode, mode, cliChannelDigest(), mode)
-	return shellescape.QuoteCommand(append(command, script))
+`, cliChannelOwnershipCheck, len(cliChannelBundle())+1, content, terminalChannelDirectory, cliChannelDigest())
+	return shellescape.QuoteCommand([]string{"/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c", script})
 }
 
-func (s *Server) installCLIChannel(ctx context.Context, terminal bool) error {
+func (s *Server) installCLIChannel(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, cliChannelTimeout)
 	defer cancel()
-	script := "exec " + cliChannelInstallCommand(terminal)
+	script := cliChannelEnvironment + "exec " + cliChannelInstallCommand()
 	bundle := cliChannelBundle()
-	var err error
-	var sent bool
-	if !terminal {
-		var reply guestSessionReply
-		reply, sent, err = s.link().shared(ctx, script, bundle, 64<<10)
-		if sent && err == nil && reply.code != 0 {
-			err = fmt.Errorf("exit status %d", reply.code)
-		}
+	reply, sent, err := s.link().shared(ctx, script, bundle, 64<<10)
+	if sent && err == nil && reply.code != 0 {
+		err = fmt.Errorf("exit status %d", reply.code)
 	}
 	if !sent {
-		command := "exec /bin/bash -c " + shellescape.Quote(script)
+		command := "exec /bin/sh -c " + shellescape.Quote(script)
 		cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", command)
 		cmd.Stdin = bytes.NewReader(bundle)
 		cmd.WaitDelay = 2 * time.Second
@@ -190,17 +192,23 @@ type conversationView struct {
 const conversationViewLimit = 32
 
 func cliChannelCommand(mode, argument string) string {
-	if mode == "terminal" {
-		return shellescape.QuoteCommand([]string{"/usr/bin/python3", "-I", terminalChannelDirectory + "/" + cliChannelDigest() + ".py", mode, argument})
-	}
-	// Versioned helpers let an open terminal keep its original protocol while a
-	// rebuilt host begins new sessions. No account configuration is overwritten.
-	bootstrap := fmt.Sprintf(`import os,pathlib,sys
-p=pathlib.Path.home()/".local/share/cage/cli-channel-code"/"%s.py"
-if not p.is_file():sys.exit(%d)
-os.execv(sys.executable,[sys.executable,"-I",str(p),*sys.argv[1:]])
-`, cliChannelDigest(), cliChannelMissing)
-	return shellescape.QuoteCommand([]string{"python3", "-I", "-c", bootstrap, mode, argument})
+	return shellescape.QuoteCommand([]string{"/usr/bin/python3", "-I", cliChannelPath(".py"), mode, argument})
+}
+
+func cliChannelProbe(mode string) string {
+	// Check the root-owned prefix before running even the first instruction
+	// of a cached probe. A missing bundle can be installed over trusted stdin.
+	script := `import pathlib,runpy,stat,sys
+` + cliChannelOwnershipCheck + `
+p=pathlib.Path(sys.argv[1])
+d=p.parent
+try:
+ if not all(protected(path,stat.S_ISDIR) for path in (d.parent.parent,d.parent,d)):sys.exit(2)
+ if not all(protected(path,stat.S_ISREG) for path in (p,p.with_suffix(".provider.py"),p.with_suffix(".terminal.py"))):sys.exit(2)
+except FileNotFoundError:sys.exit(` + fmt.Sprint(cliChannelMissing) + `)
+sys.argv=sys.argv[1:]
+runpy.run_path(str(p),run_name="__main__")`
+	return cliChannelEnvironment + "exec " + shellescape.QuoteCommand([]string{"/usr/bin/python3", "-I", "-c", script, cliChannelPath(".py"), mode, "-"})
 }
 
 func (s *Server) runCLIChannel(parent context.Context, mode string, input any, output any) error {
@@ -216,8 +224,7 @@ func (s *Server) runCLIChannel(parent context.Context, mode string, input any, o
 	if err != nil {
 		return err
 	}
-	// Profile output goes to stderr; the login shell keeps the user's PATH.
-	script := "exec 3>&1 1>&2; exec /bin/bash -lc " + shellescape.Quote("exec 1>&3 3>&-; exec "+cliChannelCommand(mode, "-"))
+	script := cliChannelProbe(mode)
 	var result bytes.Buffer
 	var stderr fileControlStderr
 	exit := -1
@@ -246,7 +253,7 @@ func (s *Server) runCLIChannel(parent context.Context, mode string, input any, o
 				transportLost = errors.Is(err, errGuestSessionEnded)
 			}
 		} else {
-			cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", "exec /bin/bash -c "+shellescape.Quote(script))
+			cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", "exec /bin/sh -c "+shellescape.Quote(script))
 			cmd.Stdin = bytes.NewReader(data)
 			cmd.Stderr = &stderr
 			cmd.WaitDelay = 2 * time.Second
@@ -263,7 +270,7 @@ func (s *Server) runCLIChannel(parent context.Context, mode string, input any, o
 		if attempt > 0 || err == nil || exit != cliChannelMissing {
 			break
 		}
-		if err = s.installCLIChannel(baseCtx, false); err != nil {
+		if err = s.installCLIChannel(baseCtx); err != nil {
 			return err
 		}
 	}
@@ -731,7 +738,7 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 	if loadErr != nil {
 		return "", nil, loadErr
 	}
-	if err := s.installCLIChannel(s.lifetimeContext(), true); err != nil {
+	if err := s.installCLIChannel(s.lifetimeContext()); err != nil {
 		return "", nil, err
 	}
 	m := &s.mobileCLI
@@ -799,7 +806,7 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 	if err := writePrivate(mobileRecordPath(s.profile, id), record); err != nil {
 		return "", nil, err
 	}
-	script := "cd " + shellescape.Quote(directory) + " && unset BASH_ENV ENV LD_PRELOAD LD_LIBRARY_PATH PYTHONHOME PYTHONPATH && export PATH=/usr/local/bin:/usr/bin:/bin TERM=xterm-256color COLORTERM=truecolor CAGE_WORKBENCH=1 && exec " + body
+	script := cliChannelEnvironment + "cd " + shellescape.Quote(directory) + " && export TERM=xterm-256color COLORTERM=truecolor CAGE_WORKBENCH=1 && exec " + body
 	return script, record, nil
 }
 

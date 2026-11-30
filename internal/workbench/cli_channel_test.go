@@ -57,7 +57,7 @@ func TestCLIChannelCommandFitsWindows(t *testing.T) {
 	// login-shell quoting around this command.
 	// The helper itself travels on standard input, so neither command line
 	// grows with it.
-	for _, command := range []string{cliChannelCommand("launch", `{"id":"`+uuid.NewString()+`","prefix":["claude"]}`), cliChannelInstallCommand(false), cliChannelInstallCommand(true)} {
+	for _, command := range []string{cliChannelCommand("launch", `{"id":"`+uuid.NewString()+`","prefix":["claude"]}`), cliChannelInstallCommand()} {
 		if size := len(utf16.Encode([]rune(command))); size > 2000 {
 			t.Fatalf("channel command uses %d UTF-16 units", size)
 		}
@@ -65,6 +65,29 @@ func TestCLIChannelCommandFitsWindows(t *testing.T) {
 	if strings.Contains(cliChannelCommand("discover", "-"), "decompress") {
 		t.Fatal("helper source must not travel on the command line")
 	}
+}
+
+func TestCLIProbesUseProtectedTerminalHelper(t *testing.T) {
+	for _, mode := range []string{"active", "handoff", "account-binding", "view", "discover", "rpc"} {
+		cmd := cliChannelProbe(mode)
+		if !strings.Contains(cmd, "/usr/bin/python3 -I -c ") || !strings.Contains(cmd, cliChannelPath(".py")+" "+mode+" -") ||
+			strings.Contains(cmd, "$HOME") || strings.Contains(cmd, " -lc ") {
+			t.Fatalf("unexpected %s probe command: %s", mode, cmd)
+		}
+	}
+	identity := strings.Join(mobileIdentityCommand([]string{"claude"}, nil), " ")
+	if !strings.HasPrefix(identity, "/usr/bin/python3 -I "+cliChannelPath(".provider.py")+" ") {
+		t.Fatal("identity check uses a different policy")
+	}
+}
+
+func writeFixtureChannelCore(path, program string) error {
+	for _, suffix := range []string{".provider.py", ".terminal.py"} {
+		if err := os.WriteFile(strings.TrimSuffix(path, ".py")+suffix, []byte("# fixture"), 0444); err != nil {
+			return err
+		}
+	}
+	return os.WriteFile(path, []byte(program), 0600)
 }
 
 func TestSharedSendReceiptSurvivesReadFailure(t *testing.T) {
@@ -83,12 +106,12 @@ func TestSharedSendReceiptSurvivesReadFailure(t *testing.T) {
 	}
 	// Keep the real host SSH/bootstrap/RPC path; replace only the guest
 	// operation boundary to lose the read immediately after an admitted send.
-	helper := filepath.Join(home, ".local/share/cage/cli-channel-code", cliChannelDigest()+".py")
+	helper := filepath.Join(home, "lib", "cage-cli-channel", cliChannelDigest()+".py")
 	if err = os.MkdirAll(filepath.Dir(helper), 0700); err != nil {
 		t.Fatal(err)
 	}
 	code := "import json,sys\nrequest=json.load(sys.stdin)\nif sys.argv[1]=='rpc': print(json.dumps({'ok':True}))\nelse: sys.exit(3)\n"
-	if err = os.WriteFile(helper, []byte(code), 0600); err != nil {
+	if err = writeFixtureChannelCore(helper, code); err != nil {
 		t.Fatal(err)
 	}
 	epoch, ok := s.account.access()
@@ -230,12 +253,12 @@ func TestDiscoveryRunningStateUpdatesCatalogAndClearsMissingHistory(t *testing.T
 	}
 	// Keep the host bootstrap and SSH path; substitute the guest's observation.
 	observation := filepath.Join(home, "observation.json")
-	helper := filepath.Join(home, ".local/share/cage/cli-channel-code", cliChannelDigest()+".py")
+	helper := filepath.Join(home, "lib", "cage-cli-channel", cliChannelDigest()+".py")
 	if err := os.MkdirAll(filepath.Dir(helper), 0700); err != nil {
 		t.Fatal(err)
 	}
 	code := fmt.Sprintf("import json,sys\njson.load(sys.stdin)\nprint(open(%q).read())\n", observation)
-	if err := os.WriteFile(helper, []byte(code), 0600); err != nil {
+	if err := writeFixtureChannelCore(helper, code); err != nil {
 		t.Fatal(err)
 	}
 	s.ready = true
@@ -271,13 +294,13 @@ func TestCachedDiscoveryReuseIsBoundedAndInvalidatedByWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	observation := filepath.Join(home, "observation.json")
-	helper := filepath.Join(home, ".local/share/cage/cli-channel-code", cliChannelDigest()+".py")
+	helper := filepath.Join(home, "lib", "cage-cli-channel", cliChannelDigest()+".py")
 	if err := os.MkdirAll(filepath.Dir(helper), 0700); err != nil {
 		t.Fatal(err)
 	}
 	calls := filepath.Join(home, "calls")
 	code := fmt.Sprintf("import json,sys\njson.load(sys.stdin)\nopen(%q,'a').write('.')\nprint(open(%q).read())\n", calls, observation)
-	if err := os.WriteFile(helper, []byte(code), 0600); err != nil {
+	if err := writeFixtureChannelCore(helper, code); err != nil {
 		t.Fatal(err)
 	}
 	s.ready = true
@@ -378,7 +401,7 @@ func TestTerminalViewReusesUnchangedGuestView(t *testing.T) {
 	s, id, project := metadataFixture(t)
 	home, _ := filepath.EvalSymlinks(t.TempDir())
 	mobileTestSSH(t, s, home, []string{"HOME=" + home, "PATH=/usr/bin:/bin:/usr/local/bin"})
-	helper := filepath.Join(home, ".local/share/cage/cli-channel-code", cliChannelDigest()+".py")
+	helper := filepath.Join(home, "lib", "cage-cli-channel", cliChannelDigest()+".py")
 	if err := os.MkdirAll(filepath.Dir(helper), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -391,7 +414,7 @@ if request.get("known")==view["token"]:
     view={"unchanged":True,"token":view["token"],"running":view["running"]}
 print(json.dumps(view))
 `, requests, observation)
-	if err := os.WriteFile(helper, []byte(code), 0600); err != nil {
+	if err := writeFixtureChannelCore(helper, code); err != nil {
 		t.Fatal(err)
 	}
 	s.ready = true
@@ -1212,7 +1235,7 @@ func TestCLIChannelInstallsHelperOverStandardInput(t *testing.T) {
 		t.Fatal("missing unlock epoch")
 	}
 	ctx := context.WithValue(context.Background(), accountEpochKey{}, epoch)
-	helper := filepath.Join(home, ".local/share/cage/cli-channel-code", cliChannelDigest()+".py")
+	helper := filepath.Join(home, "lib", "cage-cli-channel", cliChannelDigest()+".py")
 	for range 2 {
 		// A fresh guest, then one whose helper was removed, both recover.
 		var found []terminalConversation

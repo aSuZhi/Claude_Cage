@@ -232,11 +232,14 @@ func Write(path string, data []byte) error {
 
 // Restore replaces only the ciphertext written by this successful Save.
 func (s Store) Restore(profile string, previous Store) error {
-	previous.wireDigest = s.wireDigest
-	return previous.Save(profile)
+	return WithRuntimeTransaction(profile, func(tx RuntimeTransaction) error { return tx.Restore(s, previous) })
 }
 
 func (s *Store) Save(profile string) error {
+	return WithRuntimeTransaction(profile, func(tx RuntimeTransaction) error { return tx.Save(s) })
+}
+
+func (s *Store) save(profile string) error {
 	b, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err

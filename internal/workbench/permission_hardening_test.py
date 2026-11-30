@@ -48,6 +48,35 @@ def linux_channel(home):
 
 
 class PermissionHardeningTests(unittest.TestCase):
+    def test_active_and_handoff_use_installed_provider_and_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            channel = linux_channel(home)
+            system = home / "system"
+            script = system / "lib/cage-cli-channel" / ("a" * 64 + ".py")
+            script.parent.mkdir(parents=True)
+            channel["__file__"] = str(script)
+            provider = script.with_suffix(".provider.py")
+            provider.write_text(
+                "import tempfile\ninteractive_settings_file = tempfile.TemporaryFile\n"
+                "def interactive_snapshot(env, profile, settings, file, seal):\n"
+                "    return {}, ['--settings', 'fixture']\n", encoding="utf8")
+            cache = home / ".local/share/cage/cli-channel-code"
+            cache.mkdir(parents=True)
+            (cache / provider.name).write_text("invalid old cache", encoding="utf8")
+            run = Mock(return_value=types.SimpleNamespace(returncode=0, stdout="[]"))
+            channel["subprocess"] = types.SimpleNamespace(run=run)
+            request = {"cli_id":str(uuid.uuid4()), "workspace":str(home), "config":str(home/".claude")}
+            self.assertFalse(channel["active_session_state"](request["cli_id"],request["config"])["running"])
+            self.assertFalse(channel["handoff_session"](request)["running"])
+            self.assertEqual(run.call_count, 2)
+            for call in run.call_args_list:
+                self.assertEqual(call.args[0], [str(system.resolve() / "bin/claude"), "--settings", "fixture", "agents", "--json"])
+            provider.unlink()
+            with self.assertRaises(FileNotFoundError):
+                channel["active_session_state"](request["cli_id"],request["config"])
+            self.assertEqual(run.call_count, 2)
+
     def test_plugin_cannot_change_mode_or_inject_launcher(self):
         ns = runpy.run_path(str(HERE.parent / "hostbridge/defaults/use-cage/server.py"))
         self.assertEqual(ns["TOOLS"], json.loads((HERE.parent / "hostbridge/use_cage_tools.json").read_text(encoding="utf8")))

@@ -58,7 +58,7 @@ def feed(pipe, data):
 def run(ident, script, data=None, limit=OUTPUT_LIMIT):
     code, output, errors = 127, b'', []
     try:
-        child = subprocess.Popen(['/bin/bash', '--noprofile', '--norc', '-c', script],
+        child = subprocess.Popen(['/bin/bash', '--noprofile', '--norc', '-p', '-c', script],
                                  stdin=subprocess.DEVNULL if data is None else subprocess.PIPE,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     except OSError as error:

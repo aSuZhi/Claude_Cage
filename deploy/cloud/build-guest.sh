@@ -115,7 +115,7 @@ CLAUDE_CAGE_CONFIG="$cage_stage/profile/config.json" "$cage_binary" container-in
 CLAUDE_CAGE_CONFIG="$cage_stage/profile/config.json" "$cage_binary" container-install-script services > "$cage_stage/install-services.sh"
 engine exec --interactive --user cage --workdir /home/cage "$cage_container_id" bash -l \
   < "$cage_stage/install-tools.sh" > "$cage_stage/tools.log" 2>&1
-engine exec --interactive --user cage --workdir /home/cage "$cage_container_id" zsh -l \
+engine exec --interactive --user cage --workdir /home/cage "$cage_container_id" /bin/zsh -f \
   < "$cage_stage/install-services.sh" > "$cage_stage/services.log" 2>&1
 engine cp "$cage_binary" "$cage_container_id:/usr/local/lib/cage-runtime"
 

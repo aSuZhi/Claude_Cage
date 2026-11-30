@@ -232,7 +232,7 @@ func TestBootstrapDNSReplacementPreflightsCandidateCoreAndPreservesIsolation(t *
 		}
 		proxyCoreRunning = func(context.Context, string, managedproxy.Store) bool { return true }
 		validateProxyCore = func(context.Context, string, managedproxy.Store) error { return nil }
-		startProxyCore = func(_ context.Context, _ string, p managedproxy.Store) error {
+		startProxyCore = func(_ managedproxy.RuntimeTransaction, _ context.Context, p managedproxy.Store) error {
 			coreRestarts.Add(1)
 			reloadedBootstrap = append([]string(nil), p.BootstrapDNS...)
 			return nil

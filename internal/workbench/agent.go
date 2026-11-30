@@ -7,6 +7,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -60,14 +62,7 @@ func AgentOperations() []AgentOperation {
 	get("settings.get", "Read settings without proxy credentials", "/api/settings")
 	post("settings.patch", "Merge specified fields under the operation lock; dry_run validates without writing; save_static_draft saves a pending non-mainland static IP baseline while keeping egress closed if live exit probing fails", "/api/agent/settings", object(map[string]string{"patch": "object", "dry_run": "boolean", "save_static_draft": "boolean"}))
 	// Include the production Settings schema inside the patch field.
-	patchSchema := from(Settings{})
-	patchFields := patchSchema["properties"].(map[string]any)
-	for key := range patchFields {
-		if protectedAgentSetting(key) {
-			delete(patchFields, key)
-		}
-	}
-	patchFields["exit_policy"] = object(map[string]string{"mode": "string", "scope": "string", "ip": "string", "country_code": "string", "region": "string", "city": "string"})
+	patchSchema := agentPatchSchema()
 	ops[len(ops)-1].InputSchema["properties"].(map[string]any)["patch"] = patchSchema
 	post("settings.restore", "Restore the saved previous settings and restart the environment; inspect status and obtain permission to interrupt work first", "/api/restore", object(nil))
 	get("proxy.status", "List source and node IDs without subscription URLs or node secrets", "/api/proxy")
@@ -490,16 +485,25 @@ func (s *Server) agentSettings(w http.ResponseWriter, r *http.Request) {
 			return savedProfile{}, err
 		}
 		s.mu.Lock()
-		p := s.preferences
+		previous := s.preferences
 		s.mu.Unlock()
-		data, _ := json.Marshal(settingsView(old, p))
-		fields := map[string]json.RawMessage{}
-		_ = json.Unmarshal(data, &fields)
+		input := settingsView(old, previous)
+		data, err := json.Marshal(input)
+		if err != nil {
+			return savedProfile{}, err
+		}
+		schema := agentPatchSchema()
+		fields, err := agentWritableFields(data, schema)
+		if err != nil {
+			return savedProfile{}, err
+		}
 		if err := mergeAgentSettings(fields, in.Patch); err != nil {
 			return savedProfile{}, err
 		}
-		data, _ = json.Marshal(fields)
-		var input Settings
+		data, err = json.Marshal(fields)
+		if err != nil {
+			return savedProfile{}, err
+		}
 		d := json.NewDecoder(bytes.NewReader(data))
 		d.DisallowUnknownFields()
 		if d.Decode(&input) != nil {
@@ -509,6 +513,11 @@ func (s *Server) agentSettings(w http.ResponseWriter, r *http.Request) {
 			return savedProfile{}, err
 		}
 		c, p, err := proposedSettings(input, old, s.profile)
+		// The view and proposal normalize legacy representations of these
+		// fields. An Agent patch must preserve their stored bytes as well.
+		p.ClaudePermissionMode = previous.ClaudePermissionMode
+		p.ClaudeTerminalCommand = previous.ClaudeTerminalCommand
+		p.MobileRelay = previous.MobileRelay
 		return savedProfile{Config: c, Preferences: p}, err
 	}
 	// Validate even when a different job is running; the real mutation reloads
@@ -527,12 +536,72 @@ func (s *Server) agentSettings(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		return s.applyWithOptions(v, true, in.SaveStaticDraft)
+		return s.applyAgentSettings(v, in.SaveStaticDraft)
 	})
 }
 
+// The job holds s.op. Compare the actual proposal with the current record
+// before applyWithOptions can change either the runtime or the saved profile.
+func (s *Server) applyAgentSettings(v savedProfile, saveStaticDraft bool) error {
+	s.mu.Lock()
+	current := s.preferences
+	s.mu.Unlock()
+	if err := checkAgentPreferences(v.Preferences, current); err != nil {
+		return err
+	}
+	return s.applySettings(v, true, saveStaticDraft, checkAgentPreferences)
+}
+
+func checkAgentPreferences(p, current Preferences) error {
+	if p.ClaudePermissionMode != current.ClaudePermissionMode || p.ClaudeTerminalCommand != current.ClaudeTerminalCommand ||
+		p.MobileRelay != current.MobileRelay || p.LocationIPInfoFallback != current.LocationIPInfoFallback ||
+		p.HostTools != current.HostTools || p.HostPluginsOff != current.HostPluginsOff {
+		return errors.New("Agent 不能更改受保护设置")
+	}
+	return nil
+}
+
+func agentPatchSchema() map[string]any {
+	all := agentSchema(reflect.TypeFor[Settings]())["properties"].(map[string]any)
+	writable := map[string]any{}
+	for _, key := range []string{
+		"reuse_claude_login", "transfer_allow_unclean", "balanced_display", "project_file_cache",
+		"workspace", "browser_home_url", "keyboard", "clock_12_hour", "auto_timezone", "auto_language",
+		"debian_mirror", "install_tls12_compat", "tls_client_hello_split", "dns_url", "dns_fallback_urls",
+		"dns_public_fallback", "dns_bootstrap_urls", "timezone", "locale", "browser_language", "exit_policy",
+	} {
+		writable[key] = all[key]
+	}
+	return map[string]any{"type": "object", "properties": writable, "additionalProperties": false}
+}
+
+// Keep every writable schema key, including optional fields omitted from the
+// JSON view. The same map defines both the authorized names and merge targets.
+func agentWritableFields(data json.RawMessage, schema map[string]any) (map[string]json.RawMessage, error) {
+	var values map[string]json.RawMessage
+	if err := json.Unmarshal(data, &values); err != nil {
+		return nil, err
+	}
+	fields := map[string]json.RawMessage{}
+	for key, property := range schema["properties"].(map[string]any) {
+		value := values[key]
+		if child := property.(map[string]any); child["type"] == "object" {
+			nested, err := agentWritableFields(value, child)
+			if err != nil {
+				return nil, err
+			}
+			value, err = json.Marshal(nested)
+			if err != nil {
+				return nil, err
+			}
+		}
+		fields[key] = value
+	}
+	return fields, nil
+}
+
 func protectedAgentSetting(key string) bool {
-	switch strings.ToLower(key) {
+	switch key {
 	case "claude_permission_mode", "claude_terminal_command", "mobile_relay", "location_ipinfo_fallback", "host_tools", "host_plugins_off":
 		return true
 	}
@@ -542,9 +611,20 @@ func protectedAgentSetting(key string) bool {
 // An exit_policy patch must retain its existing IP/region anchor when only one
 // field changes. Null never clears a setting implicitly.
 func mergeAgentSettings(current, patch map[string]json.RawMessage) error {
+	return mergeAgentFields(current, patch, agentPatchSchema())
+}
+
+func mergeAgentFields(current, patch map[string]json.RawMessage, schema map[string]any) error {
+	accepted := make(map[string]json.RawMessage, len(patch))
+	properties := schema["properties"].(map[string]any)
 	for key, value := range patch {
 		if protectedAgentSetting(key) {
 			return errors.New("此启动设置仅限用户在工作台中更改")
+		}
+		old, ok := current[key]
+		property, writable := properties[key]
+		if !ok || !writable {
+			return fmt.Errorf("unknown setting %q", key)
 		}
 		value = bytes.TrimSpace(value)
 		if bytes.Equal(value, []byte("null")) {
@@ -553,17 +633,18 @@ func mergeAgentSettings(current, patch map[string]json.RawMessage) error {
 		var nested map[string]json.RawMessage
 		if len(value) > 0 && value[0] == '{' && json.Unmarshal(value, &nested) == nil {
 			existing := map[string]json.RawMessage{}
-			_ = json.Unmarshal(current[key], &existing)
-			if existing == nil {
-				existing = map[string]json.RawMessage{}
+			child := property.(map[string]any)
+			if child["type"] != "object" || json.Unmarshal(old, &existing) != nil || existing == nil {
+				return fmt.Errorf("setting %q does not accept an object", key)
 			}
-			if err := mergeAgentSettings(existing, nested); err != nil {
+			if err := mergeAgentFields(existing, nested, child); err != nil {
 				return err
 			}
 			value, _ = json.Marshal(existing)
 		}
-		current[key] = value
+		accepted[key] = value
 	}
+	maps.Copy(current, accepted)
 	return nil
 }
 

@@ -30,7 +30,7 @@ func TestProxySelectionKeepsExitBindingsWithTheirNodes(t *testing.T) {
 	t.Cleanup(func() { validateProxyCore, startProxyCore = validate, start })
 	validateProxyCore = func(context.Context, string, managedproxy.Store) error { return nil }
 	fail := false
-	startProxyCore = func(context.Context, string, managedproxy.Store) error {
+	startProxyCore = func(managedproxy.RuntimeTransaction, context.Context, managedproxy.Store) error {
 		if fail {
 			return errors.New("core startup failed")
 		}

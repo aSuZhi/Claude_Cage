@@ -43,7 +43,7 @@ func TestFirstStartReportsUnreachableProxyBeforeImageSetup(t *testing.T) {
 	t.Cleanup(func() { physicalProxyInterface, validateProxyCore, startProxyCore = physical, validate, start })
 	physicalProxyInterface = func(context.Context) (string, error) { return "test-uplink", nil }
 	validateProxyCore = func(context.Context, string, managedproxy.Store) error { return nil }
-	startProxyCore = func(context.Context, string, managedproxy.Store) error { return nil }
+	startProxyCore = func(managedproxy.RuntimeTransaction, context.Context, managedproxy.Store) error { return nil }
 	if _, err := s.submitJob("start", func() error { return s.startEnvironment(false) }); err != nil {
 		t.Fatal(err)
 	}

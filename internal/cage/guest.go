@@ -220,7 +220,20 @@ PYCODE
 `
 }
 
-var GuestSetup = APTBootstrapScript + "\n" + guestDependencies + "\n" + browserServices()
+// Both the VM's zsh setup hook and the independent cloud services process
+// enter Bash here. Its EXIT trap owns this stage's snapshot and package lists.
+const guestServicesPath = "export PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin"
+
+func verifiedGuestServices(body string) string {
+	return "/bin/bash -p -se <<'CAGE_VERIFIED_SERVICES'\nset -o pipefail\n" + guestServicesPath + "\n" + VerifiedAPTPrelude() + `
+unset cage_apt_input cage_verified_config app_repository app_fingerprint
+trap cage_cleanup_verified_apt EXIT
+cage_check_apt_sources services
+: "${CAGE_APT_CONFIG:?verified services APT configuration required}"
+` + body + "\nCAGE_VERIFIED_SERVICES\n"
+}
+
+var GuestSetup = verifiedGuestServices(APTBootstrapScript + "\n" + guestDependencies + "\n" + browserServices())
 
 //go:embed editor-theme.json
 var editorTheme string

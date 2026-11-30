@@ -24,7 +24,7 @@ const desktopAppsManifest = `{
       },
       {
         "id": "tar-app", "title": "Tar App",
-        "source": { "type": "archive", "resolve": ["resolve.py", "--stable"], "hosts": ["dl.example.com"] },
+        "source": { "type": "archive", "sha256": {"amd64": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "resolve": ["resolve.py", "--stable"], "hosts": ["dl.example.com"] },
         "command": ["Tar App/tar-app"],
         "schemes": ["tar-app"]
       }
@@ -44,6 +44,9 @@ func TestManifestDesktopApps(t *testing.T) {
 		"host plugin":            {`"kind": "guest"`, `"kind": "host"`},
 		"older engine":           {`>=0.2.1`, `>=0.2.0`},
 		"unknown field":          {`"title": "Tar App",`, `"title": "Tar App", "version": "1.2",`},
+		"no archive pin":         {`"amd64": "` + strings.Repeat("a", 64) + `"`, ``},
+		"invalid archive pin":    {strings.Repeat("a", 64), "1234"},
+		"pin architecture":       {`"amd64"`, `"i386"`},
 		"source type":            {`"type": "archive"`, `"type": "snap"`},
 		"repository plain http":  {`https://downloads.example.com/apt`, `http://downloads.example.com/apt`},
 		"repository query":       {`https://downloads.example.com/apt`, `https://downloads.example.com/apt?x=1`},

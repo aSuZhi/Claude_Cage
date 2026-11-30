@@ -641,6 +641,10 @@ func (s *Server) apply(v savedProfile, validate bool) error {
 }
 
 func (s *Server) applyWithOptions(v savedProfile, validate, saveStaticDraft bool) error {
+	return s.applySettings(v, validate, saveStaticDraft, nil)
+}
+
+func (s *Server) applySettings(v savedProfile, validate, saveStaticDraft bool, checkPreferences func(Preferences, Preferences) error) error {
 	old, err := loadConfig(s.configPath)
 	if err != nil {
 		return err
@@ -765,7 +769,13 @@ func (s *Server) applyWithOptions(v savedProfile, validate, saveStaticDraft bool
 		return err
 	}
 	s.mu.Lock()
-	if err = writePrivate(filepath.Join(s.profile, "workbench.json"), v.Preferences); err != nil {
+	if checkPreferences != nil {
+		err = checkPreferences(v.Preferences, s.preferences)
+	}
+	if err == nil {
+		err = writePrivate(filepath.Join(s.profile, "workbench.json"), v.Preferences)
+	}
+	if err != nil {
 		s.mu.Unlock()
 		_ = writePrivate(s.configPath, old)
 		_ = cage.SaveDNSOptions(s.configPath, old.DNS)

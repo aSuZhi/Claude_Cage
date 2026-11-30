@@ -345,7 +345,7 @@ def replace_settings(args, flags):
 
 
 def resolve(prefix, args, snapshot):
-    binary = shutil.which("claude")
+    binary = str(Path(__file__).resolve().parents[2] / "bin/claude") if os.name == "posix" else shutil.which("claude")
     if not binary:
         raise Unverified()
     env, settings = dict(os.environ, DISABLE_AUTOUPDATER="1"), {}

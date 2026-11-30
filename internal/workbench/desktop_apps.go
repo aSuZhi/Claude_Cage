@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -29,6 +28,9 @@ var linuxAppDesktop string
 
 //go:embed linux-app-install.sh
 var linuxAppInstall string
+
+//go:embed desktop_archive.py
+var desktopArchiveInstaller string
 
 //go:embed linux-app-remove.sh
 var linuxAppRemove string
@@ -80,14 +82,20 @@ func desktopAppVariables(t desktopAppTarget) (string, error) {
 		return "", err
 	}
 	source := t.app.Source
+	executables, err := json.Marshal(source.Executables)
+	if err != nil {
+		return "", err
+	}
 	resolver, kind, args := "", "", "[]"
 	if len(source.Resolve) > 0 {
-		program, err := os.ReadFile(filepath.Join(t.dir, filepath.FromSlash(source.Resolve[0])))
+		root, err := hostbridge.OpenPluginRoot(t.dir)
+		if err != nil {
+			return "", err
+		}
+		defer root.Close()
+		program, _, err := hostbridge.ReadPluginFile(root, source.Resolve[0], desktopAppResolverLimit)
 		if err != nil {
 			return "", fmt.Errorf("读取插件的版本解析程序：%w", err)
-		}
-		if len(program) > desktopAppResolverLimit {
-			return "", errors.New("插件的版本解析程序过大")
 		}
 		encoded, err := json.Marshal(source.Resolve[1:])
 		if err != nil {
@@ -111,6 +119,10 @@ func desktopAppVariables(t desktopAppTarget) (string, error) {
 		{"app_key", source.Key},
 		{"app_fingerprint", source.Fingerprint},
 		{"app_package", source.Package},
+		{"app_sha256_amd64", strings.ToLower(source.SHA256["amd64"])},
+		{"app_sha256_arm64", strings.ToLower(source.SHA256["arm64"])},
+		{"app_archive_executables", string(executables)},
+		{"app_archive_sandbox", source.Sandbox},
 		{"app_hosts", strings.Join(source.Hosts, " ")},
 		{"app_resolver", resolver},
 		{"app_resolver_kind", kind},
@@ -128,7 +140,8 @@ func desktopAppInstallScript(t desktopAppTarget) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return cage.ToolInstallPrelude() + cage.DesktopAppSupportScript() + variables + linuxAppInstall, nil
+	archive := "cage_install_archive() {\n  /usr/bin/sudo /usr/bin/python3 -I -c " + shellescape.Quote(desktopArchiveInstaller) + " \"$@\"\n}\n"
+	return cage.ToolInstallPrelude() + cage.DesktopAppSupportScript() + variables + archive + linuxAppInstall, nil
 }
 
 func desktopAppRemoveScript(t desktopAppTarget) string {

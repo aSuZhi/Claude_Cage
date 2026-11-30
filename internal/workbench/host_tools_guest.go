@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
@@ -58,42 +57,36 @@ func packPlugin(dir string) ([]byte, string, error) {
 }
 
 func packPluginWithExtra(dir string, extra map[string][]byte) ([]byte, string, error) {
+	root, err := hostbridge.OpenPluginRoot(dir)
+	if err != nil {
+		return nil, "", err
+	}
+	defer root.Close()
 	var buffer bytes.Buffer
 	archive := tar.NewWriter(&buffer)
-	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil || path == dir {
+	err = fs.WalkDir(root.FS(), ".", func(relative string, entry fs.DirEntry, err error) error {
+		if err != nil || relative == "." {
 			return err
 		}
-		relative, err := filepath.Rel(dir, path)
-		if err != nil {
-			return err
+		if buffer.Len() >= guestPluginLimit {
+			return errors.New("the plugin is too large")
 		}
 		if relative == hostbridge.ManifestFile || relative == hostbridge.I18nFile {
 			return nil
 		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		header := &tar.Header{Name: filepath.ToSlash(relative), Mode: 0o644}
-		switch {
-		case info.IsDir():
+		header := &tar.Header{Name: relative, Mode: 0o644}
+		if entry.IsDir() {
 			header.Typeflag, header.Mode = tar.TypeDir, 0o755
 			header.Name += "/"
 			return archive.WriteHeader(header)
-		case !info.Mode().IsRegular():
-			return fmt.Errorf("%s is not a plain file", relative)
+		}
+		data, mode, err := hostbridge.ReadPluginFile(root, relative, guestPluginLimit-int64(buffer.Len()))
+		if err != nil {
+			return fmt.Errorf("reading guest plugin file %s: %w", relative, err)
 		}
 		// Windows keeps no executable bit; there every file may be a program.
-		if info.Mode().Perm()&0o111 != 0 || filepath.Separator == '\\' {
+		if mode.Perm()&0o111 != 0 || filepath.Separator == '\\' {
 			header.Mode = 0o755
-		}
-		if int64(buffer.Len())+info.Size() > guestPluginLimit {
-			return errors.New("the plugin is too large")
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
 		}
 		header.Typeflag, header.Size = tar.TypeReg, int64(len(data))
 		if err := archive.WriteHeader(header); err != nil {
@@ -127,6 +120,9 @@ func packPluginWithExtra(dir string, extra map[string][]byte) ([]byte, string, e
 	}
 	if err := archive.Close(); err != nil {
 		return nil, "", err
+	}
+	if buffer.Len() > guestPluginLimit {
+		return nil, "", errors.New("the plugin is too large")
 	}
 	digest := sha256.Sum256(buffer.Bytes())
 	return buffer.Bytes(), hex.EncodeToString(digest[:]), nil

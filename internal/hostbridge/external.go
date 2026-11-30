@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path"
@@ -15,7 +14,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -134,71 +132,6 @@ func LoadInstalledManifest(dir string) (Manifest, error) {
 	}
 	bundled, _ := DefaultPluginByName("use-cage")
 	return bundled.Manifest, nil
-}
-
-func readRootFile(dir, name string, limit int64) ([]byte, error) {
-	parentDir := filepath.Dir(dir)
-	info, err := os.Lstat(parentDir)
-	if err != nil {
-		return nil, err
-	}
-	if info.Mode().Type() != os.ModeDir {
-		return nil, os.ErrInvalid
-	}
-	parent, err := os.OpenRoot(parentDir)
-	if err != nil {
-		return nil, err
-	}
-	defer parent.Close()
-	current, err := parent.Stat(".")
-	if err != nil || !os.SameFile(info, current) {
-		return nil, os.ErrInvalid
-	}
-	base := filepath.Base(dir)
-	info, err = parent.Lstat(base)
-	if err != nil {
-		return nil, err
-	}
-	if info.Mode().Type() != os.ModeDir {
-		return nil, os.ErrInvalid
-	}
-	root, err := parent.OpenRoot(base)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
-	current, err = root.Stat(".")
-	if err != nil || !os.SameFile(info, current) {
-		return nil, os.ErrInvalid
-	}
-	var part string
-	for _, component := range strings.Split(filepath.ToSlash(name), "/") {
-		part = filepath.Join(part, component)
-		entry, err := root.Lstat(part)
-		if err != nil {
-			return nil, err
-		}
-		if entry.Mode()&os.ModeSymlink != 0 {
-			return nil, os.ErrInvalid
-		}
-		if part == filepath.FromSlash(name) && !entry.Mode().IsRegular() {
-			return nil, os.ErrInvalid
-		}
-	}
-	file, err := root.OpenFile(filepath.FromSlash(name), os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	st, err := file.Stat()
-	if err != nil || !st.Mode().IsRegular() || st.Size() > limit {
-		return nil, os.ErrInvalid
-	}
-	data, err := io.ReadAll(io.LimitReader(file, limit+1))
-	if int64(len(data)) > limit {
-		return nil, os.ErrInvalid
-	}
-	return data, err
 }
 
 func ReadPluginAsset(dir string, manifest Manifest, name string, limit int64) ([]byte, error) {

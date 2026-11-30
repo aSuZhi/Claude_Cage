@@ -102,7 +102,7 @@ class TerminalJobTest(unittest.TestCase):
         (home / ".bashrc").write_text("PS1='test-shell> '\n")
         bin_dir = home / "bin"
         bin_dir.mkdir()
-        installed = home / ".local/share/cage/cli-channel-code"
+        installed = home / "lib/cage-cli-channel"
         installed.mkdir(parents=True)
         self.channel = installed / "fixture.py"
         shutil.copyfile(SOURCE / "cli_channel.py", self.channel)

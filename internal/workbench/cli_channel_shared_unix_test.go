@@ -4,6 +4,7 @@ package workbench
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,44 @@ import (
 	"sync/atomic"
 	"testing"
 )
+
+func TestCLIProbeRefusesWritableOrMissingBundle(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "lib", "cage-cli-channel")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	core := filepath.Join(dir, cliChannelDigest()+".py")
+	if err := writeFixtureChannelCore(core, "print('protected helper')"); err != nil {
+		t.Fatal(err)
+	}
+	// This account owns the fixture system directory in place of guest root.
+	cmd := strings.NewReplacer(terminalChannelDirectory, dir, "st.st_uid==0", fmt.Sprintf("st.st_uid==%d", os.Getuid())).Replace(cliChannelProbe("active"))
+	run := func() (string, int) {
+		command := exec.Command("/bin/sh", "-c", cmd)
+		output, err := command.CombinedOutput()
+		if err != nil && command.ProcessState == nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(string(output)), command.ProcessState.ExitCode()
+	}
+	if out, status := run(); status != 0 || out != "protected helper" {
+		t.Fatal(status, out)
+	}
+	provider := strings.TrimSuffix(core, ".py") + ".provider.py"
+	if err := os.Chmod(provider, 0666); err != nil {
+		t.Fatal(err)
+	}
+	if out, status := run(); status == 0 || out != "" {
+		t.Fatal("executed bundle with writable policy", status, out)
+	}
+	if err := os.Remove(provider); err != nil {
+		t.Fatal(err)
+	}
+	if _, status := run(); status != cliChannelMissing {
+		t.Fatal("missing policy did not request trusted install", status)
+	}
+}
 
 // Periodic session views and discovery must reuse the control connection
 // rather than open an SSH session (and run the user's shell startup) per call.
@@ -29,10 +68,11 @@ func TestCLIChannelUsesSharedControlSession(t *testing.T) {
 	if !strings.HasPrefix(home, tmpRoot) && !strings.HasPrefix(home, filepath.Clean(os.TempDir())) {
 		t.Fatalf("guest home %s is outside the temporary directory", home)
 	}
+	fixtureServer := fixtureChannelServer(t, home)
 	var starts atomic.Int32
 	command := func(ctx context.Context) *exec.Cmd {
 		starts.Add(1)
-		cmd := exec.CommandContext(ctx, "python3", "-I", "-u", "-c", guestSessionServer)
+		cmd := exec.CommandContext(ctx, "python3", "-I", "-u", "-c", fixtureServer)
 		cmd.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin", "LANG=C.UTF-8"}
 		return cmd
 	}
@@ -54,8 +94,8 @@ func TestCLIChannelUsesSharedControlSession(t *testing.T) {
 	if starts.Load() != 1 {
 		t.Fatalf("%d control connections were opened", starts.Load())
 	}
-	if _, err := os.Stat(filepath.Join(home, ".local/share/cage/cli-channel-code")); err != nil {
-		t.Fatalf("helper did not run in the guest home: %v", err)
+	if _, err := os.Stat(filepath.Join(home, "lib", "cage-cli-channel", cliChannelDigest()+".py")); err != nil {
+		t.Fatalf("versioned helper missing from fixture system directory: %v", err)
 	}
 }
 

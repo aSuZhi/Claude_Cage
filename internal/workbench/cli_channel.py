@@ -27,15 +27,15 @@ _runtime = None
 def client_runtime():
     global _runtime
     if _runtime is None:
-        helper = Path(shutil.which("cage-claude-account") or "/usr/local/bin/cage-claude-account").resolve()
-        installed_bin = Path(__file__).resolve().parents[2] / "bin" if Path(__file__).parent.name == "cage-cli-channel" else helper.parent
-        paths = (installed_bin / "client_runtime.py", Path(__file__).with_name("client_runtime.py"),
-                 helper.with_name("client_runtime.py"), helper.parent.parent / "client_runtime.py",
-                 Path("/usr/local/bin/client_runtime.py"),
-                 Path(__file__).parent.parent / "cage/client_runtime.py")
-        source = next((path for path in paths if path.is_file()), None)
-        if source is None:
-            raise ValueError("Client runtime component unavailable")
+        module = Path(__file__).resolve()
+        if module.parent.name == "cage-cli-channel":
+            source = module.parents[2] / "bin/client_runtime.py"
+        else:
+            # Windows ships the runtime next to the channel. Source-tree
+            # execution uses the checked-in component in the cage package.
+            source = module.with_name("client_runtime.py")
+            if not source.is_file():
+                source = module.parent.parent / "cage/client_runtime.py"
         _runtime = runpy.run_path(source, init_globals={"_controller_context": _controller_context})
     return _runtime
 
@@ -708,7 +708,7 @@ if value in (old_template, {**old_template, "channelsEnabled": True}):
     os.replace(name, p)
 '''
     try:
-        subprocess.run(["/usr/bin/sudo", "-n", "python3", "-I", "-c", migration], timeout=10,
+        subprocess.run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c", migration], timeout=10,
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
     except (OSError, subprocess.SubprocessError) as error:
         raise ValueError("未能升级旧版 Claude 权限策略，请在工作台同步环境组件后重试") from error
@@ -738,7 +738,7 @@ def active_sessions(session_id, config=""):
 
 def provider_policy():
     source = Path(__file__).with_suffix(".provider.py")
-    if not source.exists():
+    if Path(__file__).name == "cli_channel.py":
         source = Path(__file__).with_name("mobile_cli_identity.py")
     return runpy.run_path(str(source))
 
@@ -750,7 +750,7 @@ def list_cli_agents(config):
     policy = provider_policy()
     with policy["interactive_settings_file"]() as snapshot:
         child, flags = policy["interactive_snapshot"](env, _controller_context.get("terminal_ccs_profile"), {}, snapshot, seal=True)
-        binary = _controller_context["CAGE_CLI_BINARY"] if os.name == "nt" else "/usr/local/bin/claude"
+        binary = _controller_context["CAGE_CLI_BINARY"] if os.name == "nt" else str(Path(__file__).resolve().parents[2] / "bin/claude")
         fds = (snapshot.fileno(),) if flags[-1].startswith("/dev/fd/") else ()
         return subprocess.run([binary, *flags, "agents", "--json"], env=child, pass_fds=fds,
                               capture_output=True, text=True, timeout=10)
@@ -1037,7 +1037,7 @@ def start_terminal(request, shell_umask):
     # Only the short helper path and a descriptor survive exec. Account launch
     # arguments stay in this private, anonymous file for the real CLI child.
     module = Path(__file__).with_suffix(".terminal.py")
-    if not module.exists():
+    if Path(__file__).name == "cli_channel.py":
         module = Path(__file__).with_name("terminal_job.py")
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as data:
         json.dump([__file__, request, shell_umask], data)

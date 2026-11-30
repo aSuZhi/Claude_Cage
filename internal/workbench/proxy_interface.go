@@ -363,16 +363,16 @@ func (s *Server) verifyProxyInterfaceBeforeUse(ctx context.Context) (string, err
 	if cfgErr != nil {
 		return "", err
 	}
-	if s.proxyStore.Applied(s.profile, cfg.ProxyURL, cfg.ProxyRevision) != nil {
-		return "", err
-	}
-	p, loadErr := s.proxyStore.Load(s.profile)
-	if loadErr != nil {
-		return "", err
-	}
 	diagnostics.Log("warn", "proxy", "检测到代理核心出口网卡已变化，正在自动重新绑定")
 	s.invalidateProxyBindingCheck()
-	if startErr := startProxyCore(ctx, s.profile, p); startErr != nil {
+	startErr := managedproxy.WithRuntimeTransaction(s.profile, func(tx managedproxy.RuntimeTransaction) error {
+		p, loadErr := managedproxy.Applied(s.profile, cfg.ProxyURL, cfg.ProxyRevision)
+		if loadErr != nil {
+			return loadErr
+		}
+		return startProxyCore(tx, ctx, p)
+	})
+	if startErr != nil {
 		return "", startErr
 	}
 	s.mu.Lock()

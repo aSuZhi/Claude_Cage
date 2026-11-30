@@ -10,6 +10,12 @@ case "$(dpkg --print-architecture)" in
   arm64) arch=arm64 ;;
   *) echo '此处理器暂不支持这个应用。' >&2; exit 1 ;;
 esac
+if [[ $app_source == archive ]]; then
+  case "$arch" in amd64) archive_pin=$app_sha256_amd64 ;; arm64) archive_pin=$app_sha256_arm64 ;; esac
+  [[ $archive_pin =~ ^[0-9a-f]{64}$ && $app_review_digest =~ ^[0-9a-f]{64}$ ]] || {
+    echo '当前架构缺少已审核的归档 SHA-256。' >&2; exit 1
+  }
+fi
 record_dir="/usr/local/lib/desktop-apps/$app_id"
 lock_dir="$HOME/.local/share/desktop-apps/$app_id"
 mkdir -p "$lock_dir"
@@ -160,7 +166,9 @@ case "$app_source" in
       printf '正在验证官方安装源…\n'
       cage_curl_download "$temporary/key" --proto '=https' --proto-redir '=https' -fSL --connect-timeout 15 "$app_key" -o "$temporary/key"
       if ! sudo test -e "$keyring"; then created_apt_keyring=$keyring; fi
-      cage_publish_repository_key "$keyring" "$app_fingerprint" gpg <"$temporary/key"
+      if ! cage_publish_repository_key "$keyring" "$app_fingerprint" gpg <"$temporary/key"; then
+        echo '官方签名密钥与插件声明的指纹不符或无法核验。' >&2; exit 1
+      fi
       if ! sudo test -e "$list"; then created_apt_list=$list; fi
       printf 'deb [arch=%s signed-by=%s] %s %s %s\n' "$arch" "$keyring" "$app_repository" "$app_suite" "$app_components" | sudo tee "$list" >/dev/null
     fi
@@ -192,47 +200,16 @@ case "$app_source" in
   archive)
     resolve
     root="/opt/desktop-apps/$app_id"
-    current=$(sudo readlink "$root/current" 2>/dev/null || :)
-    # The release in use is already the latest: nothing to download.
-    if [[ $current == "releases/$release_version" ]] && sudo test -d "$root/$current"; then
-      :
-    else
+    if [[ -n $release_digest && $release_digest != "$archive_pin" ]]; then
+      echo '解析程序返回的摘要与已审核清单不一致。' >&2; exit 1
+    fi
+    release_digest=$archive_pin
+    expected="releases/$release_version-$app_review_digest-$archive_pin"
+    if [[ $(readlink "$root/current" || :) != "$expected" || ! -d "$root/$expected" ]]; then
       download "$temporary/app.archive"
-      printf '正在解压 %s…\n' "$release_version"
-      sudo install -d -m 0755 /opt/desktop-apps "$root" "$root/releases"
-      staging="$root/releases/.staging"
-      sudo rm -rf "$staging"
-      sudo install -d -m 0755 "$staging"
-      sudo tar -xf "$temporary/app.archive" -C "$staging" --no-same-owner
-      # A release whose files sit in one folder is used from inside it, so the
-      # command does not depend on the folder's name for each processor.
-      sudo python3 -I - "$staging" "$root/releases/$release_version" <<'PLACE'
-import os, shutil, sys
-staging, target = sys.argv[1], sys.argv[2]
-entries = os.listdir(staging)
-source = staging
-if len(entries) == 1 and os.path.isdir(os.path.join(staging, entries[0])) and not os.path.islink(os.path.join(staging, entries[0])):
-    source = os.path.join(staging, entries[0])
-if os.path.lexists(target):
-    shutil.rmtree(target)
-os.rename(source, target)
-if os.path.exists(staging):
-    shutil.rmtree(staging)
-PLACE
-      release="$root/releases/$release_version"
-      sudo chown -R root:root "$release"
-      sudo chmod -R u+rwX,go+rX,go-w "$release"
-      # Chromium-based applications need their sandbox helper set up as root.
-      sudo find "$release" -maxdepth 3 -type f -name chrome-sandbox -exec chmod 4755 {} +
-      program=$(python3 -I -c 'import json,sys;print(json.loads(sys.argv[1])[0])' "$app_command")
-      sudo test -x "$release/$program" || { echo '新版本中没有插件声明的启动程序，已保留原版本。' >&2; sudo rm -rf "$release"; exit 1; }
-      sudo ln -sfn "releases/$release_version" "$root/current.new"
-      sudo mv -Tf "$root/current.new" "$root/current"
-      # Keep the release before this one to return to; remove older ones.
-      for old in $(sudo find "$root/releases" -mindepth 1 -maxdepth 1 -printf '%f\n'); do
-        [[ "releases/$old" == "$current" || $old == "$release_version" ]] && continue
-        sudo rm -rf -- "${root:?}/releases/$old"
-      done
+      printf '正在校验并安装 %s…\n' "$release_version"
+      cage_install_archive "$app_id" "$release_version" "$app_review_digest" "$archive_pin" \
+        "$app_command" "$app_archive_executables" "$app_archive_sandbox" <"$temporary/app.archive"
     fi
     command_json=$(python3 -I -c 'import json,sys
 command = json.loads(sys.argv[1])

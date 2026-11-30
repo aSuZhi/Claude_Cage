@@ -867,61 +867,48 @@ func protectedSettingsChanged(a, b Preferences) bool {
 }
 
 func (s *Server) proposedWithOptions(w http.ResponseWriter, r *http.Request) (savedProfile, bool, bool) {
-	var input struct {
-		Settings
-		SaveStaticDraft bool `json:"save_static_draft"`
+	submission, ok := readSettingsRequest(w, r, settingsBodyTimeout)
+	if !ok {
+		return savedProfile{}, false, false
 	}
-	// Older clients omit preferences introduced after their release.
+	v, err := s.proposeSettingsRequest(submission, s.hasNativeSettingsGrant(r))
+	if err != nil {
+		settingsRequestError(w, err)
+		return savedProfile{}, false, false
+	}
+	return v, submission.SaveStaticDraft, true
+}
+
+var errNativeSettingsRequired = errors.New("请在原生工作台确认受保护设置")
+
+func settingsRequestError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errNativeSettingsRequired) {
+		http.Error(w, err.Error(), http.StatusForbidden)
+	} else {
+		requestError(w, err)
+	}
+}
+
+func (s *Server) proposeSettingsRequest(submission settingsSubmission, nativeGrant bool) (savedProfile, error) {
 	s.mu.Lock()
 	previous := s.preferences
-	input.ClaudeTerminalCommand = previous.ClaudeTerminalCommand
-	previousMode := permissionModeOrDefault(previous.ClaudePermissionMode)
-	input.ClaudePermissionMode = previousMode
-	previousRelay := s.preferences.MobileRelay
-	input.MobileRelay = previousRelay
-	input.BalancedDisplay = s.preferences.BalancedDisplay
-	input.ProjectFileCache = s.preferences.ProjectFileCache
-	input.ReuseClaudeLogin = s.preferences.ReuseClaudeLogin
-	input.TransferAllowUnclean = s.preferences.TransferAllowUnclean
-	hostTools, hostPluginsOff := s.preferences.HostTools, s.preferences.HostPluginsOff
-	input.Clock12Hour = s.preferences.Clock12Hour
-	input.BrowserHomeURL = browserHomeURL(s.preferences)
-	input.InstallTLS12Compat = s.preferences.InstallTLS12Compat
-	input.TLSClientHelloSplit = s.preferences.TLSClientHelloSplit
-	previousLocationApproval := s.preferences.LocationIPInfoFallback
-	input.LocationIPInfoFallback = previousLocationApproval
 	s.mu.Unlock()
-	// Clients predating the DNS options keep the saved ones.
-	if current, err := loadConfig(s.configPath); err == nil {
-		input.DNSFallbackURLs = current.DNS.FallbackURLs()
-		input.DNSPublicFallback = current.DNS.PublicFallback
-		input.DNSBootstrapURLs = current.DNS.BootstrapURLs()
-	}
-	if !readJSON(w, r, &input) {
-		return savedProfile{}, false, false
-	}
-	if (input.ClaudePermissionMode != previousMode || protectedSettingsChanged(input.Preferences, previous)) && !s.hasNativeSettingsGrant(r) {
-		http.Error(w, "请在原生工作台确认受保护设置", http.StatusForbidden)
-		return savedProfile{}, false, false
+	old, configErr := loadConfig(s.configPath)
+	input := submission.merge(settingsView(old, previous))
+	previousMode := permissionModeOrDefault(previous.ClaudePermissionMode)
+	if (input.ClaudePermissionMode != previousMode || protectedSettingsChanged(input.Preferences, previous)) && !nativeGrant {
+		return savedProfile{}, errNativeSettingsRequired
 	}
 	if !validClaudePermissionMode(input.ClaudePermissionMode) {
-		requestError(w, errors.New("Claude 权限模式无效"))
-		return savedProfile{}, false, false
+		return savedProfile{}, errors.New("Claude 权限模式无效")
 	}
-	// The tools that act on this computer have their own route, open only to
-	// this computer's window; saving settings never changes them.
-	input.HostTools, input.HostPluginsOff = hostTools, hostPluginsOff
-	old, err := loadConfig(s.configPath)
-	if err != nil {
-		requestError(w, err)
-		return savedProfile{}, false, false
+	// Host plugin grants have a dedicated native route.
+	input.HostTools, input.HostPluginsOff = previous.HostTools, previous.HostPluginsOff
+	if configErr != nil {
+		return savedProfile{}, configErr
 	}
-	c, p, err := proposedSettings(input.Settings, old, s.profile)
-	if err != nil {
-		requestError(w, err)
-		return savedProfile{}, false, false
-	}
-	return savedProfile{c, p}, input.SaveStaticDraft, true
+	c, p, err := proposedSettings(input, old, s.profile)
+	return savedProfile{c, p}, err
 }
 
 var checkDNSFunc = cage.CheckDNS
@@ -987,17 +974,19 @@ func (s *Server) probe(w http.ResponseWriter, r *http.Request) {
 	jsonReply(w, loc)
 }
 func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request) {
-	// Decode omitted fields from the current record under the same operation lock
-	// that serializes admission with other settings writers.
+	submission, ok := readSettingsRequest(w, r, settingsBodyTimeout)
+	if !ok {
+		return
+	}
 	if err := s.lockCompletion(r.Context()); err != nil {
-		if _, _, ok := s.proposedWithOptions(w, r); ok {
-			http.Error(w, err.Error(), http.StatusConflict)
-		}
+		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
 	defer s.op.Unlock()
-	v, saveStaticDraft, ok := s.proposedWithOptions(w, r)
-	if !ok {
+	nativeGrant := s.hasNativeSettingsGrant(r)
+	v, err := s.proposeSettingsRequest(submission, nativeGrant)
+	if err != nil {
+		settingsRequestError(w, err)
 		return
 	}
 	kind := "settings"
@@ -1008,16 +997,17 @@ func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request) {
 	if err == nil && old == v.Config && previous.AutoTimezone == v.Preferences.AutoTimezone && previous.AutoLanguage == v.Preferences.AutoLanguage && previous.Workspace != v.Preferences.Workspace {
 		kind = "project"
 	}
-	nativeGrant := s.hasNativeSettingsGrant(r)
 	s.launchRequest(w, r, kind, func() error {
-		s.mu.Lock()
-		if protectedSettingsChanged(v.Preferences, s.preferences) && !nativeGrant {
-			s.mu.Unlock()
-			return errors.New("设置已更改，请重新读取并在原生工作台确认受保护设置")
+		// Admission and execution take s.op separately. Inherit omitted fields
+		// and check the grant again against the baseline at commit time.
+		v, err := s.proposeSettingsRequest(submission, nativeGrant)
+		if err != nil {
+			return err
 		}
-		v.Preferences.BrowserHomeURL = s.preferences.BrowserHomeURL
+		s.mu.Lock()
+		v.Preferences.BrowserHomeURL = browserHomeURL(s.preferences)
 		s.mu.Unlock()
-		return s.applyWithOptions(v, true, saveStaticDraft)
+		return s.applyWithOptions(v, true, submission.SaveStaticDraft)
 	})
 }
 func (s *Server) restore(w http.ResponseWriter, r *http.Request) {

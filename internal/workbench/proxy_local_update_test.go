@@ -38,7 +38,7 @@ func localUpdateServer(t *testing.T) (*Server, string) {
 		_, err := p.Runtime(profile)
 		return err
 	}
-	startProxyCore = func(context.Context, string, managedproxy.Store) error { return nil }
+	startProxyCore = func(managedproxy.RuntimeTransaction, context.Context, managedproxy.Store) error { return nil }
 	a := p.Sources[1].Nodes[0].ID
 	if err := s.changeProxy("select", proxyInput{NodeID: a}, nil); err != nil {
 		t.Fatal(err)

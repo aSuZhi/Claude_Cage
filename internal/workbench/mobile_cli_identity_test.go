@@ -223,8 +223,20 @@ fi
 			swapAfterAuth := false
 			swapSource := filepath.Join(home, "alternate.json")
 			save(swapSource, map[string]any{"env": map[string]string{"ANTHROPIC_BASE_URL": b.URL}})
+			module := filepath.Join(home, "lib", "cage-cli-channel", cliChannelDigest()+".provider.py")
+			if err := os.MkdirAll(filepath.Dir(module), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(module, []byte(mobileCLIIdentity), 0444); err != nil {
+				t.Fatal(err)
+			}
 			runner := cliconversation.Runner{Command: func(ctx context.Context, workspace string, args []string) (*exec.Cmd, error) {
 				cmdline := mobileIdentityCommand(prefix, args)
+				for i, arg := range cmdline {
+					if arg == cliChannelPath(".provider.py") {
+						cmdline[i] = module
+					}
+				}
 				if official {
 					// The fixture runs the same helper source that Cage installs inside its VM.
 					helper, err := filepath.Abs("../cage/claude-account.py")

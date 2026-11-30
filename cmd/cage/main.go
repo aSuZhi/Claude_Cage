@@ -765,7 +765,7 @@ func run() int {
 func containerInstallScript(kind string) (string, error) {
 	switch kind {
 	case "services":
-		return cage.GuestSetup, nil
+		return cage.Config{}.SetupScript(), nil
 	case "tools":
 		script := "set -e\nexport CLAUDE_CAGE=1\n" + cage.InstallTLS12Prelude(os.Getenv(cage.InstallTLS12Env) == "1") + cage.ToolInstallPrelude() + "\ncage_prepare_base() {\n" + cage.APTBootstrapScript + "\n}\n"
 		for _, name := range agentvm.ApprovedPreinstall() {

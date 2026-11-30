@@ -79,11 +79,12 @@ func (s *Server) mobileRunner(prefix []string, accountID string) cliconversation
 		for _, directory := range directories {
 			args = append(args, "--add-dir", directory)
 		}
-		// The login shell supplies the guest's PATH and Claude provider configuration.
-		// Shell startup output goes to stderr so stdout contains only CLI JSON.
-		login := `exec 3>&1 1>&2; exec /bin/bash -lc ` + shellescape.Quote(`exec 1>&3 3>&-; cd -- "$1" && shift && exec "$@"`) + ` "$0" "$@"`
-		argv := []string{"/usr/bin/python3", "-I", "-c", mobileSupervisor, guestPath(workspace), "/bin/bash", "-c",
-			login, "cage-mobile-cli", guestPath(workspace)}
+		if err := s.installCLIChannel(ctx); err != nil {
+			return nil, err
+		}
+		run := cliChannelEnvironment + `cd -- "$1" && shift && exec "$@"`
+		argv := []string{"/usr/bin/python3", "-I", "-c", mobileSupervisor, guestPath(workspace), "/bin/sh", "-c",
+			run, "cage-mobile-cli", guestPath(workspace)}
 		argv = append(argv, mobileIdentityCommand(prefix, args)...)
 		command := "exec " + shellescape.QuoteCommand(argv)
 		if accountID != "" {

@@ -54,7 +54,7 @@ func TestLegacyLocalProxyCanBeReplacedWithoutApplyingIt(t *testing.T) {
 		return err
 	}
 	starts := 0
-	startProxyCore = func(context.Context, string, managedproxy.Store) error { starts++; return nil }
+	startProxyCore = func(managedproxy.RuntimeTransaction, context.Context, managedproxy.Store) error { starts++; return nil }
 	if err := s.changeProxy("restart", proxyInput{}, nil); !errors.Is(err, managedproxy.ErrLocalProxyNode) {
 		t.Fatal("restart accepted legacy relay", err)
 	}

@@ -32,7 +32,7 @@ func TestProxyRouteAPIIsAtomicAndSurvivesRefresh(t *testing.T) {
 		return err
 	}
 	failStart := false
-	startProxyCore = func(context.Context, string, managedproxy.Store) error {
+	startProxyCore = func(managedproxy.RuntimeTransaction, context.Context, managedproxy.Store) error {
 		if failStart {
 			return errors.New("test core startup failed")
 		}
@@ -146,7 +146,7 @@ func TestProxySelectReplacesExistingChain(t *testing.T) {
 		return err
 	}
 	failStart := false
-	startProxyCore = func(context.Context, string, managedproxy.Store) error {
+	startProxyCore = func(managedproxy.RuntimeTransaction, context.Context, managedproxy.Store) error {
 		if failStart {
 			return errors.New("test core startup failed")
 		}
@@ -222,7 +222,7 @@ func TestSingleNodeRouteKeepsImportedDialer(t *testing.T) {
 		_, err := p.Runtime(profile)
 		return err
 	}
-	startProxyCore = func(context.Context, string, managedproxy.Store) error { return nil }
+	startProxyCore = func(managedproxy.RuntimeTransaction, context.Context, managedproxy.Store) error { return nil }
 	for _, exit := range []string{a, b, a} {
 		if err := s.changeProxy("route", proxyInput{NodeIDs: []string{exit}}, nil); err != nil {
 			t.Fatal(err)
@@ -279,7 +279,7 @@ func TestProxyRelayGroupRouteAPIValidationRefreshAndDelete(t *testing.T) {
 		_, err := p.Runtime(profile)
 		return err
 	}
-	startProxyCore = func(context.Context, string, managedproxy.Store) error { return nil }
+	startProxyCore = func(managedproxy.RuntimeTransaction, context.Context, managedproxy.Store) error { return nil }
 	readRelayGroupActive = func(_ context.Context, _ string, group string) string {
 		if group == "CAGE-RELAY-0" {
 			return hk2

@@ -48,6 +48,7 @@ type desktopAppInstallPlan struct {
 
 func prepareDesktopAppInstall(t desktopAppTarget, review desktopAppReview) (desktopAppInstallPlan, error) {
 	var plan desktopAppInstallPlan
+	var approvedDigest string
 	if review.appID == t.app.ID && review.appID != "" {
 		archive, digest, err := hostbridge.ArchivePlugin(t.dir, t.plugin)
 		if err == nil && slices.Contains(review.digests, digest) {
@@ -71,10 +72,14 @@ func prepareDesktopAppInstall(t desktopAppTarget, review desktopAppReview) (desk
 			}
 			t.app = manifest.Contributes.DesktopApps[idx]
 			t.dir = filepath.Join(root, t.plugin)
+			approvedDigest = digest
 			plan.httpsHosts = review.httpsHosts
 		} else {
 			plan.unreviewedPlugin = t.plugin
 		}
+	}
+	if t.app.Source.Type == hostbridge.SourceArchive && approvedDigest == "" {
+		return plan, errors.New("归档安装需要已审核的插件清单及固定 SHA-256")
 	}
 	if t.app.Source.Type == hostbridge.SourceApt {
 		plan.allowedAPTAppID = t.id
@@ -84,6 +89,6 @@ func prepareDesktopAppInstall(t desktopAppTarget, review desktopAppReview) (desk
 	if err != nil {
 		return plan, err
 	}
-	plan.script = script
+	plan.script = "app_review_digest=" + approvedDigest + "\n" + script
 	return plan, nil
 }

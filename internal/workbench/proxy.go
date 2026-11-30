@@ -17,13 +17,14 @@ import (
 
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 	"github.com/Lee-xeo/Claude-Cage/internal/usererror"
 )
 
 var (
 	validateProxyCore    = managedproxy.Validate
-	startProxyCore       = managedproxy.Start
+	startProxyCore       = managedproxy.RuntimeTransaction.Start
 	fetchProxySource     = managedproxy.Fetch
 	proxyCorePath        = managedproxy.CorePath
 	readRelayGroupActive = func(ctx context.Context, profile, groupName string) string {
@@ -363,10 +364,12 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 		}
 	}
 	if action == "stop" {
-		if err = s.closeProxyGate("内置代理已停止，外网保持关闭"); err != nil {
-			return err
-		}
-		return managedproxy.Stop(s.profile)
+		return managedproxy.WithRuntimeTransaction(s.profile, func(tx managedproxy.RuntimeTransaction) error {
+			if err := s.closeProxyGate("内置代理已停止，外网保持关闭"); err != nil {
+				return err
+			}
+			return tx.Stop()
+		})
 	}
 	if action == "select" || action == "restart" || action == "route" {
 		if action == "route" {
@@ -569,7 +572,16 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 		if index >= 0 && p.Sources[index].RevokesTLS(previousSource) {
 			// Persist revocation even if retiring the old core or gate reports an error.
 			s.setMessage(managedproxy.ErrNodeTLS.Error())
-			return errors.Join(p.Save(s.profile), s.closeProxyGate(managedproxy.ErrNodeTLS.Error()), managedproxy.Stop(s.profile))
+			return managedproxy.WithRuntimeTransaction(s.profile, func(tx managedproxy.RuntimeTransaction) error {
+				saveErr := tx.Save(&p)
+				if errors.Is(saveErr, host.ErrStoreChanged) {
+					_, runtimeErr := managedproxy.BoundInterface(filepath.Join(managedproxy.Dir(s.profile), "config.yaml"))
+					if !managedproxy.IsRetiredRoute(runtimeErr) {
+						return saveErr
+					}
+				}
+				return errors.Join(saveErr, s.closeProxyGate(managedproxy.ErrNodeTLS.Error()), tx.Stop())
+			})
 		}
 		candidate := p
 		if _, ok := candidate.Find(candidate.Selected); !ok || migrating {
@@ -597,13 +609,12 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 	}
 	if cfg.ProxyRevision != "" && cfg.ProxyRevision == p.Revision && cfg.ProxyURL == p.Endpoint() {
 		if p.Selected == "" {
-			if err = s.closeProxyGate("当前节点已被移除，请选择新节点"); err != nil {
-				return err
-			}
-			if err = managedproxy.Stop(s.profile); err != nil {
-				return err
-			}
-			return p.Save(s.profile)
+			return managedproxy.WithRuntimeTransaction(s.profile, func(tx managedproxy.RuntimeTransaction) error {
+				if err := tx.Save(&p); err != nil {
+					return err
+				}
+				return errors.Join(s.closeProxyGate("当前节点已被移除，请选择新节点"), tx.Stop())
+			})
 		}
 		if err = s.applyProxy(p, cfg, resumeVersion, false); err != nil {
 			return err
@@ -654,62 +665,64 @@ func (s *Server) activateProxy(p managedproxy.Store, old cage.Config) (returned 
 
 func (s *Server) applyProxy(p managedproxy.Store, old cage.Config, resumeVersion *uint64, selectExit bool) (returned error) {
 	ctx := s.operationContext()
-	previous, err := managedproxy.Load(s.profile)
-	if err != nil {
-		return err
-	}
 	s.setMessage("正在验证节点配置…")
 	// The core resolves with the same endpoints as guest DNS and the DNS check.
 	p.GuestDNS, p.BootstrapDNS = old.DNSEndpoints(), old.BootstrapEndpoints()
 	if err := validateProxyCore(ctx, s.profile, p); err != nil {
 		return err
 	}
-	// Changing the endpoint requires an environment restart; node-only switches
-	// keep its SSH sessions and VM alive and revoke the gate synchronously.
-	restartVM := s.vmRunning() && old.ProxyURL != p.Endpoint()
-	if err := s.closeProxyGate("代理节点切换中，旧连接及检测授权已关闭"); err != nil {
-		return err
-	}
-	if restartVM {
-		if err := s.stopEnvironment(); err != nil {
+	restartVM := false
+	err := managedproxy.WithRuntimeTransaction(s.profile, func(tx managedproxy.RuntimeTransaction) (err error) {
+		previous, err := managedproxy.Load(s.profile)
+		if err != nil {
 			return err
 		}
-	}
-	s.setMessage("正在应用内置代理节点…")
-	if err := managedproxy.Stop(s.profile); err != nil {
-		return err
-	}
-	saved, committed := false, false
-	defer func() {
-		if returned != nil && !committed {
-			if !saved {
+		p.Revision = managedproxy.NewRuntimeRevision()
+		cfg := old
+		cfg.ExitPolicy = selectProxyExitPolicy(&p, previous, old.ExitPolicy, selectExit)
+		if err = tx.Save(&p); err != nil {
+			return err
+		}
+		configAttempted := false
+		defer func() {
+			if err == nil {
 				return
 			}
-			if rollbackErr := p.Restore(s.profile, previous); rollbackErr != nil {
-				returned = errors.Join(returned, rollbackErr)
-			} else {
-				returned = errors.Join(returned, writePrivate(s.configPath, old))
+			if restoreErr := tx.Restore(p, previous); restoreErr != nil {
+				err = errors.Join(err, restoreErr)
+			} else if configAttempted {
+				err = errors.Join(err, writePrivate(s.configPath, old))
 			}
-		} else if returned != nil && !errors.Is(returned, context.Canceled) {
+		}()
+		// Only the winning CAS can now revoke the gate or retire this generation.
+		restartVM = s.vmRunning() && old.ProxyURL != p.Endpoint()
+		if err = s.closeProxyGate("代理节点切换中，旧连接及检测授权已关闭"); err != nil {
+			return err
+		}
+		if restartVM {
+			if err = s.stopEnvironment(); err != nil {
+				return err
+			}
+		}
+		s.setMessage("正在应用内置代理节点…")
+		cfg.ProxyURL, cfg.ProxyRevision = p.Endpoint(), p.Revision
+		configAttempted = true
+		if err = writePrivate(s.configPath, cfg); err != nil {
+			return err
+		}
+		if err = tx.Stop(); err != nil {
+			return err
+		}
+		return startProxyCore(tx, ctx, p)
+	})
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if returned != nil && !errors.Is(returned, context.Canceled) {
 			returned = fmt.Errorf("代理节点已保存，外网尚未恢复；请重新检查联网条件：%w", usererror.Display("恢复联网", returned, "请重新检测；仍失败时导出诊断包。"))
 		}
 	}()
-	p.Revision = managedproxy.NewRuntimeRevision()
-	cfg := old
-	cfg.ExitPolicy = selectProxyExitPolicy(&p, previous, old.ExitPolicy, selectExit)
-	if err := p.Save(s.profile); err != nil {
-		return err
-	}
-	saved = true
-	cfg.ProxyURL = p.Endpoint()
-	cfg.ProxyRevision = p.Revision
-	if err := writePrivate(s.configPath, cfg); err != nil {
-		return err
-	}
-	if err := startProxyCore(ctx, s.profile, p); err != nil {
-		return err
-	}
-	committed = true
 	s.jobs.execution().settingsSaved()
 	if resumeVersion != nil {
 		if err := s.resumeNetworkIntentAt(*resumeVersion); err != nil {

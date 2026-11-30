@@ -112,6 +112,7 @@ func (s *Server) connectTerminal(w http.ResponseWriter, r *http.Request, automat
 			ChannelReady bool   `json:"channel_ready"`
 			Error        string `json:"error"`
 		}
+		// Both probes use the same versioned, root-owned policy as the new terminal.
 		mode := "active"
 		if automatic {
 			if err := s.terminals.canStart(); err != nil {

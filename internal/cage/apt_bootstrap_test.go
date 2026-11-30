@@ -201,3 +201,61 @@ func TestGuestInstallEntrypointsCheckAPTFirst(t *testing.T) {
 		}
 	}
 }
+
+func TestGuestServicesVerifyIndependentSnapshot(t *testing.T) {
+	// Execute the actual entrypoint with a stand-in for privileged commands.
+	// Stop at the package install so the test cannot provision the host.
+	const sudo = `#!/bin/sh
+set -eu
+cfg=/run/cage-apt.fixture/apt.conf
+case "$1" in
+  /usr/bin/python3)
+    test "$2" = -I && test "$3" = - && test "$4" = /dev/null && test "$5" = services && test -z "$6$7" || exit 90
+    cat > policy
+    grep -Fq 'def freeze_ring(' policy || exit 91
+    echo verify >> ledger
+    test "$MODE" = good || exit 92
+    echo "$cfg";;
+  env)
+    case " $* " in *" APT_CONFIG=$cfg "*) ;; *) exit 93;; esac
+    case " $* " in
+      *" sh -se "*) cat >/dev/null; echo bootstrap >> ledger;;
+      *" update "*) echo update >> ledger;;
+      *" install "*) echo install >> ledger; exit 79;;
+      *) exit 94;;
+    esac;;
+  rm) test "$*" = 'rm -rf -- /run/cage-apt.fixture' || exit 95; echo cleanup >> ledger;;
+  *) exit 96;;
+esac
+`
+	for _, shell := range []string{"sh", "zsh"} {
+		t.Run(shell, func(t *testing.T) {
+			interpreter, err := exec.LookPath(shell)
+			if err != nil {
+				t.Skip(shell + " unavailable")
+			}
+			for _, mode := range []string{"good", "rejected"} {
+				dir := t.TempDir()
+				if err := os.WriteFile(filepath.Join(dir, "sudo"), []byte(sudo), 0755); err != nil {
+					t.Fatal(err)
+				}
+				cmd := exec.Command(interpreter, "-s")
+				cmd.Dir = dir
+				cmd.Env = append(os.Environ(), "MODE="+mode)
+				// This is a separate process with no tools-stage environment.
+				// Map the trusted system command directory to the private sudo stand-in.
+				script := strings.Replace(GuestSetup, guestServicesPath, "export PATH=$PWD:"+strings.TrimPrefix(guestServicesPath, "export PATH="), 1)
+				cmd.Stdin = strings.NewReader("unset CAGE_APT_CONFIG APT_CONFIG\n" + script)
+				output, err := cmd.CombinedOutput()
+				ledger, _ := os.ReadFile(filepath.Join(dir, "ledger"))
+				want := "verify\n"
+				if mode == "good" {
+					want += "bootstrap\nupdate\ninstall\ncleanup\n"
+				}
+				if err == nil || string(ledger) != want {
+					t.Fatalf("%s: %q, %v, %s", mode, ledger, err, output)
+				}
+			}
+		})
+	}
+}

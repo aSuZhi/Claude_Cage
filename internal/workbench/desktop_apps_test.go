@@ -76,7 +76,14 @@ func TestDesktopAppVariablesQuoteManifestValues(t *testing.T) {
 func installerStubs(t *testing.T) string {
 	dir := t.TempDir()
 	commands := map[string]string{
-		"sudo":      "#!/bin/sh\ncase \"$1\" in env|test|find|grep) exec \"$@\";; esac\necho blocked-privileged-operation >&2; exit 97\n",
+		"sudo": `#!/bin/sh
+case "$1" in
+  env|test|find|grep) exec "$@";;
+  /bin/bash) if [ "$4" = cage-key ]; then exec /bin/bash -c "$3" cage-key "$HOME/fixture.gpg" "$6" "$7"; fi;;
+  rm) exit 0;;
+esac
+echo blocked-privileged-operation >&2; exit 97
+`,
 		"apt-get":   "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/apt-requests\"\n",
 		"systemctl": "#!/bin/sh\nexit 3\n",
 		"dpkg":      "#!/bin/sh\necho arm64\n",
@@ -102,7 +109,7 @@ func runInstaller(t *testing.T, target desktopAppTarget) (string, error) {
 		t.Fatal(err)
 	}
 	cmd := exec.Command("bash", "-s")
-	cmd.Stdin = strings.NewReader(cage.ToolInstallPrelude() + "\ncage_curl_download() { : > \"$1\"; }\n" + variables + linuxAppInstall)
+	cmd.Stdin = strings.NewReader(cage.ToolInstallPrelude() + "\ncage_apt_snapshot() { echo \"$HOME/apt.conf\"; }\ncage_curl_download() { : > \"$1\"; }\napp_review_digest=" + strings.Repeat("b", 64) + "\n" + variables + linuxAppInstall)
 	cmd.Env = append(os.Environ(), "HOME="+stubs, "PATH="+stubs+":"+os.Getenv("PATH"))
 	out, err := cmd.CombinedOutput()
 	return string(out), err
@@ -116,7 +123,7 @@ func TestDesktopAppInstallerRefusesUndeclaredDownloads(t *testing.T) {
 	}
 	target := desktopAppTarget{plugin: "p", dir: dir, id: desktopAppInstance("p", "a"), app: hostbridge.DesktopApp{
 		ID: "a", Title: "A", Command: []string{"app"},
-		Source: hostbridge.AppSource{Type: hostbridge.SourceArchive, Resolve: []string{"resolve.py"}, Hosts: []string{"dl.example.com"}},
+		Source: hostbridge.AppSource{Type: hostbridge.SourceArchive, SHA256: map[string]string{"arm64": strings.Repeat("a", 64)}, Resolve: []string{"resolve.py"}, Hosts: []string{"dl.example.com"}},
 	}}
 	out, err := runInstaller(t, target)
 	if err == nil || !strings.Contains(out, "下载地址不在插件声明的官方下载站点内") || strings.Contains(out, "blocked-privileged-operation") {

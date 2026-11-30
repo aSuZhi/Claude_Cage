@@ -67,16 +67,40 @@ func cleanInactiveRuntime(ctx context.Context, profile string) error {
 	}
 	return removeOwnedRuntime(path)
 }
-func Start(ctx context.Context, profile string, s Store) error {
-	return runtimeLock(profile, func() error {
-		err := startCore(ctx, profile, s)
-		if err != nil {
-			return errors.Join(err, cleanInactiveRuntime(context.Background(), profile))
-		}
-		return nil
-	})
+
+// RuntimeTransaction owns this profile's cross-process lifecycle lock for
+// the duration of the callback. Store admission and the core switch share it.
+type RuntimeTransaction struct{ profile string }
+
+func WithRuntimeTransaction(profile string, run func(RuntimeTransaction) error) error {
+	return runtimeLock(profile, func() error { return run(RuntimeTransaction{profile}) })
 }
-func Stop(profile string) error { return retireRuntime(profile, nil) }
+
+func (tx RuntimeTransaction) Save(candidate *Store) error { return candidate.save(tx.profile) }
+func (tx RuntimeTransaction) Restore(candidate, previous Store) error {
+	previous.wireDigest = candidate.wireDigest
+	return tx.Save(&previous)
+}
+
+func (tx RuntimeTransaction) Start(ctx context.Context, s Store) error {
+	if err := startCore(ctx, tx.profile, s); err != nil {
+		return errors.Join(err, cleanInactiveRuntime(context.Background(), tx.profile))
+	}
+	return nil
+}
+
+func (tx RuntimeTransaction) Stop() error {
+	if err := stopCore(tx.profile); err != nil {
+		return err
+	}
+	return cleanInactiveRuntime(context.Background(), tx.profile)
+}
+
+func Start(ctx context.Context, profile string, s Store) error {
+	return WithRuntimeTransaction(profile, func(tx RuntimeTransaction) error { return tx.Start(ctx, s) })
+}
+
+func Stop(profile string) error { return WithRuntimeTransaction(profile, RuntimeTransaction.Stop) }
 
 type RuntimeObservation struct{ file os.FileInfo }
 
@@ -125,10 +149,7 @@ func retireRuntime(profile string, seen os.FileInfo) error {
 				return nil
 			}
 		}
-		if err := stopCore(profile); err != nil {
-			return err
-		}
-		return cleanInactiveRuntime(context.Background(), profile)
+		return (RuntimeTransaction{profile}).Stop()
 	})
 }
 func sweepExitedRuntime(profile string) {

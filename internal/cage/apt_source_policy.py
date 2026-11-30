@@ -205,6 +205,9 @@ def snapshot(config, mode, plugin_url, plugin_pin):
         (stage / "verified.sources").write_text("\n\n".join(frozen) + "\n")
         (stage / "verified.sources").chmod(0o644)
         with config_path.open("a") as cfg:
+            if mode == "services":
+                (stage / "lists").mkdir(mode=0o755)
+                cfg.write(f'Dir::State::lists "{stage}/lists";\n')
             # APT_CONFIG is parsed first. Later config must not replace the verified paths.
             cfg.write(f'Dir::Etc::main "/dev/null";\nDir::Etc::parts "{stage}/empty";\n'
                       f'Dir::Etc::sourcelist "{stage}/verified.sources";\nDir::Etc::sourceparts "{stage}/empty";\n'

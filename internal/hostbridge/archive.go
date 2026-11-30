@@ -79,16 +79,21 @@ func ArchivePlugin(dir, name string) ([]byte, string, error) {
 	if !ValidPluginName(name) {
 		return nil, "", errors.New("invalid plugin name")
 	}
-	manifest, err := LoadManifest(dir)
+	root, err := OpenPluginRoot(dir)
+	if err != nil {
+		return nil, "", err
+	}
+	defer root.Close()
+	data, _, err := ReadPluginFile(root, ManifestFile, 1<<20)
+	if err != nil {
+		return nil, "", err
+	}
+	manifest, err := parseManifest(data)
 	if err != nil {
 		return nil, "", err
 	}
 	if manifest.Name != name {
 		return nil, "", fmt.Errorf("manifest name %q does not match %q", manifest.Name, name)
-	}
-	info, err := os.Lstat(dir)
-	if err != nil || info.Mode().Type() != os.ModeDir {
-		return nil, "", errors.New("plugin directory is not a plain folder")
 	}
 	type entry struct {
 		rel   string
@@ -99,22 +104,17 @@ func ArchivePlugin(dir, name string) ([]byte, string, error) {
 	var entries []entry
 	var total int64
 	files := 0
-	err = filepath.WalkDir(dir, func(current string, d fs.DirEntry, walkErr error) error {
+	err = fs.WalkDir(root.FS(), ".", func(relSlash string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if current == dir {
+		if relSlash == "." {
 			return nil
 		}
-		rel, err := filepath.Rel(dir, current)
-		if err != nil {
-			return err
-		}
-		relSlash := filepath.ToSlash(rel)
 		if strings.Contains(relSlash, "\\") || slices.Contains(strings.Split(relSlash, "/"), "..") {
 			return fmt.Errorf("unexpected path %q", relSlash)
 		}
-		linfo, err := os.Lstat(current)
+		linfo, err := d.Info()
 		if err != nil {
 			return err
 		}
@@ -127,11 +127,7 @@ func ArchivePlugin(dir, name string) ([]byte, string, error) {
 			if files > marketFileLimit || linfo.Size() < 0 || total > marketUnpackedLimit {
 				return errors.New("the plugin archive is too large")
 			}
-			mode := int64(0o644)
-			if linfo.Mode().Perm()&0o111 != 0 || filepath.Separator == '\\' {
-				mode = 0o755
-			}
-			entries = append(entries, entry{rel: relSlash, mode: mode, size: linfo.Size()})
+			entries = append(entries, entry{rel: relSlash, size: linfo.Size()})
 		default:
 			return fmt.Errorf("%s is not a plain file or folder", relSlash)
 		}
@@ -156,12 +152,16 @@ func ArchivePlugin(dir, name string) ([]byte, string, error) {
 			_, _ = contentHash.Write([]byte("D\x00" + item.rel + "\x00\n"))
 			continue
 		}
-		data, err := readRootFile(dir, item.rel, item.size)
+		data, mode, err := ReadPluginFile(root, item.rel, item.size)
 		if err != nil {
 			return nil, "", err
 		}
 		if int64(len(data)) != item.size {
 			return nil, "", fmt.Errorf("%s changed while packing", item.rel)
+		}
+		item.mode = 0o644
+		if mode.Perm()&0o111 != 0 || filepath.Separator == '\\' {
+			item.mode = 0o755
 		}
 		if err := tw.WriteHeader(&tar.Header{Name: name + "/" + item.rel, Typeflag: tar.TypeReg, Mode: item.mode, Size: int64(len(data))}); err != nil {
 			return nil, "", err

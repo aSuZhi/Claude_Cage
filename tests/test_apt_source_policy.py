@@ -65,7 +65,7 @@ class AptSourcePolicy(unittest.TestCase):
                 return b"public fixture" if str(path)==ring else original(path,limit,**kw)
             ns=policy["snapshot"].__globals__
             with patch.dict(ns,regular_bytes=read_file), patch.object(os,"O_NONBLOCK",getattr(os,"O_NONBLOCK",0),create=True), patch("tempfile.mkdtemp",return_value=str(stage)), patch("subprocess.check_output",side_effect=command), patch("subprocess.run") as imported:
-                result=policy["snapshot"](str(config),"all",origin,pin)
+                result=policy["snapshot"](str(config),"services",origin,pin)
             self.assertIn("--import", imported.call_args.args[0])
             self.assertIn(parts.as_posix(),captured[0])
             source.write_text("changed")
@@ -75,6 +75,8 @@ class AptSourcePolicy(unittest.TestCase):
             self.assertNotIn(ring,frozen)
             self.assertEqual((stage/("ring-"+pin+".gpg")).read_bytes(),b"public fixture")
             self.assertIn(str(stage)+"/verified.sources",result.read_text())
+            self.assertIn(f'Dir::State::lists "{stage}/lists"', result.read_text())
+            self.assertTrue((stage/"lists").is_dir())
             self.assertTrue((stage/"plugin-sources").exists())
 
     def test_config_hooks_never_reach_apt(self):
@@ -85,6 +87,32 @@ class AptSourcePolicy(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     policy["effective_config"](str(p),Path(d))
                 process.assert_not_called()
+
+    def test_services_rechecks_sources_after_tools_snapshot_is_removed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            parts = root / "parts"
+            parts.mkdir()
+            source = parts / "debian.list"
+            source.write_text(f'deb [signed-by={policy["DEBIAN"]}] https://deb.debian.org/debian trixie main\n')
+            make_temp = tempfile.mkdtemp
+            def stage(**kwargs):
+                return make_temp(prefix=kwargs["prefix"], dir=root)
+            def apt_config(argv, **kwargs):
+                self.assertEqual(argv[0], "/usr/bin/apt-config")
+                return f"MAIN='{root}/unused'\nPARTS='{parts}'\n"
+            regular = policy["regular_bytes"]
+            def read(path, limit, **kwargs):
+                return b"fixture system ring" if str(path) == policy["DEBIAN"] else regular(path, limit, **kwargs)
+            with patch("tempfile.mkdtemp",side_effect=stage), patch("subprocess.check_output",side_effect=apt_config), \
+                    patch.object(os,"O_NONBLOCK",getattr(os,"O_NONBLOCK",0),create=True), \
+                    patch.dict(policy["snapshot"].__globals__,regular_bytes=read):
+                first = policy["snapshot"]("/dev/null","all","","")
+                policy["shutil"].rmtree(first.parent)
+                source.write_text("deb https://unapproved.invalid/debian trixie main\n")
+                with self.assertRaises(ValueError):
+                    policy["snapshot"]("/dev/null","services","","")
+                self.assertFalse(list(root.glob("cage-apt.*")))
 
 
 if __name__ == "__main__":

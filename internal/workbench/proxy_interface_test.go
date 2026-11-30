@@ -189,7 +189,7 @@ func TestInterfaceRecoveryClearsPendingOnlyAfterSuccessfulApply(t *testing.T) {
 	t.Cleanup(func() { physicalProxyInterface, validateProxyCore, startProxyCore = physical, validate, start })
 	physicalProxyInterface = func(context.Context) (string, error) { return "en0", nil }
 	validateProxyCore = func(context.Context, string, managedproxy.Store) error { return nil }
-	startProxyCore = func(context.Context, string, managedproxy.Store) error { return nil }
+	startProxyCore = func(managedproxy.RuntimeTransaction, context.Context, managedproxy.Store) error { return nil }
 	before := gate.Status()
 	s.networkPaused, s.proxyNetworkLost = true, true
 	s.safety.monitorError = "物理网卡暂时不可用"
@@ -320,7 +320,8 @@ func TestStoppedVMDeadInterfaceAutoRebindsRunningCore(t *testing.T) {
 	proxyInterfaceCoreRunning = func(context.Context, string, managedproxy.Store) bool { return true }
 	validateProxyCore = func(context.Context, string, managedproxy.Store) error { return nil }
 	rebound := false
-	startProxyCore = func(_ context.Context, profile string, _ managedproxy.Store) error {
+	startProxyCore = func(_ managedproxy.RuntimeTransaction, _ context.Context, _ managedproxy.Store) error {
+		profile := s.profile
 		rebound = true
 		return os.WriteFile(filepath.Join(profile, "proxy", "config.yaml"), []byte("interface-name: wlp4s0\n"), 0600)
 	}
@@ -358,7 +359,8 @@ func TestEnsureProxyInterfaceBeforeUseRebindsStoppedAndReportsRunningVM(t *testi
 	physicalProxyInterface = func(context.Context) (string, error) { return "wlp4s0", nil }
 	proxyInterfaceCoreRunning = func(context.Context, string, managedproxy.Store) bool { return true }
 	restarts := 0
-	startProxyCore = func(_ context.Context, profile string, _ managedproxy.Store) error {
+	startProxyCore = func(_ managedproxy.RuntimeTransaction, _ context.Context, _ managedproxy.Store) error {
+		profile := s.profile
 		restarts++
 		return os.WriteFile(filepath.Join(profile, "proxy", "config.yaml"), []byte("interface-name: wlp4s0\n"), 0600)
 	}
@@ -434,7 +436,8 @@ func TestSettingsProbeRebindsActiveCoreOnlyWithoutBootstrapPreflight(t *testing.
 	preflights := 0
 	activeProbes := 0
 	physicalProxyInterface = func(context.Context) (string, error) { return "wlp4s0", nil }
-	startProxyCore = func(_ context.Context, profile string, _ managedproxy.Store) error {
+	startProxyCore = func(_ managedproxy.RuntimeTransaction, _ context.Context, _ managedproxy.Store) error {
+		profile := s.profile
 		restarts++
 		return os.WriteFile(filepath.Join(profile, "proxy", "config.yaml"), []byte("interface-name: wlp4s0\n"), 0600)
 	}
@@ -600,7 +603,7 @@ func TestProxyInterfaceRebindInvalidatesBindingCheck(t *testing.T) {
 	t.Cleanup(func() { validateProxyCore, startProxyCore = prevValidate, prevStart })
 	validateProxyCore = func(context.Context, string, managedproxy.Store) error { return nil }
 	// Leave config.yaml untouched so only the rebind itself drops the pass.
-	startProxyCore = func(context.Context, string, managedproxy.Store) error { return nil }
+	startProxyCore = func(managedproxy.RuntimeTransaction, context.Context, managedproxy.Store) error { return nil }
 	for range 2 {
 		if err := s.ensureProxyInterfaceBeforeUse(context.Background()); err != nil {
 			t.Fatal(err)
@@ -636,7 +639,8 @@ func TestEnsureProxyInterfaceRebindIsSharedAndDetachedFromRequest(t *testing.T) 
 	var restarts atomic.Int32
 	started, release := make(chan struct{}), make(chan struct{})
 	startErr := make(chan error, 1)
-	startProxyCore = func(ctx context.Context, profile string, _ managedproxy.Store) error {
+	startProxyCore = func(_ managedproxy.RuntimeTransaction, ctx context.Context, _ managedproxy.Store) error {
+		profile := s.profile
 		restarts.Add(1)
 		close(started)
 		<-release

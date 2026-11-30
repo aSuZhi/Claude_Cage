@@ -542,13 +542,83 @@ func TestAgentAuthenticationFailureOpensDesktop(t *testing.T) {
 
 func TestAgentCannotPatchClaudeExecutionPolicy(t *testing.T) {
 	current := map[string]json.RawMessage{"claude_permission_mode": json.RawMessage(`"default"`)}
-	for _, key := range []string{"claude_permission_mode", "CLAUDE_PERMISSION_MODE", "claude_terminal_command", "mobile_relay", "location_ipinfo_fallback"} {
+	for _, key := range []string{"claude_permission_mode", "CLAUDE_PERMISSION_MODE", "claude_permi\u017fsion_mode", "claude_terminal_command", "mobile_relay", "location_ipinfo_fallback", "host_tools", "host_plugins_off"} {
 		if err := mergeAgentSettings(current, map[string]json.RawMessage{key: json.RawMessage(`"bypassPermissions"`)}); err == nil {
 			t.Fatalf("accepted %s", key)
 		}
 	}
 	if string(current["claude_permission_mode"]) != `"default"` {
 		t.Fatal("existing permission changed")
+	}
+}
+
+func TestAgentPatchUsesExactWritableSchema(t *testing.T) {
+	data, err := json.Marshal(settingsView(cage.DefaultConfig(), Preferences{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields, err := agentWritableFields(data, agentPatchSchema())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields["unknown"] = json.RawMessage("false")
+	for _, patch := range []string{`{"cloc\u212a_12_hour":true}`, `{"CLOCK_12_HOUR":true}`, `{"unknown":true}`,
+		`{"exit_policy":{"\u017fcope":"country"}}`, `{"exit_policy":{"CITY":"city"}}`, `{"ho\u017ft_tools":true}`} {
+		var edit map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(patch), &edit); err != nil {
+			t.Fatal(err)
+		}
+		if err := mergeAgentSettings(fields, edit); err == nil {
+			t.Fatalf("accepted noncanonical patch %s", patch)
+		}
+	}
+	if err := mergeAgentSettings(fields, map[string]json.RawMessage{"install_tls12_compat": json.RawMessage("true"),
+		"exit_policy": json.RawMessage(`{"city":"Toronto"}`)}); err != nil {
+		t.Fatalf("cannot set omitted optional schema fields: %v", err)
+	}
+}
+
+func TestAgentCommitRejectsChangedProtectedValues(t *testing.T) {
+	s := &Server{}
+	for _, changed := range []Preferences{{ClaudePermissionMode: "default"}, {ClaudeTerminalCommand: "claude"},
+		{MobileRelay: "https://relay.invalid"}, {LocationIPInfoFallback: true}, {HostTools: true}, {HostPluginsOff: "commands"}} {
+		s.op.Lock()
+		err := s.applyAgentSettings(savedProfile{Preferences: changed}, false)
+		s.op.Unlock()
+		if err == nil || !strings.Contains(err.Error(), "受保护设置") {
+			t.Fatalf("protected value reached persistence: %v", err)
+		}
+	}
+}
+
+func TestAgentSettingsPreservesLegacyGrantsOnCommit(t *testing.T) {
+	s := testServer(t)
+	s.preferences.HostTools, s.preferences.HostPluginsOff = true, "commands"
+	s.preferences.LocationIPInfoFallback = true
+	before := s.preferences
+	submit := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/agent/settings", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		s.agentSettings(w, req)
+		return w
+	}
+	if w := submit(`{"patch":{"clock_12_hour":true,"claude_permi\u017fsion_mode":"default"}}`); w.Code == http.StatusOK {
+		t.Fatal("noncanonical patch was admitted")
+	}
+	if s.preferences != before {
+		t.Fatal("rejected patch changed preferences")
+	}
+	if w := submit(`{"patch":{"clock_12_hour":true}}`); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if job := awaitJobIdle(t, &s.jobs); job.Error != "" {
+		t.Fatal(job.Error)
+	}
+	data, err := os.ReadFile(filepath.Join(s.profile, "workbench.json"))
+	var actual Preferences
+	if err != nil || json.Unmarshal(data, &actual) != nil || !actual.Clock12Hour || checkAgentPreferences(actual, before) != nil {
+		t.Fatalf("persisted patch changed a legacy grant or lost the requested setting: %v", err)
 	}
 }
 

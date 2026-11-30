@@ -2,6 +2,7 @@ package workbench
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -11,8 +12,54 @@ import (
 	"time"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 )
+
+func TestProxyCASLoserPreservesRunningGeneration(t *testing.T) {
+	s, gate := interfaceMonitorServer(t)
+	grantTestGate(t, gate)
+	cfg, err := loadConfig(s.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale, err := managedproxy.Load(s.profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := gate.Status()
+	core := filepath.Join(managedproxy.Dir(s.profile), "config.yaml")
+	bytesBefore, err := os.ReadFile(core)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validate := validateProxyCore
+	t.Cleanup(func() { validateProxyCore = validate })
+	validateProxyCore = func(context.Context, string, managedproxy.Store) error {
+		winner, err := managedproxy.Load(s.profile)
+		if err != nil {
+			return err
+		}
+		winner.Revision = managedproxy.NewRuntimeRevision()
+		cfg.ProxyRevision = winner.Revision
+		if err = winner.Save(s.profile); err != nil {
+			return err
+		}
+		return writePrivate(s.configPath, cfg)
+	}
+	if err := s.applyProxy(stale, cfg, nil, false); !errors.Is(err, host.ErrStoreChanged) {
+		t.Fatalf("wanted store conflict, got %v", err)
+	}
+	after := gate.Status()
+	data, err := os.ReadFile(core)
+	if err != nil || string(data) != string(bytesBefore) || after.Mode != cage.GateOpen || after.Epoch != before.Epoch {
+		t.Fatalf("stale candidate disrupted the running generation: %v, gate %v", err, after.Mode)
+	}
+	saved, err := loadConfig(s.configPath)
+	if err != nil || saved.ProxyRevision != cfg.ProxyRevision {
+		t.Fatalf("winner lost its persisted revision: %v", err)
+	}
+}
 
 // Keep the real request, job, source persistence and gate-control paths. Only
 // external subscription traffic and the installed proxy process are replaced.
@@ -42,7 +89,7 @@ func pendingProxyApply(t *testing.T) (*Server, *cage.EgressGate, <-chan struct{}
 	started, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	finish := func() { once.Do(func() { close(release) }) }
-	startProxyCore = func(ctx context.Context, _ string, _ managedproxy.Store) error {
+	startProxyCore = func(_ managedproxy.RuntimeTransaction, ctx context.Context, _ managedproxy.Store) error {
 		close(started)
 		select {
 		case <-release:

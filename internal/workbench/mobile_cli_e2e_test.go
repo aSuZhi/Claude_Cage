@@ -33,6 +33,20 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+// Redirect the protected guest prefix only in the test transport. Requests
+// sent inside an already open shared connection need the same fixture mapping.
+func fixtureChannelServer(t *testing.T, home string) string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(home, "lib"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	rewrite := fmt.Sprintf("        script = script.replace(%q, %q).replace(%q, %q).replace(%q, %q)\n",
+		terminalChannelDirectory, filepath.Join(home, "lib", "cage-cli-channel"),
+		"/usr/bin/sudo -n /usr/bin/python3", "/usr/bin/python3",
+		"st.st_uid==0", fmt.Sprintf("st.st_uid==%d", os.Getuid()))
+	return strings.Replace(guestSessionServer, "        child = subprocess.Popen", rewrite+"        child = subprocess.Popen", 1)
+}
+
 // A temporary, public-key-authenticated SSH endpoint stands in for the guest.
 // It runs the exact command issued by Cage in an empty home. Only the synthetic
 // Messages service is reachable through the test CLI's provider configuration.
@@ -42,6 +56,7 @@ func mobileTestSSH(t *testing.T, s *Server, home string, env []string) {
 
 func mobileTestSSHRewrite(t *testing.T, s *Server, home string, env []string, rewrite func(string) string) {
 	t.Helper()
+	fixtureServer := fixtureChannelServer(t, home)
 	public, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -139,6 +154,8 @@ func mobileTestSSHRewrite(t *testing.T, s *Server, home string, env []string, re
 							// The fake guest may install only into its private fixture home.
 							in.Command = strings.ReplaceAll(in.Command, terminalChannelDirectory, filepath.Join(home, "lib", "cage-cli-channel"))
 							in.Command = strings.ReplaceAll(in.Command, "/usr/bin/sudo -n /usr/bin/python3", "/usr/bin/python3")
+							in.Command = strings.ReplaceAll(in.Command, "st.st_uid==0", fmt.Sprintf("st.st_uid==%d", os.Getuid()))
+							in.Command = strings.Replace(in.Command, shellescape.Quote(guestSessionServer), shellescape.Quote(fixtureServer), 1)
 							if rewrite != nil {
 								in.Command = rewrite(in.Command)
 							}
