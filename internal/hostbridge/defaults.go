@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 )
@@ -196,4 +198,26 @@ func loadEmbedI18n(file string) map[string]LocalizedText {
 		return nil
 	}
 	return cleaned
+}
+
+//go:embed use_cage_tools.json
+var bundledToolSchema []byte
+
+// MatchesBundledTools compares complete MCP descriptors by unique tool name.
+func MatchesBundledTools(tools []*mcp.Tool) bool {
+	var allowed []*mcp.Tool
+	if json.Unmarshal(bundledToolSchema, &allowed) != nil || len(tools) != len(allowed) {
+		return false
+	}
+	byName := make(map[string]*mcp.Tool, len(allowed))
+	for _, tool := range allowed {
+		byName[tool.Name] = tool
+	}
+	for _, tool := range tools {
+		if tool == nil || !reflect.DeepEqual(byName[tool.Name], tool) {
+			return false
+		}
+		delete(byName, tool.Name)
+	}
+	return len(byName) == 0
 }

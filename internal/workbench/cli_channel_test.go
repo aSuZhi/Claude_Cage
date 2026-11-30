@@ -57,7 +57,7 @@ func TestCLIChannelCommandFitsWindows(t *testing.T) {
 	// login-shell quoting around this command.
 	// The helper itself travels on standard input, so neither command line
 	// grows with it.
-	for _, command := range []string{cliChannelCommand("launch", `{"id":"`+uuid.NewString()+`","prefix":["claude"]}`), cliChannelInstallCommand()} {
+	for _, command := range []string{cliChannelCommand("launch", `{"id":"`+uuid.NewString()+`","prefix":["claude"]}`), cliChannelInstallCommand(false), cliChannelInstallCommand(true)} {
 		if size := len(utf16.Encode([]rune(command))); size > 2000 {
 			t.Fatalf("channel command uses %d UTF-16 units", size)
 		}
@@ -499,14 +499,20 @@ func sharedCLIWorkbench(t *testing.T) (*Server, string, *atomic.Bool) {
 			}
 		}
 	})
-	shim := "#!/bin/sh\nexec /usr/bin/sandbox-exec -p " + shellescape.Quote(policy) + " " + shellescape.Quote(actual) + " --debug-file " + shellescape.Quote(debug) + " --model sonnet --permission-mode manual \"$@\"\n"
+	var resumed atomic.Bool
+	model := mobileTestModel(t, &resumed)
+	t.Cleanup(model.Close)
+	model, caFile := mobileTestTLS(t, model)
+	shim := "#!/bin/sh\nexport NODE_EXTRA_CA_CERTS=" + shellescape.Quote(caFile) + " SSL_CERT_FILE=" + shellescape.Quote(caFile) + "\nexec /usr/bin/sandbox-exec -p " + shellescape.Quote(policy) + " " + shellescape.Quote(actual) + " --debug-file " + shellescape.Quote(debug) + " --model sonnet --permission-mode manual \"$@\"\n"
 	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte(shim), 0700); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(t.Name(), "CCS") {
-		// Exercise the profile dispatch boundary with a deterministic dispatcher;
-		// the interactive process and Channels remain the genuine CLI.
-		if err := os.WriteFile(filepath.Join(bin, "ccs"), []byte("#!/bin/sh\n[ \"$1\" = cage-fixture ] || exit 1\nshift\nexec claude \"$@\"\n"), 0700); err != nil {
+		settings := filepath.Join(home, ".ccs", "work.json")
+		if err := writePrivate(settings, map[string]any{"env": map[string]string{"ANTHROPIC_BASE_URL": model.URL}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := writePrivate(filepath.Join(home, ".ccs", "config.json"), map[string]any{"profiles": map[string]string{"cage-fixture": settings}}); err != nil {
 			t.Fatal(err)
 		}
 		s.preferences.ClaudeTerminalCommand = "ccs cage-fixture"
@@ -526,9 +532,6 @@ func sharedCLIWorkbench(t *testing.T) (*Server, string, *atomic.Bool) {
 			t.Fatal(err)
 		}
 	}
-	var resumed atomic.Bool
-	model := mobileTestModel(t, &resumed)
-	t.Cleanup(model.Close)
 	mobileTestSSH(t, s, home, []string{"HOME=" + home, "PATH=" + bin + ":/usr/bin:/bin", "CLAUDE_CONFIG_DIR=" + filepath.Join(home, ".claude"),
 		"ANTHROPIC_API_KEY=" + key, "ANTHROPIC_BASE_URL=" + model.URL, "DISABLE_AUTOUPDATER=1", "TERM=xterm-256color",
 		"HTTPS_PROXY=http://127.0.0.1:1", "HTTP_PROXY=http://127.0.0.1:1", "NO_PROXY=127.0.0.1,localhost"})

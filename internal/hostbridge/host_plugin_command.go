@@ -4,6 +4,7 @@ import (
 	"context"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 )
 
@@ -46,7 +47,7 @@ func bundledHostCommand(ctx context.Context, manifest Manifest, dir string, brid
 // CheckBundledHostPlugin verifies the actual installed bytes against this build.
 func CheckBundledHostPlugin(manifest Manifest, dir string) error {
 	bundled, ok := DefaultPluginByName("use-cage")
-	if !ok || manifest.Kind != KindHost || manifest.Name != bundled.Manifest.Name {
+	if !ok || manifest.Kind != KindHost || !reflect.DeepEqual(manifest, bundled.Manifest) {
 		return ErrHostPluginDisabled
 	}
 	digest, verifyErr := PluginDigest(dir, bundled.Manifest.Name)

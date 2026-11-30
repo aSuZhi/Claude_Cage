@@ -51,8 +51,12 @@ func agentConnectTarget(ctx context.Context, configPath string, target AgentTarg
 		c.close()
 		return nil, agentHTTPError(401)
 	}
-	c.client.Jar.SetCookies(u, []*http.Cookie{{Name: cookieName + "_" + u.Port() + "-desktop", Value: trustedViewProof(c.record.Token), Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode}})
+	c.setAgentViewCookie(u)
 	return c, nil
+}
+
+func (c *controllerClient) setAgentViewCookie(u *url.URL) {
+	c.client.Jar.SetCookies(u, []*http.Cookie{{Name: cookieName + "_" + u.Port() + "-agent", Value: agentViewProof(c.record.Token), Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode}})
 }
 
 type AgentResponse struct {
@@ -82,7 +86,7 @@ func AgentRequest(ctx context.Context, configPath string, target AgentTarget, me
 	// enrollment/unlock must run inside the same native credential store and
 	// biometric policy as the desktop; never return its wrapping secret.
 	if u.Path == "/api/agent/native/window" || u.Path == "/api/account/device-enroll" || u.Path == "/api/account/device-unlock" || u.Path == "/api/account/device-revoke" || u.Path == "/api/session" || u.Path == "/api/launch" || u.Path == "/api/handoff" || u.Path == "/api/desktop-owner" || strings.HasPrefix(u.Path, "/api/desktop-local/") {
-		return result, &AgentError{Code: "native_transport_required", Message: "Use native.submit with the same accountDevice or desktop action. Transport credentials are not exported.", NextAction: "native.submit"}
+		return result, &AgentError{Code: "native_transport_required", Message: "Use the installed desktop window for this operation.", NextAction: "native.submit"}
 	}
 	// Client-only operations must address the desktop explicitly. Ordinary
 	// business routes on that listener require the selected target's generation.

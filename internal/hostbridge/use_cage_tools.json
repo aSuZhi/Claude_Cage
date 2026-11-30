@@ -1,0 +1,182 @@
+[
+  {
+    "name": "workspace_list_capabilities",
+    "description": "List which appearance settings, display preferences, and extension actions can be inspected or adjusted.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    },
+    "_meta": {
+      "ui": {
+        "visibility": [
+          "model"
+        ]
+      }
+    }
+  },
+  {
+    "name": "workspace_get_status",
+    "description": "Read current appearance settings, display preferences, open project folders, extension summaries, and pending draft count.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    },
+    "_meta": {
+      "ui": {
+        "visibility": [
+          "model"
+        ]
+      }
+    }
+  },
+  {
+    "name": "workspace_update_appearance",
+    "description": "Update workbench appearance settings such as light/dark mode, UI/code font sizes, motion preference, and accent or surface hex colors.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "system",
+            "light",
+            "dark"
+          ],
+          "description": "Color scheme mode."
+        },
+        "ui_font_size": {
+          "type": "integer",
+          "minimum": 12,
+          "maximum": 24,
+          "description": "Interface font size in pixels (12-24)."
+        },
+        "code_font_size": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 24,
+          "description": "Code and terminal font size in pixels (10-24)."
+        },
+        "pointer_cursors": {
+          "type": "boolean",
+          "description": "Use pointer cursors on interactive controls."
+        },
+        "font_smoothing": {
+          "type": "boolean",
+          "description": "Enable antialiased font smoothing."
+        },
+        "reduced_motion": {
+          "type": "string",
+          "enum": [
+            "system",
+            "on",
+            "off"
+          ],
+          "description": "Animation reduction preference."
+        },
+        "light_accent": {
+          "type": "string",
+          "description": "Six-digit hex accent color for light theme (e.g. #2563eb)."
+        },
+        "dark_accent": {
+          "type": "string",
+          "description": "Six-digit hex accent color for dark theme (e.g. #60a5fa)."
+        },
+        "light_surface": {
+          "type": "string",
+          "description": "Six-digit hex surface color for light theme."
+        },
+        "dark_surface": {
+          "type": "string",
+          "description": "Six-digit hex surface color for dark theme."
+        },
+        "light_ink": {
+          "type": "string",
+          "description": "Six-digit hex text color for light theme."
+        },
+        "dark_ink": {
+          "type": "string",
+          "description": "Six-digit hex text color for dark theme."
+        }
+      }
+    },
+    "_meta": {
+      "ui": {
+        "visibility": [
+          "model"
+        ]
+      }
+    }
+  },
+  {
+    "name": "workspace_update_preferences",
+    "description": "Update display and browser preferences such as balanced display, clock format, automatic timezone/language, project file cache, or browser home URL.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "balanced_display": {
+          "type": "boolean",
+          "description": "Use balanced interface density."
+        },
+        "clock_12_hour": {
+          "type": "boolean",
+          "description": "Display 12-hour clock format instead of 24-hour."
+        },
+        "auto_timezone": {
+          "type": "boolean",
+          "description": "Automatically sync timezone."
+        },
+        "auto_language": {
+          "type": "boolean",
+          "description": "Automatically follow system language."
+        },
+        "project_file_cache": {
+          "type": "boolean",
+          "description": "Enable workspace project file caching."
+        },
+        "browser_home_url": {
+          "type": "string",
+          "description": "Default homepage URL for the built-in browser (http or https)."
+        }
+      }
+    },
+    "_meta": {
+      "ui": {
+        "visibility": [
+          "model"
+        ]
+      }
+    }
+  },
+  {
+    "name": "workspace_manage_extension",
+    "description": "Enable or disable a non-core extension, or trigger an extension reload. Always requires explicit user confirmation.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "action"
+      ],
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "enable",
+            "disable",
+            "reload"
+          ],
+          "description": "Extension lifecycle action to perform."
+        },
+        "name": {
+          "type": "string",
+          "description": "Extension identifier (required for enable and disable)."
+        }
+      }
+    },
+    "_meta": {
+      "ui": {
+        "visibility": [
+          "model"
+        ]
+      }
+    }
+  }
+]

@@ -152,6 +152,7 @@ function fixture(native = false, browserComposition = false, options = {}) {
   );
   const key = (type, key, code, extra = {}) => {
     const event = new Event(type, { cancelable: true });
+    Object.defineProperty(event, "isTrusted", { value: true });
     Object.assign(event, {
       key,
       code,
@@ -177,7 +178,8 @@ function fixture(native = false, browserComposition = false, options = {}) {
     writes,
     statuses,
     previews,
-    armCopy: () => {
+    armCopy: () => { controller.copy(); return copyContexts.at(-1); },
+    clickSurface: () => {
       const event = new Event("pointerdown");
       Object.defineProperty(event, "isTrusted", { value: true });
       Object.assign(event, { button: 0, clientX: 20, clientY: 20 });
@@ -598,7 +600,7 @@ test("the first composition after a click is committed through the validated ins
     f.win.chrome = { webview: {} };
     f.rfb.focus();
     await clock.advance(0);
-    f.armCopy();
+    f.clickSurface();
     inputEvent(f, "compositionstart");
     f.target.value = "zhongguo";
     inputEvent(f, "input", { data: "zhongguo", inputType: "insertCompositionText", isComposing: true });
@@ -614,7 +616,7 @@ test("the first composition after a click is committed through the validated ins
     assert.deepEqual(f.compositions.filter(e => e.mode === "commit").map(e => e.text), ["今天"]);
     assert.deepEqual(f.texts, ["中国"]);
 
-    f.armCopy();
+    f.clickSurface();
     inputEvent(f, "compositionstart");
     inputEvent(f, "compositionend", { data: "" });
     await clock.advance(8);
@@ -1283,3 +1285,27 @@ test('remote hover shape updates even without an editable focus and rejects arbi
     }
   });
 }
+
+test("ordinary clicks grant no host write and duplicate copy deliveries consume one request", async () => {
+  const f = fixture();
+  try {
+    const click = f.clickSurface();
+    await f.controller.receiveCopy({ id: "tab-1", context: click, text: "unsolicited" });
+    assert.deepEqual(f.writes, []);
+    const copy = { id: "tab-1", context: f.armCopy(), text: "requested" };
+    await Promise.all([f.controller.receiveCopy(copy), f.controller.receiveCopy(copy)]);
+    assert.deepEqual(f.writes, ["requested"]);
+  } finally { f.controller.dispose(); }
+});
+
+test("a webpage Copy button offers text for manual copying without a host write", async () => {
+  const offers = [];
+  const f = fixture(false, false, { onFallback: text => offers.push(text) });
+  try {
+    const value = { id: "tab-1", context: f.clickSurface(), text: "button copy", offer: true };
+    await f.controller.receiveCopy(value);
+    await f.controller.receiveCopy(value);
+    assert.deepEqual(offers, ["button copy"]);
+    assert.deepEqual(f.writes, []);
+  } finally { f.controller.dispose(); }
+});

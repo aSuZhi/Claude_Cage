@@ -23,6 +23,7 @@ temporary=$(mktemp -d)
 created_apt_list=
 created_apt_keyring=
 cleanup_install() {
+  cage_cleanup_verified_apt
   if [[ -n $created_apt_list ]]; then
     sudo rm -f -- "$created_apt_list" 2>/dev/null || :
   fi
@@ -41,6 +42,8 @@ if sudo test -s "$record_dir/app.json"; then
   previous_version=$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1])).get("version",""))' "$record_dir/app.json" 2>/dev/null || :)
 fi
 printf '正在准备安装依赖…\n'
+cage_ensure_gpg
+cage_check_apt_sources
 cage_desktop_apt update
 # shellcheck disable=SC2086
 cage_desktop_apt install -y --no-install-recommends $app_dependencies ${app_packages:-}
@@ -152,48 +155,38 @@ case "$app_source" in
     package=$app_package
     list="/etc/apt/sources.list.d/desktop-app-$app_id.list"
     keyring="/usr/share/keyrings/desktop-app-$app_id.gpg"
-    # Once the vendor's package has configured the same repository, it is the
-    # one apt uses: two entries with different keyrings make apt refuse both.
-    # That package came from the repository verified below, so its keyring is
-    # the vendor's own.
-    vendor_source=$(sudo grep -rlsF -- "$app_repository" /etc/apt/sources.list.d 2>/dev/null | grep -vxF "$list" || :)
-    if [[ -z $vendor_source ]]; then
+    # The snapshot records only active entries verified against this repository and fingerprint.
+    if ! sudo test -f "${CAGE_APT_CONFIG%/*}/plugin-sources"; then
       printf '正在验证官方安装源…\n'
       cage_curl_download "$temporary/key" --proto '=https' --proto-redir '=https' -fSL --connect-timeout 15 "$app_key" -o "$temporary/key"
-      mkdir -m 0700 "$temporary/gnupg"
-      gpg --batch --quiet --homedir "$temporary/gnupg" --import "$temporary/key" 2>/dev/null
-      fingerprints=$(gpg --batch --homedir "$temporary/gnupg" --with-colons --list-keys | awk -F: '$1 == "fpr" {print $10}')
-      grep -qxF "$app_fingerprint" <<<"$fingerprints" || { echo '官方签名密钥与插件声明的指纹不符，安装已停止。' >&2; exit 1; }
-      gpg --batch --homedir "$temporary/gnupg" --export "$app_fingerprint" > "$temporary/keyring.gpg"
       if ! sudo test -e "$keyring"; then created_apt_keyring=$keyring; fi
-      sudo install -m 0644 "$temporary/keyring.gpg" "$keyring"
+      cage_publish_repository_key "$keyring" "$app_fingerprint" gpg <"$temporary/key"
       if ! sudo test -e "$list"; then created_apt_list=$list; fi
       printf 'deb [arch=%s signed-by=%s] %s %s %s\n' "$arch" "$keyring" "$app_repository" "$app_suite" "$app_components" | sudo tee "$list" >/dev/null
-    else
-      sudo rm -f "$list" "$keyring"
     fi
-    declare -F cage_refresh_apt_sources >/dev/null && cage_refresh_apt_sources || :
+    cage_check_apt_sources
     cage_desktop_apt update
     printf '正在下载并安装最新版本…\n'
     cage_desktop_apt install -y --no-install-recommends "$package"
+    # A vendor may install its own source. Check the effective stanzas and
+    # their actual keys before retiring only Cage's duplicate entry.
+    cage_check_apt_sources
+    if [[ -f $list ]] && sudo awk -F '\t' -v own="${list##*/}" '$1 != own {found=1} END {exit !found}' "${CAGE_APT_CONFIG%/*}/plugin-sources"; then
+      sudo rm -f -- "$list"
+      if ! sudo awk -F '\t' -v own="${list##*/}" -v ring="$keyring" '$1 != own && $2 == ring {found=1} END {exit !found}' "${CAGE_APT_CONFIG%/*}/plugin-sources"; then
+        sudo rm -f -- "$keyring"
+      fi
+      cage_check_apt_sources
+    fi
     created_apt_list=
     created_apt_keyring=
-    if sudo grep -rlsF -- "$app_repository" /etc/apt/sources.list.d 2>/dev/null | grep -vqxF "$list"; then
-      if sudo test -e "$list"; then
-        sudo rm -f "$list" "$keyring"
-        declare -F cage_refresh_apt_sources >/dev/null && cage_refresh_apt_sources || :
-        cage_desktop_apt update
-      fi
-    fi
     version=$(dpkg-query -W -f='${Version}' "$package")
     ;;
   deb)
     resolve
     download "$temporary/app.deb"
-    package=$(dpkg-deb -f "$temporary/app.deb" Package)
-    [[ $package =~ ^[a-z0-9][a-z0-9+.-]{1,62}$ ]] || { echo '下载的安装包无效。' >&2; exit 1; }
     printf '正在安装 %s…\n' "$release_version"
-    cage_desktop_apt install -y --no-install-recommends "$temporary/app.deb"
+    package=$(cage_install_local_deb app.deb "$release_digest" <"$temporary/app.deb")
     version=$(dpkg-query -W -f='${Version}' "$package")
     ;;
   archive)

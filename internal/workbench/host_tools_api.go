@@ -224,35 +224,29 @@ func (s *Server) hostToolsView() hostToolsView {
 		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
 			continue
 		}
-		manifest, err := hostbridge.LoadManifest(filepath.Join(view.Directory, entry.Name()))
-		if os.IsNotExist(err) {
-			continue
-		}
+		manifest, err := hostbridge.LoadInstalledManifest(filepath.Join(view.Directory, entry.Name()))
 		if err != nil {
-			view.Plugins = append(view.Plugins, hostPluginView{Name: entry.Name(), Permissions: []string{}, Problem: err.Error()})
 			continue
 		}
 		unavailable := manifest.Unavailable(version.Version, true)
 		_, isDefault := hostbridge.DefaultPluginByName(manifest.Name)
 		plugin := hostPluginView{Name: manifest.Name, DisplayName: manifest.DisplayName, Version: manifest.Version, Description: manifest.Description,
-			I18n:        hostbridge.LoadI18n(filepath.Join(view.Directory, entry.Name())),
 			Categories:  hostbridge.ShownCategories(manifest.Categories),
 			Permissions: manifest.Permissions, Kind: manifest.Kind, Contributes: hostContributes(manifest.Contributes),
 			Default: isDefault, DefaultUpdate: defaultPluginUpdateVersion(manifest.Name, manifest.Version),
 			Supported: manifest.Supported() && unavailable == "", Icon: manifest.Icon != "", Enabled: !slices.Contains(off, entry.Name())}
-		if manifest.Kind == hostbridge.KindHost && manifest.Name != workspaceControlPlugin {
-			plugin.Supported = false
-			plugin.Enabled = false
-			plugin.Problem = hostbridge.ErrHostPluginDisabled.Error()
+		if manifest.Kind == hostbridge.KindHost {
+			bundled, _ := hostbridge.DefaultPluginByName(manifest.Name)
+			plugin.I18n = bundled.I18n
+		} else {
+			plugin.I18n = hostbridge.LoadI18n(filepath.Join(view.Directory, entry.Name()))
 		}
-		if manifest.Name == entry.Name() {
-			installedNames = append(installedNames, manifest.Name)
-			plugin.Settings = pluginSettingsView(manifest, settings[manifest.Name])
-			plugin.NeedsSettings = len(pluginMissingSettings(manifest, settings[manifest.Name])) > 0
-		}
+		installedNames = append(installedNames, manifest.Name)
+		plugin.Settings = pluginSettingsView(manifest, settings[manifest.Name])
+		plugin.NeedsSettings = len(pluginMissingSettings(manifest, settings[manifest.Name])) > 0
 		// A page of a plugin on this computer has nothing to call while the
 		// tools are turned off; one inside the environment still does.
-		if plugin.Supported && plugin.Enabled && manifest.Name == entry.Name() && plugin.Contributes != nil &&
+		if plugin.Supported && plugin.Enabled && plugin.Contributes != nil &&
 			(enabled || manifest.Kind == hostbridge.KindGuest) {
 			for index := range plugin.Contributes.Views {
 				plugin.Contributes.Views[index].URL = s.hostViewURL(manifest.Name, plugin.Contributes.Views[index].ID)
@@ -262,10 +256,7 @@ func (s *Server) hostToolsView() hostToolsView {
 		// asked about.
 		plugin.Always = manifest.Kind == hostbridge.KindGuest && len(manifest.Permissions) == 0 ||
 			s.hostGrantStore().allowed(hostGrantPlugin+manifest.Name, manifest.Permissions)
-		if manifest.Name != entry.Name() {
-			plugin.Problem = "文件夹名称须与插件名称 " + manifest.Name + " 一致"
-			plugin.Name = entry.Name()
-		} else if unavailable != "" {
+		if unavailable != "" {
 			plugin.Problem = hostPluginUnavailable(unavailable)
 		} else if list, ok := loaded[manifest.Name]; ok {
 			plugin.Loaded, plugin.Tools, plugin.Prompts = true, list, loadedPrompts[manifest.Name]
@@ -318,14 +309,8 @@ func (s *Server) setHostPluginOn(name string, on bool) error {
 		}
 		if on {
 			dir := filepath.Join(s.hostPluginDir(), name)
-			manifest, err := hostbridge.LoadManifest(dir)
-			if err != nil {
+			if _, err := hostbridge.LoadInstalledManifest(dir); err != nil {
 				return err
-			}
-			if manifest.Kind == hostbridge.KindHost {
-				if err := hostbridge.CheckBundledHostPlugin(manifest, dir); err != nil {
-					return err
-				}
 			}
 		}
 	}
@@ -385,7 +370,7 @@ func (s *Server) setHostPluginAlways(name, project string, always bool) error {
 		s.closeHostTools()
 		return nil
 	}
-	manifest, err := hostbridge.LoadManifest(filepath.Join(s.hostPluginDir(), name))
+	manifest, err := hostbridge.LoadInstalledManifest(filepath.Join(s.hostPluginDir(), name))
 	if err != nil || manifest.Name != name {
 		return errors.New("没有找到这个插件")
 	}

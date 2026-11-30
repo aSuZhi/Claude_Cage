@@ -23,6 +23,7 @@ import (
 )
 
 const usage = `cage-mobile-link init --state NEW_DIRECTORY
+cage-mobile-link recover-identity --state DIRECTORY --identity-pin VERIFIED_ORIGINAL_FINGERPRINT
 cage-mobile-link fingerprint --state DIRECTORY
 cage-mobile-link trust --state DIRECTORY --peer-pin VERIFIED_PUBLIC_FINGERPRINT
 cage-mobile-link revoke --state DIRECTORY
@@ -84,6 +85,8 @@ func run(ctx context.Context, args []string, out, errs io.Writer) error {
 	f.StringVar(&state, "state", "", "private device state directory")
 	switch cmd {
 	case "init", "fingerprint", "revoke":
+	case "recover-identity":
+		f.StringVar(&pin, "identity-pin", "", "independently verified original device fingerprint")
 	case "trust":
 		f.StringVar(&pin, "peer-pin", "", "peer fingerprint verified through a trusted channel")
 	case "host":
@@ -111,6 +114,9 @@ func run(ctx context.Context, args []string, out, errs io.Writer) error {
 			fmt.Fprintln(out, id.Pin)
 		}
 		return err
+	}
+	if cmd == "recover-identity" {
+		return recoverIdentity(state, pin)
 	}
 	if cmd == "trust" {
 		return trust(state, pin)

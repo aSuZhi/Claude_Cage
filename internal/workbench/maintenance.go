@@ -46,9 +46,10 @@ type maintenanceProxy struct {
 }
 
 type maintenanceOptions struct {
-	installHTTPSHosts []string
-	allowedAPTAppID   string
-	unreviewedPlugin  string
+	installHTTPSHosts             []string
+	allowedAPTAppID               string
+	aptRepository, aptFingerprint string
+	unreviewedPlugin              string
 }
 
 type syncWriter struct {
@@ -261,7 +262,7 @@ cage_refresh_apt_sources() {
     exclude="$exclude$base"$'\n'
   done
   if [ -d "$apps_dir" ] && command -v python3 >/dev/null 2>&1; then
-    vendor_excluded=$(python3 -I - "$apps_dir" "$src_dir" "$allowed" <<'CAGE_APT_FILTER' 2>/dev/null || :
+    vendor_excluded=$(python3 -I - "$apps_dir" "$src_dir" "$allowed" <<'CAGE_APT_FILTER'
 import json, sys
 from pathlib import Path
 apps_dir, src_dir, allowed = Path(sys.argv[1]), sys.argv[2].rstrip("/"), sys.argv[3]
@@ -269,45 +270,42 @@ prefix = src_dir + "/"
 for record in sorted(apps_dir.glob("*/app.json")):
     if allowed and record.parent.name == allowed:
         continue
-    try:
-        data = json.loads(record.read_text())
-    except (OSError, ValueError):
-        continue
+    data = json.loads(record.read_text())
     for path in data.get("vendor_files", []):
         if isinstance(path, str) and path.startswith(prefix):
             name = path[len(prefix):]
             if name and "/" not in name:
                 print(name)
 CAGE_APT_FILTER
-)
+) || return 1
     if [ -n "$vendor_excluded" ]; then
       exclude="$exclude$vendor_excluded"$'\n'
     fi
   fi
   if [ -z "$exclude" ]; then
-    rm -rf "$filtered"
+    rm -rf "$filtered" || return 1
     if [ -f "$CAGE_APT_CONFIG" ]; then
       (
         umask 077
-        grep -v '^Dir::Etc::sourceparts ' "$CAGE_APT_CONFIG" > "$CAGE_APT_CONFIG.new" || :
+        sed '/^Dir::Etc::sourceparts /d' "$CAGE_APT_CONFIG" > "$CAGE_APT_CONFIG.new" || exit 1
         mv -f "$CAGE_APT_CONFIG.new" "$CAGE_APT_CONFIG"
-      )
+      ) || return 1
     fi
     return 0
   fi
-  rm -rf "$filtered"
-  mkdir -m 0755 "$filtered"
+  rm -rf "$filtered" || return 1
+  mkdir -m 0755 "$filtered" || return 1
   for entry in "$src_dir"/*; do
     [ -f "$entry" ] || continue
     base=$(basename "$entry")
     if grep -qxF -- "$base" <<<"$exclude"; then
       continue
     fi
-    ln -s "$entry" "$filtered/$base"
+    ln -s "$entry" "$filtered/$base" || return 1
   done
   (
     umask 077
-    grep -v '^Dir::Etc::sourceparts ' "$CAGE_APT_CONFIG" > "$CAGE_APT_CONFIG.new" || :
+    sed '/^Dir::Etc::sourceparts /d' "$CAGE_APT_CONFIG" > "$CAGE_APT_CONFIG.new" || exit 1
     printf 'Dir::Etc::sourceparts "%%s";\n' "$filtered" >> "$CAGE_APT_CONFIG.new"
     mv -f "$CAGE_APT_CONFIG.new" "$CAGE_APT_CONFIG"
   )
@@ -433,7 +431,12 @@ func runMaintenanceScript(ctx context.Context, configPath string, cfg cage.Confi
 	command := "sudo systemd-run --quiet --pipe --wait --collect --unit=cage-maintenance-operation --property=User=cage --property=RuntimeMaxSec=infinity --property=KillMode=control-group --setenv=HOME=/home/cage "
 	command = cfg.GuestProfile.Linux(command) + "--working-directory=" + shellescape.Quote(guestPath(s.environmentDir())) + " /bin/bash -se"
 	cmd := s.sshCommandWithForwarding(ctx, "-o", "ExitOnForwardFailure=yes", "-R", forward, "-T", s.sshTarget(), "--", command)
-	cmd.Stdin = strings.NewReader(maintenanceScriptWithAPTScope(cage.DebianPrepareScript+"\n"+script, proxy.token, containerenv.Configured(profile), opts.allowedAPTAppID))
+	// The Debian preparer may upgrade APT before the requested installer runs.
+	// Its first transaction sees only the approved distribution snapshot.
+	prepare := cage.VerifiedAPTPrelude() + "\napp_repository=" + shellescape.Quote(opts.aptRepository) +
+		"\napp_fingerprint=" + shellescape.Quote(opts.aptFingerprint) +
+		"\ntrap cage_cleanup_verified_apt EXIT\ncage_check_apt_sources debian\n" + cage.DebianPrepareScript
+	cmd.Stdin = strings.NewReader(maintenanceScriptWithAPTScope(prepare+"\n(\n"+script+"\n)\n", proxy.token, containerenv.Configured(profile), opts.allowedAPTAppID))
 	var output failureOutput
 	cmd.Stdout = output.writer(stdout)
 	cmd.Stderr = output.writer(safeStderr)

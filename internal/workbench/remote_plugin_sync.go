@@ -74,7 +74,7 @@ func (s *Server) getHostPluginSync(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		pluginDir := filepath.Join(dir, entry.Name())
-		manifest, err := hostbridge.LoadManifest(pluginDir)
+		manifest, err := hostbridge.LoadInstalledManifest(pluginDir)
 		if err != nil || manifest.Name != entry.Name() {
 			continue
 		}
@@ -342,7 +342,7 @@ func (r *clientPluginSyncRunner) runOnce(ctx context.Context) (locked bool, busy
 		}
 		name := entry.Name()
 		pluginDir := filepath.Join(r.pluginsDir, name)
-		manifest, err := hostbridge.LoadManifest(pluginDir)
+		manifest, err := hostbridge.LoadInstalledManifest(pluginDir)
 		if err != nil || manifest.Name != name {
 			continue
 		}

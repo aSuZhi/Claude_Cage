@@ -2,7 +2,11 @@ package workbench
 
 import (
 	"encoding/json"
+	"errors"
+	"github.com/Lee-xeo/Claude-Cage/internal/loopback"
+	"github.com/google/uuid"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"time"
@@ -17,6 +21,7 @@ type agentNativeItem struct {
 	Error      string          `json:"error,omitempty"`
 	created    time.Time
 	claimed    time.Time
+	window     string
 }
 
 const (
@@ -59,6 +64,17 @@ func (s *Server) agentNativeRoutes(mux routeRegistrar) {
 	mux.HandleFunc("POST /api/agent/native/{id}/complete", s.agentNative)
 }
 
+func allowedQueueAction(action string, operation json.RawMessage) bool {
+	switch action {
+	case "clientPreferences", "chooseFolder", "notificationStatus":
+		return true
+	case "accountDevice":
+		var value string
+		return json.Unmarshal(operation, &value) == nil && value == "status"
+	}
+	return false
+}
+
 func (s *Server) agentNative(w http.ResponseWriter, r *http.Request) {
 	q := &s.agentNativeQueue
 	id := r.PathValue("id")
@@ -81,8 +97,8 @@ func (s *Server) agentNative(w http.ResponseWriter, r *http.Request) {
 		}
 		var action string
 		_ = json.Unmarshal(request["action"], &action)
-		if action == "" {
-			http.Error(w, "Native action required", 400)
+		if !allowedQueueAction(action, request["operation"]) {
+			http.Error(w, "此操作需要用户在原生窗口中执行", http.StatusForbidden)
 			return
 		}
 		if s.remote != nil && s.remote.context().ConnectionID != in.Connection {
@@ -139,6 +155,10 @@ func (s *Server) agentNative(w http.ResponseWriter, r *http.Request) {
 		if item.ID == id {
 			item.expireLocked(time.Now())
 			if r.Method == "POST" {
+				if item.window != r.Header.Get("X-Cage-Agent-Window") {
+					http.Error(w, "Claiming window required", 403)
+					return
+				}
 				if item.Status == "completed" || item.Status == "failed" {
 					jsonReply(w, map[string]bool{"ok": true})
 					return
@@ -223,6 +243,7 @@ func (s *Server) claimAgentNative(w http.ResponseWriter, r *http.Request) {
 			if item.Status == "pending" && item.Connection == conn {
 				item.Status = "running"
 				item.claimed = now
+				item.window = proof
 				claimed := *item
 				q.mu.Unlock()
 				jsonReply(w, &claimed)
@@ -259,15 +280,59 @@ func (s *Server) claimAgentNative(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) agentNativeWindow(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Ticket string `json:"ticket"`
+type windowRegistration struct {
+	Origin        string `json:"origin"`
+	Window        string `json:"window"`
+	Owner         int    `json:"owner"`
+	Authorization string `json:"authorization"`
+	Ticket        string `json:"ticket,omitempty"`
+}
+
+func (v windowRegistration) binding() string {
+	return v.Origin + "\x00" + strconv.Itoa(v.Owner) + "\x00" + v.Window
+}
+
+// Called by the installed shell with its own window UUID and exact active origin.
+func RegisterAgentWindow(config, origin, window string, clientOnly bool) (map[string]string, error) {
+	owner, err := nativeOwner()
+	if err != nil {
+		return nil, err
 	}
+	if !clientOnly {
+		config = desktopConfigPath(config)
+	}
+	profile := filepath.Dir(config)
+	if controllerLockFree(profile) {
+		return nil, errControllerUnavailable
+	}
+	c, err := openController(profile)
+	if err != nil {
+		return nil, err
+	}
+	defer c.close()
+	want, err := currentController()
+	if err != nil || !want.matches(c.record.Controller) || c.record.PID != c.record.Controller.PID || origin != c.origin {
+		return nil, errors.New("原生窗口控制器已改变")
+	}
+	v := windowRegistration{Origin: origin, Window: window, Owner: owner}
+	v.Authorization = loopback.Proof(c.record.Token, "register-agent-window", v.binding())
+	var result map[string]string
+	code, err := c.call("POST", "/api/agent/native/window", v, &result)
+	if err != nil || code != 200 || result["origin"] != origin || !equalSecret(result["window_proof"], loopback.Proof(c.record.Token, "agent-window-queue", v.binding())) {
+		return nil, errors.New("原生窗口注册失败")
+	}
+	return result, nil
+}
+
+func (s *Server) agentNativeWindow(w http.ResponseWriter, r *http.Request) {
+	var in windowRegistration
 	if !readJSON(w, r, &in) {
 		return
 	}
-	if !s.consumeTicket(in.Ticket) {
-		http.Error(w, "A fresh native launch ticket is required", 403)
+	id, err := uuid.Parse(in.Window)
+	if in.Ticket != "" || err != nil || id.String() != in.Window || in.Owner < 2 || in.Origin != s.origin ||
+		r.Header.Get("Origin") != s.origin || !equalSecret(in.Authorization, loopback.Proof(s.token, "register-agent-window", in.binding())) {
+		http.Error(w, "Native window authorization required", http.StatusForbidden)
 		return
 	}
 	q := &s.agentNativeQueue
@@ -282,7 +347,8 @@ func (s *Server) agentNativeWindow(w http.ResponseWriter, r *http.Request) {
 			delete(q.windows, proof)
 		}
 	}
-	if len(q.windows) >= 64 {
+	proof := loopback.Proof(s.token, "agent-window-queue", in.binding())
+	if _, exists := q.windows[proof]; !exists && len(q.windows) >= 64 {
 		var oldest string
 		var earliest time.Time
 		for proof, until := range q.windows {
@@ -292,7 +358,6 @@ func (s *Server) agentNativeWindow(w http.ResponseWriter, r *http.Request) {
 		}
 		delete(q.windows, oldest)
 	}
-	proof := randomToken()
 	q.windows[proof] = now.Add(12 * time.Hour)
-	jsonReply(w, map[string]string{"window_proof": proof})
+	jsonReply(w, map[string]string{"window_proof": proof, "origin": s.origin})
 }

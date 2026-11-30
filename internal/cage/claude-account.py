@@ -2626,8 +2626,19 @@ def shared_launch_arguments_locked(base, args, settings_fd):
     return ["--settings", _runtime["path"](path), *result]
 
 
+FROZEN_TERMINAL_VERSION = 1
+
+
 def main(args, *, mobile_settings_fd=None, verify_mobile=None):
     mode, account_id, *rest = args
+    frozen_interactive = mode == "run" and rest[:1] == ["--cage-frozen-interactive"]
+    if frozen_interactive:
+        rest = rest[1:]
+        freeze_flags = settings_flags(rest)
+        if (len(freeze_flags) != 4 or freeze_flags[:3] != ["--setting-sources", "", "--settings"] or
+                not re.fullmatch(r"/dev/fd/[0-9]+", freeze_flags[3])):
+            raise ValueError("invalid frozen terminal settings")
+        terminal_fd = int(freeze_flags[3].rsplit("/", 1)[1])
     if mode == "quotas":
         result = {}
         for candidate in [account_id, *rest]:
@@ -2678,6 +2689,9 @@ def main(args, *, mobile_settings_fd=None, verify_mobile=None):
                 return 0
             raise ValueError("not the default subscription configuration")
     binary = os.environ.get("CAGE_CLI_BINARY") if os.name == "nt" else shutil.which("claude", path=env["PATH"])
+    if frozen_interactive:
+        binary = str(Path(__file__).with_name("claude"))
+        env["PATH"] = "/usr/local/bin:/usr/bin:/bin"
     if not binary:
         raise ClaudeCLINotInstalled("Claude is not installed")
     if mode == "archive-login":
@@ -2764,7 +2778,7 @@ def main(args, *, mobile_settings_fd=None, verify_mobile=None):
         # Like Desktop, the native CLI must see the account's shared defaults
         # through its profile even for subcommands that accept no extra flags.
         shared_profile_resources(base, desktop=(mode == "native"))
-        if mode == "run":
+        if mode == "run" and not frozen_interactive:
             if not settings_flags(rest) and not has_status_line(base):
                 rest = ["--settings", json.dumps({"statusLine": status_line(_runtime["command_text"](__file__, ["statusline", account_id]))}), *rest]
             rest = shared_launch_arguments(base, rest, mobile_settings_fd)
@@ -2774,7 +2788,7 @@ def main(args, *, mobile_settings_fd=None, verify_mobile=None):
         options = settings_flags(rest)
         # A mobile turn verifies and executes with the same anonymous settings
         # snapshot. Keep its descriptor open across the auth-status child.
-        pass_fds = () if mobile_settings_fd is None else (mobile_settings_fd,)
+        pass_fds = (terminal_fd,) if frozen_interactive else (() if mobile_settings_fd is None else (mobile_settings_fd,))
         # Native auth subcommands report and repair the profile's actual state.
         # They must remain usable after OAuth expires; the workbench prevents
         # changing an identity being used by another live session.
@@ -2783,6 +2797,8 @@ def main(args, *, mobile_settings_fd=None, verify_mobile=None):
         if not auth_action and (not expected or subject(reading) != expected):
             print("此项目未使用所选 Claude 订阅。请检查项目配置和账号登录状态。", file=sys.stderr)
             return 1
+        if frozen_interactive:
+            os.lseek(terminal_fd, 0, os.SEEK_SET)
         if mobile_settings_fd is not None:
             verify_mobile(reading)
             os.lseek(mobile_settings_fd, 0, os.SEEK_SET)

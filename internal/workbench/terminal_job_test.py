@@ -107,6 +107,7 @@ class TerminalJobTest(unittest.TestCase):
         self.channel = installed / "fixture.py"
         shutil.copyfile(SOURCE / "cli_channel.py", self.channel)
         shutil.copyfile(SOURCE / "terminal_job.py", self.channel.with_suffix(".terminal.py"))
+        shutil.copyfile(SOURCE / "mobile_cli_identity.py", self.channel.with_suffix(".provider.py"))
         helper = bin_dir / "cage-claude-account"
         shutil.copyfile(SOURCE.parent / "cage" / "claude-account.py", helper)
         helper.chmod(0o700)

@@ -2,6 +2,7 @@ package host
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"github.com/Lee-xeo/Claude-Cage/internal/durable"
 	"io"
@@ -148,11 +149,11 @@ func ReplacePrivate(path string, data []byte, verify func([]byte) error) error {
 }
 
 type SecretFile struct {
-	Path, Purpose string
-	Limit         int
-	LegacyBinary  bool // for the original fixed-size CLI device seed only
-	Validate      func([]byte) error
-	Protector     Protector // nil selects the platform backend
+	Path, Purpose  string
+	Limit          int
+	ValidateLegacy func([]byte) error // nil permits only a validated legacy JSON object
+	Validate       func([]byte) error
+	Protector      Protector // nil selects the platform backend
 }
 
 func (s SecretFile) backend() Protector {
@@ -219,8 +220,8 @@ func (s SecretFile) ReadEnvelope() ([]byte, error) {
 			return nil
 		}
 		defer clear(raw)
-		if trimmed := bytes.TrimSpace(raw); !s.LegacyBinary && (len(trimmed) == 0 || trimmed[0] != '{') {
-			return ErrSealedRecord
+		if err := s.checkLegacy(raw); err != nil {
+			return err
 		}
 		out, err = s.sealAndReplace(raw)
 		return err
@@ -236,15 +237,46 @@ func (s SecretFile) Read() ([]byte, error) {
 	return s.Open(b)
 }
 
+func (s SecretFile) checkLegacy(raw []byte) error {
+	if s.ValidateLegacy != nil {
+		return s.ValidateLegacy(raw)
+	}
+	if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 || trimmed[0] != '{' {
+		return ErrSealedRecord
+	}
+	return nil
+}
+
+var ErrStoreChanged = errors.New("私有记录已被其他进程更改，请重新读取后重试")
+
 // A failed decryption never becomes permission to overwrite or delete a record.
 func (s SecretFile) Save(plain []byte) error {
-	return WithPrivateLock(s.Path+".lock", func() error {
+	_, err := s.save(plain, nil)
+	return err
+}
+
+// SaveIfCurrent compares the digest of the exact ciphertext under the publication lock.
+// A zero digest denotes a previously missing record.
+func (s SecretFile) SaveIfCurrent(plain []byte, expected [32]byte) ([32]byte, error) {
+	return s.save(plain, &expected)
+}
+
+func (s SecretFile) save(plain []byte, expected *[32]byte) ([32]byte, error) {
+	var next [32]byte
+	err := WithPrivateLock(s.Path+".lock", func() error {
 		b, err := s.raw()
 		if err != nil && !os.IsNotExist(err) {
 			return err
 		}
+		defer clear(b)
+		var current [32]byte
 		if err == nil {
-			defer clear(b)
+			current = sha256.Sum256(b)
+		}
+		if expected != nil && current != *expected {
+			return ErrStoreChanged
+		}
+		if err == nil {
 			old := b
 			if isEnvelope(b) {
 				old, err = s.Open(b)
@@ -252,6 +284,8 @@ func (s SecretFile) Save(plain []byte) error {
 					return err
 				}
 				defer clear(old)
+			} else if err := s.checkLegacy(b); err != nil {
+				return err
 			}
 			if err = s.Validate(old); err != nil {
 				return err
@@ -267,9 +301,13 @@ func (s SecretFile) Save(plain []byte) error {
 			return durable.SyncDir(filepath.Dir(s.Path))
 		}
 		wire, err := s.sealAndReplace(plain)
+		if err == nil {
+			next = sha256.Sum256(wire)
+		}
 		clear(wire)
 		return err
 	})
+	return next, err
 }
 
 func (s SecretFile) Create(plain []byte) error {

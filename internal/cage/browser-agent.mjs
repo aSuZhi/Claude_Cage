@@ -161,9 +161,9 @@ setInterval(() => {
   checkingBrowserViewers = true;
   void visibility.sync().catch(() => {}).finally(() => { checkingBrowserViewers = false; });
 }, 1000).unref();
-const browserClipboard = new BrowserClipboard(cdp, ({ id, text, context }) => {
+const browserClipboard = new BrowserClipboard(cdp, ({ id, text, context, offer }) => {
   if (id !== activeId || !targets.has(id)) return;
-  const payload = "event: clipboard\ndata: " + JSON.stringify({ id, text, context }) + "\n\n";
+  const payload = "event: clipboard\ndata: " + JSON.stringify({ id, text, context, offer }) + "\n\n";
   for (const stream of events) stream.write(payload);
 }, { source: clipboardSource });
 async function clipboardSource() {

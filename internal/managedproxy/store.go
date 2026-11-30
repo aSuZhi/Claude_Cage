@@ -64,6 +64,7 @@ func (src Source) RevokesTLS(previous Source) bool {
 }
 
 type Store struct {
+	wireDigest   [32]byte
 	Version      int                          `json:"version"`
 	Port         int                          `json:"port"`
 	Auth         string                       `json:"auth"`
@@ -162,15 +163,23 @@ func sourcesFile(profile string) host.SecretFile {
 		Validate: func(b []byte) error { _, err := parseStore(b, false); return err }}
 }
 func Load(profile string) (Store, error) {
-	b, err := sourcesFile(profile).Read()
+	record := sourcesFile(profile)
+	wire, err := record.ReadEnvelope()
 	if os.IsNotExist(err) {
 		return parseStore(nil, true)
 	}
 	if err != nil {
 		return Store{}, err
 	}
+	defer clear(wire)
+	b, err := record.Open(wire)
+	if err != nil {
+		return Store{}, err
+	}
 	defer clear(b)
-	return parseStore(b, false)
+	value, err := parseStore(b, false)
+	value.wireDigest = sha256.Sum256(wire)
+	return value, err
 }
 
 func parseStore(b []byte, missing bool) (Store, error) {
@@ -220,7 +229,14 @@ func Write(path string, data []byte) error {
 		return os.Rename(f.Name(), path)
 	})
 }
-func (s Store) Save(profile string) error {
+
+// Restore replaces only the ciphertext written by this successful Save.
+func (s Store) Restore(profile string, previous Store) error {
+	previous.wireDigest = s.wireDigest
+	return previous.Save(profile)
+}
+
+func (s *Store) Save(profile string) error {
 	b, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
@@ -229,7 +245,11 @@ func (s Store) Save(profile string) error {
 	if len(b) > maxStoreSize {
 		return errors.New("代理来源配置总大小超过 32 MiB，请减少来源或节点；原配置已保留")
 	}
-	return sourcesFile(profile).Save(b)
+	digest, err := sourcesFile(profile).SaveIfCurrent(b, s.wireDigest)
+	if err == nil {
+		s.wireDigest = digest
+	}
+	return err
 }
 func (s Store) Endpoint() string { return fmt.Sprintf("socks5://cage:%s@127.0.0.1:%d", s.Auth, s.Port) }
 func (s Store) Find(id string) (Node, bool) {

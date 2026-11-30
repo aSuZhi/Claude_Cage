@@ -60,8 +60,15 @@ func AgentOperations() []AgentOperation {
 	get("settings.get", "Read settings without proxy credentials", "/api/settings")
 	post("settings.patch", "Merge specified fields under the operation lock; dry_run validates without writing; save_static_draft saves a pending non-mainland static IP baseline while keeping egress closed if live exit probing fails", "/api/agent/settings", object(map[string]string{"patch": "object", "dry_run": "boolean", "save_static_draft": "boolean"}))
 	// Include the production Settings schema inside the patch field.
-	ops[len(ops)-1].InputSchema["properties"].(map[string]any)["patch"] = from(Settings{})
-	ops[len(ops)-1].InputSchema["properties"].(map[string]any)["patch"].(map[string]any)["properties"].(map[string]any)["exit_policy"] = object(map[string]string{"mode": "string", "scope": "string", "ip": "string", "country_code": "string", "region": "string", "city": "string"})
+	patchSchema := from(Settings{})
+	patchFields := patchSchema["properties"].(map[string]any)
+	for key := range patchFields {
+		if protectedAgentSetting(key) {
+			delete(patchFields, key)
+		}
+	}
+	patchFields["exit_policy"] = object(map[string]string{"mode": "string", "scope": "string", "ip": "string", "country_code": "string", "region": "string", "city": "string"})
+	ops[len(ops)-1].InputSchema["properties"].(map[string]any)["patch"] = patchSchema
 	post("settings.restore", "Restore the saved previous settings and restart the environment; inspect status and obtain permission to interrupt work first", "/api/restore", object(nil))
 	get("proxy.status", "List source and node IDs without subscription URLs or node secrets", "/api/proxy")
 	proxy := from(proxyInput{})
@@ -147,7 +154,7 @@ func AgentOperations() []AgentOperation {
 		post("client."+action, "Use the desktop chooser's same explicit connection/candidate protocol", "/api/client/"+action, from(switchRequest{}))
 	}
 	post("client.trusted-login", "Use resume/enable/disable/protect through the desktop's native trusted-login owner; a fresh profile registers with account.create first", "/api/client/trusted-login", object(map[string]string{"action": "string", "password": "string", "connection_id": "string"}))
-	post("native.submit", "Queue an existing native bridge action or clientPreferences request for the desktop window; use desktop scope", "/api/agent/native", object(map[string]string{"request": "object", "connection_id": "string"}))
+	post("native.submit", "Desktop queue actions: clientPreferences, chooseFolder, notificationStatus, or accountDevice status", "/api/agent/native", object(map[string]string{"request": "object", "connection_id": "string"}))
 
 	get("diagnostics.status", "Read log collection status", "/api/diagnostics")
 	return ops
@@ -282,7 +289,7 @@ func agentConnect(ctx context.Context, configPath string) (*controllerClient, er
 	if err != nil || code != 200 {
 		return fail(agentHTTPError(401))
 	}
-	c.setTrustedViewCookie(u)
+	c.setAgentViewCookie(u)
 	return c, nil
 }
 
@@ -454,6 +461,12 @@ func (s *Server) agentSettings(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
+	for key := range in.Patch {
+		if protectedAgentSetting(key) {
+			http.Error(w, "请在原生工作台确认受保护设置", http.StatusForbidden)
+			return
+		}
+	}
 	if home, ok := in.Patch["browser_home_url"]; ok && !in.DryRun {
 		if len(in.Patch) != 1 {
 			http.Error(w, "Change browser_home_url through browser.preferences.set separately from environment settings", 400)
@@ -518,11 +531,19 @@ func (s *Server) agentSettings(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func protectedAgentSetting(key string) bool {
+	switch strings.ToLower(key) {
+	case "claude_permission_mode", "claude_terminal_command", "mobile_relay", "location_ipinfo_fallback", "host_tools", "host_plugins_off":
+		return true
+	}
+	return false
+}
+
 // An exit_policy patch must retain its existing IP/region anchor when only one
 // field changes. Null never clears a setting implicitly.
 func mergeAgentSettings(current, patch map[string]json.RawMessage) error {
 	for key, value := range patch {
-		if strings.EqualFold(key, "claude_permission_mode") || strings.EqualFold(key, "claude_terminal_command") || strings.EqualFold(key, "mobile_relay") || strings.EqualFold(key, "location_ipinfo_fallback") {
+		if protectedAgentSetting(key) {
 			return errors.New("此启动设置仅限用户在工作台中更改")
 		}
 		value = bytes.TrimSpace(value)

@@ -38,7 +38,7 @@ func AgentSocket(ctx context.Context, configPath string, target AgentTarget, pat
 		connection = target.Connection
 	}
 	req, _ := http.NewRequest("GET", c.origin, nil)
-	headers := http.Header{"Origin": []string{c.origin}, connectionHeader: []string{connection}}
+	headers := http.Header{"Origin": []string{c.origin}, jobInitiatorHeader: []string{jobInitiatorAgent}, connectionHeader: []string{connection}}
 	for _, cookie := range c.client.Jar.Cookies(req.URL) {
 		headers.Add("Cookie", cookie.String())
 	}

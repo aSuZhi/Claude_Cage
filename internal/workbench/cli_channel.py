@@ -28,7 +28,8 @@ def client_runtime():
     global _runtime
     if _runtime is None:
         helper = Path(shutil.which("cage-claude-account") or "/usr/local/bin/cage-claude-account").resolve()
-        paths = (Path(__file__).with_name("client_runtime.py"),
+        installed_bin = Path(__file__).resolve().parents[2] / "bin" if Path(__file__).parent.name == "cage-cli-channel" else helper.parent
+        paths = (installed_bin / "client_runtime.py", Path(__file__).with_name("client_runtime.py"),
                  helper.with_name("client_runtime.py"), helper.parent.parent / "client_runtime.py",
                  Path("/usr/local/bin/client_runtime.py"),
                  Path(__file__).parent.parent / "cage/client_runtime.py")
@@ -735,11 +736,28 @@ def active_sessions(session_id, config=""):
     return [row for row in running_sessions(config) if row.get("sessionId") == session_id]
 
 
-def running_sessions(config=""):
-    env = dict(os.environ, DISABLE_AUTOUPDATER="1")
+def provider_policy():
+    source = Path(__file__).with_suffix(".provider.py")
+    if not source.exists():
+        source = Path(__file__).with_name("mobile_cli_identity.py")
+    return runpy.run_path(str(source))
+
+
+def list_cli_agents(config):
+    env = dict(os.environ)
     if config:
-        env["CLAUDE_CONFIG_DIR"] = config
-    listing = subprocess.run(["claude", "agents", "--json"], env=env, capture_output=True, text=True, timeout=10)
+        env["CLAUDE_CONFIG_DIR"] = str(config)
+    policy = provider_policy()
+    with policy["interactive_settings_file"]() as snapshot:
+        child, flags = policy["interactive_snapshot"](env, _controller_context.get("terminal_ccs_profile"), {}, snapshot, seal=True)
+        binary = _controller_context["CAGE_CLI_BINARY"] if os.name == "nt" else "/usr/local/bin/claude"
+        fds = (snapshot.fileno(),) if flags[-1].startswith("/dev/fd/") else ()
+        return subprocess.run([binary, *flags, "agents", "--json"], env=child, pass_fds=fds,
+                              capture_output=True, text=True, timeout=10)
+
+
+def running_sessions(config=""):
+    listing = list_cli_agents(config)
     if listing.returncode != 0:
         raise ValueError("无法检查原会话是否仍在运行")
     return [row for row in json.loads(listing.stdout) if live(row.get("pid"))]
@@ -864,7 +882,7 @@ def prepare_account_switch(request):
             save(ROOT / connection / "state.json", state)
     # Any other live worker in this account can represent a background
     # child of the source. The registry does not expose a complete ancestry.
-    listing = subprocess.run(["claude", "agents", "--json"], env={**os.environ, "CLAUDE_CONFIG_DIR": str(config), "DISABLE_AUTOUPDATER": "1"}, capture_output=True, text=True, timeout=10)
+    listing = list_cli_agents(config)
     if listing.returncode != 0:
         raise ValueError("无法确认后台任务，未切换账号")
     agents = json.loads(listing.stdout)
@@ -1025,7 +1043,7 @@ def start_terminal(request, shell_umask):
         json.dump([__file__, request, shell_umask], data)
         data.seek(0)
         os.set_inheritable(data.fileno(), True)
-        os.execv(sys.executable, [sys.executable, "-I", client_runtime()["path"](module), str(data.fileno())])
+        os.execv(sys.executable, [sys.executable, "-I", str(module), str(data.fileno())])
 
 
 def continue_terminal(request):
@@ -1057,8 +1075,6 @@ def interactive_permission_args(selected, handoff):
 def launch(request):
     os.environ["DISABLE_AUTOUPDATER"] = "1"
     _runtime = client_runtime()
-    if os.name == "nt" and request.get("ccs_profile"):
-        return _platform["launch_ccs_parent"](request, globals())
     policy_available = migrate_cage_policy()
     connection = identifier(request["id"])
     folder = ROOT / connection
@@ -1078,33 +1094,54 @@ def launch(request):
     elif request.get("config"):
         os.environ["CLAUDE_CONFIG_DIR"] = request["config"]
     session_id = identifier(request.get("resume") or request.get("session_id") or connection)
-    _, previous = connection_for(session_id, config_directory("default"))
-    if request.get("resume"):
-        if active_session(request["resume"]):
-            raise ValueError("原会话仍在电脑终端运行，请先结束该终端中的 Claude Code 再接续")
-    command = _runtime["command_text"](__file__, ["hook", connection])
+    def channel_command(action):
+        if os.name == "posix":
+            return [sys.executable, "-I", __file__, action, connection]
+        return _runtime["command"](__file__, [action, connection])
+
+    command = shlex.join(channel_command("hook"))
     events = ("SessionStart", "UserPromptSubmit", "MessageDisplay", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop", "StopFailure", "SessionEnd")
     handler = {"type": "command", "command": command, "timeout": 5}
     if os.name == "nt":
-        argv = _runtime["command"](__file__, ["hook", connection])
+        argv = channel_command("hook")
         handler = {"type": "command", "command": argv[0], "args": argv[1:], "timeout": 5}
     settings = {"hooks": {event: [{"hooks": [handler.copy()]}] for event in events}}
-    prefix = request["prefix"]
-    if os.name == "nt":
-        account = runpy.run_path(_controller_context["CAGE_CLI_ACCOUNT_HELPER"])
-        if not account["has_status_line"](account["profile"](account_id)):
-            status_command = _runtime["command_text"](_controller_context["CAGE_CLI_ACCOUNT_HELPER"], ["statusline", account_id])
-            settings["statusLine"] = account["status_line"](status_command) if "status_line" in account else {"type": "command", "command": status_command}
-    elif len(prefix) == 5 and Path(prefix[2]).name == "cage-claude-account" and prefix[3] == "run":
-        account = runpy.run_path(prefix[2])
-        if not account["has_status_line"](account["profile"](prefix[4])):
-            command = _runtime["command_text"](prefix[2], ["statusline", prefix[4]])
-            # A newer account helper carries the user's status line padding.
-            settings["statusLine"] = account["status_line"](command) if "status_line" in account else {"type": "command", "command": command}
-    save(folder / "settings.json", settings)
-    argv = _runtime["command"](__file__, ["serve", connection])
+    policy = provider_policy()
+    profile = request.get("ccs_profile")
+    if prefix[:1] == ["ccs"] and len(prefix) == 2:
+        profile = prefix[1]
+    managed = len(prefix) == 5 and Path(prefix[2]).name == "cage-claude-account" and prefix[3] == "run"
+    if managed and runpy.run_path(prefix[2]).get("FROZEN_TERMINAL_VERSION") != 1:
+        raise ValueError("请先在工作台同步环境组件，以便核验账号终端的设置快照")
+    if profile is not None and (not isinstance(profile, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", profile)):
+        raise ValueError("无效的静态 CCS 配置名")
+    if os.name != "nt" and not managed and prefix != ["claude"] and prefix != ["ccs", profile]:
+        raise ValueError("无法静态核验交互式启动命令")
+    binary = (_controller_context["CAGE_CLI_BINARY"] if os.name == "nt" else
+              str(Path(prefix[2]).with_name("claude")) if managed else
+              str(Path(__file__).resolve().parents[2] / "bin/claude"))
+    argv = channel_command("serve")
     config = {"mcpServers": {connection: {"command": argv[0], "args": argv[1:]}}}
-    save(folder / "mcp.json", config)
+    # Keep the snapshot open through auth, resume detection and the final CLI.
+    with policy["interactive_settings_file"]() as snapshot:
+        env, flags = policy["interactive_snapshot"](os.environ, profile, settings, snapshot, seal=True, official=managed)
+        pass_fds = (snapshot.fileno(),) if flags[-1].startswith("/dev/fd/") else ()
+        _, previous = connection_for(session_id, config_directory("default"))
+        if request.get("resume"):
+            if previous.get("pid_birth") and terminal_status(previous) != "exited":
+                raise ValueError("原会话仍在电脑终端运行，请先结束该终端再接续")
+            listing = subprocess.run([binary, *flags, "agents", "--json"], env=env, pass_fds=pass_fds,
+                                     capture_output=True, text=True, timeout=10)
+            snapshot.seek(0)
+            if listing.returncode or any(row.get("sessionId") == session_id and live(row.get("pid")) for row in json.loads(listing.stdout)):
+                raise ValueError("无法确认原会话已退出，请先结束该终端再接续")
+        return launch_frozen(request, connection, session_id, folder, config, previous, policy_available,
+                             env, flags, binary, managed)
+
+
+def launch_frozen(request, connection, session_id, folder, config, previous, policy_available,
+                  env, flags, binary, managed):
+    _runtime = client_runtime()
     with state_file(connection) as state:
         if terminal_status(state) != "exited":
             raise ValueError("目标会话已有进程，未重复启动")
@@ -1130,12 +1167,13 @@ def launch(request):
             sent["interrupted"] = True
         try:
             policy = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "ClaudeCode/managed-settings.json" if os.name == "nt" else Path("/Library/Application Support/ClaudeCode/managed-settings.json") if sys.platform == "darwin" else Path("/etc/claude-code/managed-settings.json")
-            managed = read_json(policy, {})
-            state["blocked"] = isinstance(managed, dict) and managed.get("channelsEnabled") is False
+            policy_settings = read_json(policy, {})
+            state["blocked"] = isinstance(policy_settings, dict) and policy_settings.get("channelsEnabled") is False
         except (OSError, ValueError):
             state["blocked"] = False
         state["policy_unavailable"] = policy_available is False
-    args = [*request["prefix"], "--settings", _runtime["path"](folder / "settings.json"), "--mcp-config", _runtime["path"](folder / "mcp.json"),
+    prefix = [*request["prefix"], "--cage-frozen-interactive"] if managed else [binary]
+    args = [*prefix, *flags, "--strict-mcp-config", "--mcp-config", json.dumps(config),
             "--dangerously-load-development-channels", "server:" + connection]
     for directory in request.get("additional_directories", []):
         if not isinstance(directory, str) or not Path(directory).is_absolute() or not Path(directory).is_dir():
@@ -1152,11 +1190,10 @@ def launch(request):
         args += ["--resume", session_id] if request.get("resume") else ["--session-id", session_id]
     args += interactive_permission_args(request.get("permission_mode"), state.get("handoff_permission_mode"))
     if os.name == "nt":
-        return _platform["launch_cli"](args, request, connection, state_file)
-    # Managed account wrappers need their private launch state until they reach
-    # the official executable; the ordinary direct launch crosses that boundary here.
-    managed = len(request["prefix"]) == 5 and request["prefix"][3] == "run"
-    os.execvpe(args[0], args, dict(os.environ, DISABLE_AUTOUPDATER="1") if managed else _runtime["environment"](os.environ))
+        os.environ.clear()
+        os.environ.update(env)
+        return _platform["launch_cli"](args, {**request, "prefix": [binary], "ccs_profile": None}, connection, state_file)
+    os.execvpe(args[0], args, env)
 
 
 def rpc(request):
@@ -1322,13 +1359,15 @@ def main():
     shell_umask = os.umask(0o077)
     mode, argument = sys.argv[1:3]
     if mode == "ccs-live" and os.name == "nt":
-        return _platform["launch_ccs_live"](argument, globals())
+        raise ValueError("动态 CCS 调度器不能核验提供商传输")
     if mode == "serve":
         return serve(argument)
     if mode == "hook":
         result = hook(argument)
     else:
         request = json.load(sys.stdin) if argument == "-" else json.loads(argument)
+        if mode in ("active", "handoff"):
+            _controller_context["terminal_ccs_profile"] = request.get("ccs_profile")
         if mode == "launch":
             return launch(request)
         if mode == "terminal":

@@ -1,6 +1,5 @@
 import { spawn } from 'node:child_process';
 import { lstat, realpath } from 'node:fs/promises';
-import { parseVersion } from './version.mjs';
 
 const cli = '/usr/lib/claude-cage/cage';
 
@@ -49,38 +48,6 @@ export async function findInstallation() {
   return cli;
 }
 
-export async function installRelease(plan) {
-  const version = plan.release.slice(1);
-  parseVersion(version);
-  const name = `Cage-${version}-linux-amd64.deb`;
-  const url = `https://github.com/Lee-xeo/Claude-Cage/releases/download/v${version}/${name}`;
-  if (plan.release !== 'v' + version || plan.asset !== name || plan.url !== url || plan.platform !== 'linux-amd64' ||
-      !/^[a-f0-9]{64}$/.test(plan.sha256) || !Number.isSafeInteger(plan.size) || plan.size <= 0 || plan.size > 2 ** 31) {
-    throw new Error('Invalid official Debian release information.');
-  }
-  const asRoot = { root: true }, readRoot = { root: true, capture: true };
-  const stage = await system('/usr/bin/mktemp', ['-d', '/var/tmp/claude-cage-npm.XXXXXXXX'], readRoot);
-  if (!/^\/var\/tmp\/claude-cage-npm\.[A-Za-z0-9]{8}$/.test(stage)) throw new Error('Invalid system staging directory.');
-  const archive = stage + '/claude-cage.deb';
-  try {
-    // APT can drop network acquisition to its dedicated sandbox account. The
-    // calling user cannot change the directory or the package at any point.
-    await system('/usr/bin/chown', ['_apt:root', stage], asRoot);
-    await system('/usr/lib/apt/apt-helper', ['-o', 'Acquire::Retries=2', 'download-file', url, archive, 'SHA256:' + plan.sha256], asRoot);
-    await system('/usr/bin/chown', ['--no-dereference', 'root:root', stage, archive], asRoot);
-    const file = await system('/usr/bin/stat', ['--format=%F %s', archive], readRoot);
-    if (file !== 'regular file ' + plan.size) throw new Error('APT did not acquire the expected regular package file.');
-    const checksum = await system('/usr/bin/sha256sum', [archive], readRoot);
-    const fields = await system('/usr/bin/dpkg-deb', ['--show', '--showformat=${Package}\t${Version}\t${Architecture}', archive], readRoot);
-    if (checksum !== plan.sha256 + '  ' + archive || fields !== 'claude-cage\t' + version.replace('-', '~') + '\tamd64') {
-      throw new Error('The acquired .deb does not match the official digest, package name, architecture or version.');
-    }
-    await system('/usr/bin/chmod', ['0644', archive], asRoot);
-    await system('/usr/bin/chmod', ['0755', stage], asRoot);
-    await system('/usr/bin/apt-get', ['-o', 'DPkg::Lock::Timeout=60', '--no-remove', '--assume-yes', 'install', archive], asRoot);
-    return await findInstallation();
-  } finally {
-    // Remove only the unique root-owned directory just returned by mktemp.
-    await system('/usr/bin/rm', ['-rf', '--', stage], asRoot).catch(() => console.error('Cage: could not remove ' + stage));
-  }
+export async function installRelease() {
+  throw new Error('此构建已关闭宿主安装及更新');
 }

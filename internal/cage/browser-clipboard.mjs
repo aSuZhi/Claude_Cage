@@ -7,13 +7,20 @@ function observeInput(binding, token, key) {
   let context = "", epoch = 0;
   const current = () => document.hasFocus() && document.visibilityState === "visible";
   globalThis[key] = {
-    set(value) { if (!value) epoch++; context = value; },
+    set(value) { if (value !== context) epoch++; context = value; },
     valid(value) { return value === epoch && current() && navigator.userActivation.isActive; },
   };
   const input = event => {
-    if (event.isTrusted && context && current()) globalThis[binding](JSON.stringify({ token, context, epoch }));
+    if (!event.isTrusted || !context || !current()) return;
+    const offer = event.type === "click";
+    if (offer) {
+      const control = event.target.closest?.("button,[role=button]");
+      const label = control?.getAttribute("aria-label") || control?.title || control?.textContent || "";
+      if (!/^(?:copy|cut)(?:\\s|$)|^(?:复制|剪切)/i.test(label.trim())) return;
+    }
+    globalThis[binding](JSON.stringify({ token, context, epoch, offer }));
   };
-  for (const name of ["pointerdown", "click", "keydown", "copy", "cut"]) document.addEventListener(name, input, true);
+  for (const name of ["click", "copy", "cut"]) document.addEventListener(name, input, true);
   const cancel = () => { epoch++; };
   window.addEventListener("blur", event => { if (event.target === window) cancel(); }, true);
   window.addEventListener("pagehide", cancel, true);
@@ -145,14 +152,18 @@ export class BrowserClipboard {
   }
 
   async #copied(value, input) {
-    if (!input || !this.sessions.get(input.session)?.contexts.has(input.contextId)) return;
+    const valid = () => input && this.input === input && Date.now() <= input.expires &&
+      this.copyContexts.get(input.tabId) === input.context && this.sessions.get(input.session)?.contexts.has(input.contextId);
+    if (!valid() || input.consumed) return;
+    input.consumed = true;
     try {
-      const valid = await this.cdp("Runtime.evaluate", {
+      const result = await this.cdp("Runtime.evaluate", {
         expression: `globalThis[${JSON.stringify(input.key)}]?.valid(${input.epoch}) === true`,
         contextId: input.contextId, returnByValue: true,
       }, input.session);
-      if (valid.result?.value !== true || this.input !== input || !this.sessions.get(input.session)?.contexts.has(input.contextId)) return;
-      this.onCopy({ id: input.tabId, context: input.context,
+      if (result.result?.value !== true || !valid()) return;
+      this.copyContexts.delete(input.tabId);
+      this.onCopy({ id: input.tabId, context: input.context, ...(input.offer ? { offer: true } : {}),
         ...(typeof value.text === "string" ? { text: value.text } : { changed: true }) });
     } catch {}
   }
@@ -199,9 +210,9 @@ export class BrowserClipboard {
       try {
         const value = JSON.parse(p.payload);
         if (value?.token !== state.token || !value.context || typeof value.context !== "string" || value.context.length > 64 ||
-            !Number.isSafeInteger(value.epoch) || value.epoch < 0) return;
+            !Number.isSafeInteger(value.epoch) || value.epoch < 0 || value.context !== this.copyContexts.get(state.tabId)) return;
         this.input = { key: state.key, tabId: state.tabId, session: event.sessionId, contextId: p.executionContextId,
-          context: value.context, epoch: value.epoch };
+          context: value.context, epoch: value.epoch, offer: value.offer === true, expires: Date.now() + 3000 };
       } catch {}
     }
   }

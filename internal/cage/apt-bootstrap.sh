@@ -47,9 +47,13 @@ apt_bootstrap_get() {
   printf 'APT_FAILED exit=%s command=apt-get %s\n' "$status" "$*" >&2
   return "$status"
 }
+debian_ring=/usr/share/keyrings/debian-archive-keyring.gpg
+case "${APT_CONFIG:-}" in
+  /run/cage-apt.*/apt.conf) debian_ring="${APT_CONFIG%/*}/ring-debian.gpg"; test -r "$debian_ring" ;;
+esac
 status=1
 for scheme in $schemes; do
-  printf 'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] %s://deb.debian.org/debian-security trixie-security main\n' "$scheme" > "$stage/security.list"
+  printf 'deb [signed-by=%s] %s://deb.debian.org/debian-security trixie-security main\n' "$debian_ring" "$scheme" > "$stage/security.list"
   if apt_bootstrap_run update; then
     status=0
     break

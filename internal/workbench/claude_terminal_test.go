@@ -257,7 +257,7 @@ func TestPermissionPreferenceRequiresTrustedSettingsAndPreservesOldClients(t *te
 		req := httptest.NewRequest(http.MethodPost, s.origin+tc.path, bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		if tc.trusted {
-			req.AddCookie(&http.Cookie{Name: s.cookieName() + "-desktop", Value: trustedViewProof(s.token)})
+			req.AddCookie(&http.Cookie{Name: s.cookieName() + "-desktop", Value: nativeSettingsProof(s.token, s.origin, "desktop")})
 		}
 		res := httptest.NewRecorder()
 		got, _, ok := s.proposedWithOptions(res, req)
@@ -266,6 +266,39 @@ func TestPermissionPreferenceRequiresTrustedSettingsAndPreservesOldClients(t *te
 		}
 		if ok && tc.mode == "" && got.Preferences.ClaudePermissionMode != "plan" {
 			t.Fatal("old client cleared existing mode")
+		}
+	}
+}
+
+func TestSettingsRequireNativeGrantBeforeProposal(t *testing.T) {
+	s := &Server{token: "test-private-controller", origin: "http://localhost:12468", configPath: filepath.Join(t.TempDir(), "config.json")}
+	for key, value := range map[string]any{"claude_permission_mode": "plan", "claude_terminal_command": "ccs private", "mobile_relay": "https://relay.invalid", "location_ipinfo_fallback": true} {
+		raw, _ := json.Marshal(map[string]any{key: value})
+		for _, kind := range []string{"agent-cookie", "legacy-desktop", "initiator", "forwarded", "probe"} {
+			path := "/api/settings"
+			if kind == "probe" {
+				path += "/probe"
+			}
+			r := httptest.NewRequest("POST", s.origin+path, bytes.NewReader(raw))
+			r.Header.Set("Content-Type", "application/json")
+			cookie := http.Cookie{Name: s.cookieName() + "-desktop", Value: nativeSettingsProof(s.token, s.origin, "desktop")}
+			switch kind {
+			case "agent-cookie":
+				cookie.Name = s.cookieName() + "-agent"
+				cookie.Value = agentViewProof(s.token)
+			case "legacy-desktop":
+				cookie.Value = trustedViewProof(s.token)
+			case "initiator":
+				r.Header.Set(jobInitiatorHeader, jobInitiatorAgent)
+			case "forwarded":
+				r.Header.Set("X-Cage-Untrusted-Settings", "1")
+			}
+			r.AddCookie(&cookie)
+			w := httptest.NewRecorder()
+			_, _, ok := s.proposedWithOptions(w, r)
+			if ok || w.Code != 403 {
+				t.Fatalf("%s/%s admitted: %d", kind, key, w.Code)
+			}
 		}
 	}
 }

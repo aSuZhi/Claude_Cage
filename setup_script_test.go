@@ -33,6 +33,13 @@ func TestClaudeDesktopKeyringAcceptsOnePrimary(t *testing.T) {
 	runScript(t, "tests/claude-desktop-keyring.sh")
 }
 
+func TestPrivilegedGuestInstallStaging(t *testing.T) {
+	if _, err := exec.LookPath("gpg"); err != nil {
+		t.Skip("GnuPG unavailable")
+	}
+	runScript(t, "tests/test_privileged_staging.sh")
+}
+
 func TestOnlyReviewedGuestPreinstallNames(t *testing.T) {
 	for _, list := range []string{"default", "none", "all", "python,node,chromium,gh,claude,code-server"} {
 		if err := ValidatePreinstall(list); err != nil {

@@ -236,15 +236,11 @@ func (s *Server) guestMarketCatalogJSON() []byte {
 	list := []guestMarketCatalogEntry{}
 	for _, inst := range s.hostToolsView().Plugins {
 		name := inst.Name
-		if inst.BuiltIn || name == cagePluginName || name == workspaceControlPlugin {
+		if inst.Kind != hostbridge.KindGuest || inst.BuiltIn || name == cagePluginName || name == workspaceControlPlugin {
 			continue
 		}
 		if _, found := hostbridge.CheckWording(&mcp.Tool{Name: name}); found {
 			continue
-		}
-		target := hostbridge.DraftTargetWorkspace
-		if inst.Kind != hostbridge.KindGuest {
-			target = hostbridge.DraftTargetLocal
 		}
 		hasView := inst.Contributes != nil && len(inst.Contributes.Views) > 0
 		hasMCP := inst.Contributes == nil || len(inst.Contributes.MCPServers) > 0
@@ -260,7 +256,7 @@ func (s *Server) guestMarketCatalogJSON() []byte {
 			I18n:             neutralCatalogI18n(inst.I18n),
 			Categories:       inst.Categories,
 			Permissions:      perms,
-			Target:           target,
+			Target:           hostbridge.DraftTargetWorkspace,
 			Installed:        true,
 			InstalledVersion: inst.Version,
 			Supported:        inst.Supported,

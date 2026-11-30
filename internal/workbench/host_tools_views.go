@@ -119,7 +119,7 @@ func (s *Server) hostViewManifest(plugin string) (hostbridge.Manifest, bool) {
 	if plugin == "" || plugin != filepath.Base(plugin) || strings.HasPrefix(plugin, ".") {
 		return hostbridge.Manifest{}, false
 	}
-	manifest, err := hostbridge.LoadManifest(filepath.Join(s.hostViewProfile(), "plugins", plugin))
+	manifest, err := hostbridge.LoadInstalledManifest(filepath.Join(s.hostViewProfile(), "plugins", plugin))
 	off := s.hostViewPluginsOff()
 	if err != nil || manifest.Name != plugin || !manifest.Supported() || manifest.Unavailable(version.Version, true) != "" || slices.Contains(off, plugin) {
 		return hostbridge.Manifest{}, false
@@ -165,24 +165,7 @@ func (s *Server) servePluginView(w http.ResponseWriter, r *http.Request) {
 	if rest == "" {
 		name = view.Entry
 	}
-	// Every step a real folder and the last a plain file: a link, a junction
-	// or anything else on the way could lead out of the plugin.
-	file := root
-	steps := strings.Split(name, "/")
-	if info, err := os.Lstat(root); err != nil || info.Mode().Type() != os.ModeDir {
-		http.NotFound(w, r)
-		return
-	}
-	for index, part := range steps {
-		file = filepath.Join(file, part)
-		info, err := os.Lstat(file)
-		last := index == len(steps)-1
-		if err != nil || (!last && info.Mode().Type() != os.ModeDir) || (last && (!info.Mode().IsRegular() || info.Size() > hostViewFileLimit)) {
-			http.NotFound(w, r)
-			return
-		}
-	}
-	data, err := os.ReadFile(file)
+	data, err := hostbridge.ReadPluginAsset(root, manifest, name, hostViewFileLimit)
 	if err != nil {
 		http.NotFound(w, r)
 		return

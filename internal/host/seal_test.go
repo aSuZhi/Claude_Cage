@@ -5,7 +5,10 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -168,5 +171,70 @@ func TestMigrationUsesCrossProcessLock(t *testing.T) {
 	b, err := Open(purpose, wire)
 	if err != nil || string(b) != legacy {
 		t.Fatal("inconsistent published record", err)
+	}
+}
+
+// Every process edits the same captured wire version. Exactly one can publish.
+func TestSecretFileConcurrentCAS(t *testing.T) {
+	file := func(path string) SecretFile {
+		return SecretFile{Path: path, Purpose: "test.cas", Limit: 128, Validate: func([]byte) error { return nil }}
+	}
+	if path := os.Getenv("CAGE_CAS_TEST_RECORD"); path != "" {
+		raw, err := hex.DecodeString(os.Getenv("CAGE_CAS_TEST_DIGEST"))
+		if err != nil || len(raw) != 32 {
+			t.Fatal("invalid fixture digest")
+		}
+		_, err = file(path).SaveIfCurrent([]byte(fmt.Sprintf("writer-%d", os.Getpid())), [32]byte(raw))
+		if errors.Is(err, ErrStoreChanged) {
+			fmt.Print("CAS_CONFLICT")
+			return
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Print("CAS_PUBLISHED")
+		return
+	}
+	f := file(filepath.Join(t.TempDir(), "state"))
+	first, err := f.SaveIfCurrent([]byte("initial"), [32]byte{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := f.ReadEnvelope()
+	if err != nil || first != sha256.Sum256(wire) {
+		t.Fatal("wrong initial envelope digest", err)
+	}
+	type writer struct {
+		cmd    *exec.Cmd
+		output *bytes.Buffer
+	}
+	var writers []writer
+	for range 4 {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestSecretFileConcurrentCAS$")
+		cmd.Env = append(os.Environ(), "CAGE_CAS_TEST_RECORD="+f.Path, "CAGE_CAS_TEST_DIGEST="+hex.EncodeToString(first[:]))
+		output := new(bytes.Buffer)
+		cmd.Stdout, cmd.Stderr = output, output
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		writers = append(writers, writer{cmd, output})
+	}
+	var won, lost int
+	for _, w := range writers {
+		if err := w.cmd.Wait(); err != nil {
+			t.Fatal(err, w.output.String())
+		}
+		won += bytes.Count(w.output.Bytes(), []byte("CAS_PUBLISHED"))
+		lost += bytes.Count(w.output.Bytes(), []byte("CAS_CONFLICT"))
+	}
+	if won != 1 || lost != 3 {
+		t.Fatalf("published %d, conflicted %d", won, lost)
+	}
+	if _, err := f.SaveIfCurrent(nil, first); !errors.Is(err, ErrStoreChanged) {
+		t.Fatal("stale delete", err)
+	}
+	b, err := f.Read()
+	if err != nil || !bytes.HasPrefix(b, []byte("writer-")) {
+		t.Fatal("winner lost", err)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +23,13 @@ import (
 )
 
 const ConfigEnv = "CLAUDE_CAGE_CONFIG"
+
+func DefaultProfile(home string) string {
+	if runtime.GOOS == "windows" {
+		return filepath.Join(home, ".claude-cage-hardened")
+	}
+	return filepath.Join(home, ".claude-cage")
+}
 
 type Config struct {
 	GuestProfile    *guestprofile.Profile `json:"-"`

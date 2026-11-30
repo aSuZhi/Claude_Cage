@@ -469,7 +469,7 @@ func (d *desktopLocal) localSession(life, bootstrap context.Context, c *controll
 	manifest := remotehost.PublicManifest{APIProtocol: m.APIProtocol, InstanceID: m.InstanceID, Version: m.Version, Platform: m.Platform, Runtime: m.Runtime, Capabilities: m.Capabilities}
 	c.client.Jar.SetCookies(u, []*http.Cookie{{
 		Name:  cookieName + "_" + u.Port() + "-desktop",
-		Value: trustedViewProof(c.record.Token), Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode,
+		Value: nativeSettingsProof(c.record.Token, c.origin, "desktop"), Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode,
 	}})
 	return remotehost.LocalSession(life, c.origin, manifest, c.client.Jar)
 }

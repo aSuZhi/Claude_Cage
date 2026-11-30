@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -87,9 +86,12 @@ func TestOfflinePluginArchiveRejectsUnexpectedMembers(t *testing.T) {
 }
 
 func TestPluginIcons(t *testing.T) {
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "icon-fixture")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	write := func(icon string) {
-		manifest := strings.Replace(marketManifest, `"permissions"`, `"icon":"`+icon+`","permissions"`, 1)
+		manifest := `{"name":"icon-fixture","version":"1","description":"Guest fixture","kind":"guest","icon":"` + icon + `","engines":{"cage":">=0.1.0"},"permissions":[],"contributes":{"mcpServers":[{"id":"main","command":["test"]}]}}`
 		if err := os.WriteFile(filepath.Join(dir, ManifestFile), []byte(manifest), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -134,4 +136,34 @@ func TestLoadI18nReadsPlainFileOnly(t *testing.T) {
 			t.Fatalf("symlinked i18n.json must be ignored, got %+v", linked)
 		}
 	}
+}
+
+func TestPluginAssetHandleRejectsLargeAndLinkedFiles(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "asset")
+	if err := os.WriteFile(file, []byte("contents"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readRootFile(dir, "asset", 1); err == nil {
+		t.Fatal("oversize asset")
+	}
+	got, err := readRootFile(dir, "asset", 8)
+	if err != nil || string(got) != "contents" {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(dir, filepath.Join(dir, "sub")); err == nil {
+		if _, err := readRootFile(dir, "sub/asset", 8); err == nil {
+			t.Fatal("linked component")
+		}
+	}
+}
+
+func TestHostMetadataAndIconRequireEmbeddedPlugin(t *testing.T) {
+	root:=t.TempDir()
+	if _,err:=InstallDefaultPlugin("use-cage",root);err!=nil{t.Fatal(err)}
+	dir:=filepath.Join(root,"use-cage")
+	if icon,_,err:=ReadIcon(dir);err!=nil||len(icon)==0{t.Fatal("embedded icon unavailable",err)}
+	if err:=os.WriteFile(filepath.Join(dir,"icon.svg"),[]byte("different installed bytes"),0600);err!=nil{t.Fatal(err)}
+	if _,err:=LoadInstalledManifest(dir); !errors.Is(err,ErrHostPluginDisabled){t.Fatal("altered host metadata accepted",err)}
+	if _,_,err:=ReadIcon(dir);!errors.Is(err,ErrHostPluginDisabled){t.Fatal("altered host icon accepted",err)}
 }

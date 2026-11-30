@@ -25,6 +25,9 @@ export function installRemoteInput(
     copyRequested = false,
     copyContext = "",
     copyRevision,
+    copyTarget = "",
+    copyExpires = 0,
+    offerOnly = false,
     copyTimer,
     pending = 0,
     composing = false,
@@ -72,14 +75,21 @@ export function installRemoteInput(
   };
   const cancelCopy = () => {
     copyContext = "";
+    offerOnly = false;
+    copyExpires = 0;
     copyRevision = undefined;
     copyRequested = false;
     clearTimeout(copyTimer);
   };
-  const prepareCopy = () => {
+  const setCopyTarget = (explicit) => {
+    cancelCopy();
     if (!isActive() || disposed) return;
+    copyRequested = explicit;
+    offerOnly = !explicit;
+    copyTarget = getTargetId();
+    copyExpires = Date.now() + 3000;
     copyContext = crypto.randomUUID().replaceAll("-", "");
-    copyRevision = nativeAvailable() ? native("clipboardRevision").catch(() => undefined) : Promise.resolve(undefined);
+    if (explicit) copyRevision = nativeAvailable() ? native("clipboardRevision").catch(() => undefined) : Promise.resolve(undefined);
     const context = copyContext;
     void setCopyContext?.(context, () => !disposed && isActive() && context === copyContext).catch(() => {
       if (copyContext === context) cancelCopy();
@@ -218,7 +228,7 @@ export function installRemoteInput(
         target.blur();
       }
       position(event.clientX, event.clientY);
-      if (event.isTrusted && event.button === 0) prepareCopy();
+      if (event.isTrusted && event.button === 0) setCopyTarget(false);
     },
     true,
   );
@@ -455,11 +465,19 @@ export function installRemoteInput(
     flushText();
     shortcutKeys(key, shift).forEach(value => transport.sendKey(...value));
   };
-  const receiveCopy = async ({ id, text, clipboard, context, document: sourceDocument, error }) => {
-    const valid = () => !disposed && Boolean(copyContext) && context === copyContext && id === getTargetId() && focused() &&
+  const receiveCopy = async ({ id, text, clipboard, context, document: sourceDocument, offer, error }) => {
+    const valid = () => !disposed && Boolean(copyContext) && context === copyContext && id === copyTarget && id === getTargetId() && Date.now() <= copyExpires && focused() &&
       document.visibilityState !== "hidden" && (nativeOwned || document.hasFocus());
     if (!valid()) return;
-    if (error) { copyRequested = false; clearTimeout(copyTimer); say("复制未完成，请重新选择内容后重试。"); return; }
+    if (offerOnly && offer === true && typeof text === "string" && text.length <= 65536) {
+      cancelCopy();
+      onFallback(text, "网页已复制，请在这里确认复制到本机。");
+      return;
+    }
+    if (!copyRequested) return;
+    copyRequested = false;
+    clearTimeout(copyTimer);
+    if (error) { cancelCopy(); say("复制未完成，请重新选择内容后重试。"); return; }
     const revision = copyRevision;
     let content = { text };
     try {
@@ -475,8 +493,6 @@ export function installRemoteInput(
         if (new TextEncoder().encode(content.text).length > 2 * 1024 * 1024) return;
         lastText = content.text;
       } else if (typeof content.png !== "string" || content.png.length > 28 * 1024 * 1024) return;
-      copyRequested = false;
-      clearTimeout(copyTimer);
       if (nativeAvailable()) {
         if (typeof expected !== "number") throw new Error("无法确认本机剪贴板版本，请重新复制。");
         const result = await native("clipboardCopyContent", { ...content, revision: expected });
@@ -506,10 +522,9 @@ export function installRemoteInput(
   const copy = (key = "c") => {
     if (disposed || !isActive()) return;
     flushText();
-    copyRequested = true;
     say("正在复制所选文本…");
     clearTimeout(copyTimer);
-    prepareCopy();
+    setCopyTarget(true);
     if (copyText) {
       const context = copyContext, id = getTargetId();
       const valid = () => !disposed && isActive() && context === copyContext && id === getTargetId() &&
@@ -525,7 +540,7 @@ export function installRemoteInput(
         const after = await caretRect?.();
         if (before?.available && (!after?.available || before.context !== after.context)) throw new Error("复制位置已变化，请重新选择文本。");
         if (valid()) await receiveCopy({ ...content, id, context });
-      }).catch(error => { if (valid()) say(error.message || "未收到新的选中文本，请重新选择后复制。"); });
+      }).catch(error => { if (valid()) { cancelCopy(); say(error.message || "未收到新的选中文本，请重新选择后复制。"); } });
     }
     chord(key);
     waitForCopy();
@@ -601,8 +616,8 @@ export function installRemoteInput(
     physical.clear();
     handled.clear();
   };
-  on(window, "cage-input-interrupted", () => { focusHandoff = null; });
-  on(window, "cage-window-deactivated", () => { focusHandoff = null; });
+  on(window, "cage-input-interrupted", () => { focusHandoff = null; cancelCopy(); });
+  on(window, "cage-window-deactivated", () => { focusHandoff = null; cancelCopy(); });
   on(window, "blur", () => {
     // Moving between the native editor and WebView2 also raises DOM blur.
     if (!window.chrome?.webview) focusHandoff = null;
@@ -617,8 +632,7 @@ export function installRemoteInput(
           [...(event.key || "")].length !== 1 || event.key.codePointAt(0) <= 127)) flushText();
       if (!focused()) return;
       acted();
-      if ((event.isTrusted || event.cageNativeInput) && (!copyContext || ["Enter", " ", "Tab"].includes(event.key) ||
-          event.ctrlKey || event.metaKey || event.altKey)) prepareCopy();
+      if (copyContext && !["Control", "Meta", "Shift"].includes(event.key)) cancelCopy();
       if (
         composing ||
         event.isComposing ||
@@ -692,7 +706,7 @@ export function installRemoteInput(
           }
         } else {
           event.preventDefault();
-          copy(key);
+          if (event.isTrusted || event.cageNativeInput) copy(key);
         }
         return;
       }

@@ -97,7 +97,7 @@ func TestPrivateControllerNativeAndExternalSessions(t *testing.T) {
 		t.Fatal("private followup", code, e)
 	}
 	result, e := controller.nativeSession(DesktopResult{Status: "ready", Controller: s.identity})
-	if e != nil || result.URL != s.origin+"/" || result.Session != s.session || result.DesktopProof != trustedViewProof(s.token) {
+	if e != nil || result.URL != s.origin+"/" || result.Session != s.session || result.DesktopProof != nativeSettingsProof(s.token, s.origin, "desktop") {
 		t.Fatal("native launch", e)
 	}
 	remote := s.tickets.issueFor(ticketRemoteDesktop, loopback.Remote)

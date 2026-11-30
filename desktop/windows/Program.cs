@@ -19,7 +19,7 @@ internal static class Program
             try
             {
                 var profileKey = InstanceKey();
-                using var cliMutex = new Mutex(true, @"Local\Cage-" + profileKey, out bool ownsDesktop);
+                using var cliMutex = new Mutex(true, @"Local\CageHardened-" + profileKey, out bool ownsDesktop);
                 return CliUpdatePipe.Start(profileKey, ownsDesktop).GetAwaiter().GetResult();
             }
             catch (Exception error) { return CliUpdate.Failure(Console.OpenStandardOutput(), error.Message).GetAwaiter().GetResult(); }
@@ -51,13 +51,13 @@ internal static class Program
             return 1;
         }
         var key = InstanceKey();
-        using var mutex = new Mutex(true, @"Local\Cage-" + key, out var owner);
+        using var mutex = new Mutex(true, @"Local\CageHardened-" + key, out var owner);
         if (!owner)
         {
             if (SmokeOutput != null) return 3;
             try
             {
-                using var client = new NamedPipeClientStream(".", "Cage-" + key, PipeDirection.Out, PipeOptions.CurrentUserOnly);
+                using var client = new NamedPipeClientStream(".", "CageHardened-" + key, PipeDirection.Out, PipeOptions.CurrentUserOnly);
                 client.Connect(3000); client.WriteByte(1);
             }
             // CurrentUserOnly rejects a pipe whose owner is the other elevation's
@@ -77,7 +77,7 @@ internal static class Program
             {
                 try
                 {
-                    await using var pipe = new NamedPipeServerStream("Cage-" + key, PipeDirection.In, 1,
+                    await using var pipe = new NamedPipeServerStream("CageHardened-" + key, PipeDirection.In, 1,
                         PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
                     await pipe.WaitForConnectionAsync(cancellation.Token);
                     var data = new byte[1];

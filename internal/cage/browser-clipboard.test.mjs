@@ -63,6 +63,7 @@ test("copies require both a private source and trusted input from a live isolate
   f.copied();
   await settle();
   assert.equal(f.copies.length, 1);
+  await f.observer.setContext("tab", "context-a");
   f.gesture(f.state.token, 5);
   f.copied();
   await settle();

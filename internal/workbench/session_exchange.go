@@ -26,9 +26,9 @@ func (s *Server) exchangeSession(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{Name: s.cookieName(), Value: s.session, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
 	switch scope {
 	case ticketRemoteDesktop:
-		http.SetCookie(w, &http.Cookie{Name: s.cookieName() + "-remote-desktop", Value: remoteDesktopProof(s.token), Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
+		http.SetCookie(w, &http.Cookie{Name: s.cookieName() + "-remote-desktop", Value: nativeSettingsProof(s.token, s.origin, "remote-desktop"), Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
 	case ticketTrustedView:
-		http.SetCookie(w, &http.Cookie{Name: s.cookieName() + "-desktop", Value: trustedViewProof(s.token), Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
+		http.SetCookie(w, &http.Cookie{Name: s.cookieName() + "-desktop", Value: nativeSettingsProof(s.token, s.origin, "desktop"), Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
 	}
 	jsonReply(w, map[string]bool{"ok": true})
 }

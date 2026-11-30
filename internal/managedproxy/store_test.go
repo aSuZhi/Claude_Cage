@@ -3,6 +3,7 @@ package managedproxy
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -419,5 +420,50 @@ func TestRuntimeIPv6FollowsSelectedRouteOnly(t *testing.T) {
 	s.Selected, s.Chain = ids["v4"], []string{ids["v4"]}
 	if topIPv6(t, s) {
 		t.Fatal("explicit chain without IPv6 literals must keep ipv6 off")
+	}
+}
+
+func TestStoreConditionalSavesAndRollback(t *testing.T) {
+	profile := t.TempDir()
+	a, err := Load(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := Load(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = a.Save(profile); err != nil {
+		t.Fatal(err)
+	}
+	if err = b.Save(profile); !errors.Is(err, host.ErrStoreChanged) {
+		t.Fatal("stale create", err)
+	}
+	b, err = Load(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := a
+	a.Sources = append(a.Sources, Source{ID: "retained"})
+	if err = a.Save(profile); err != nil {
+		t.Fatal(err)
+	}
+	if err = b.Save(profile); !errors.Is(err, host.ErrStoreChanged) {
+		t.Fatal("unselected edit lost", err)
+	}
+	b, err = Load(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Sources = append(b.Sources, Source{ID: "concurrent"})
+	if err = b.Save(profile); err != nil {
+		t.Fatal(err)
+	}
+	if err = a.Restore(profile, old); !errors.Is(err, host.ErrStoreChanged) {
+		t.Fatal("stale rollback", err)
+	}
+	final, err := Load(profile)
+	if err != nil || len(final.Sources) != 2 {
+		t.Fatal("lost edits", err)
 	}
 }

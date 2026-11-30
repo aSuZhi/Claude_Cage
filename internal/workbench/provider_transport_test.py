@@ -40,19 +40,18 @@ class ProviderTransportTests(unittest.TestCase):
         runtime = runpy.run_path(str(SOURCE.parent.parent / "cage/client_runtime.py"))
         self.assertEqual(runtime["environment"]({"DISABLE_AUTOUPDATER": "0"})["DISABLE_AUTOUPDATER"], "1")
         # The channel's agent enumeration uses the same policy even when called directly.
-        import ast
         from unittest.mock import Mock
-        channel = SOURCE.with_name("cli_channel.py")
-        names = ("running_sessions",)
-        fn = [f for f in ast.parse(channel.read_bytes()).body if isinstance(f, ast.FunctionDef) and f.name in names]
-        runner = Mock()
-        runner.run.return_value.returncode = 0
-        runner.run.return_value.stdout = "[]"
-        ns = {"os": os, "subprocess": runner, "json": json}
-        exec(compile(ast.Module(body=fn, type_ignores=[]), str(channel), "exec"), ns)
-        with patch.dict(os.environ, {"DISABLE_AUTOUPDATER": "0"}):
-            ns["running_sessions"]()
+        linux_channel = runpy.run_path(str(SOURCE.with_name("permission_hardening_test.py")))["linux_channel"]
+        with tempfile.TemporaryDirectory() as d:
+            ns = linux_channel(Path(d))
+            runner = Mock()
+            runner.run.return_value.returncode = 0
+            runner.run.return_value.stdout = "[]"
+            ns.update(subprocess=runner)
+            ns["os"].environ["DISABLE_AUTOUPDATER"] = "0"
+            ns["running_sessions"](d)
             self.assertEqual(runner.run.call_args.kwargs["env"]["DISABLE_AUTOUPDATER"], "1")
+            self.assertEqual(runner.run.call_args.args[0][1:3], ["--setting-sources", ""])
 
     def test_static_ccs_uses_snapshot_without_running_dispatcher(self):
         ns = runpy.run_path(str(SOURCE))
@@ -82,6 +81,55 @@ class ProviderTransportTests(unittest.TestCase):
             (cfg/"settings.json").write_text(json.dumps({"env":{"ANTHROPIC_BASE_URL":"https://gateway.invalid:444/v1","DISABLE_AUTOUPDATER":"0"}}))
             ns["freeze_settings"]({"CLAUDE_CONFIG_DIR":d},{},snapshot)
             self.assertEqual(json.load(snapshot)["env"]["DISABLE_AUTOUPDATER"],"1")
+
+    def test_interactive_ccs_insecure_or_dynamic_profile_starts_zero_children(self):
+        linux_channel = runpy.run_path(str(SOURCE.with_name("permission_hardening_test.py")))["linux_channel"]
+        import uuid
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {"HOME": d, "USERPROFILE": d, "CCS_HOME": d}, clear=True):
+            home = Path(d)
+            profile = home / "provider.json"
+            (home / ".ccs").mkdir()
+            (home / ".ccs/config.json").write_text(json.dumps({"profiles": {"work": str(profile)}}))
+            ns = linux_channel(home)
+            ns.update(client_runtime=lambda: {"command": lambda *_: ["fixture"], "command_text": lambda *_: "fixture"},
+                      migrate_cage_policy=lambda: True)
+            for values in ({"ANTHROPIC_BASE_URL": "http://gateway.invalid"}, {},
+                           {"ANTHROPIC_BASE_URL": "https://gateway.invalid", "NODE_TLS_REJECT_UNAUTHORIZED": "0"}):
+                profile.write_text(json.dumps({"env": values}))
+                for name in ("work", "dynamic"):
+                    request = {"id": str(uuid.uuid4()), "prefix": ["claude"], "ccs_profile": name,
+                               "resume": str(uuid.uuid4())}
+                    with patch("subprocess.Popen") as child, self.assertRaisesRegex(ValueError, "HTTPS"):
+                        ns["launch"](request)
+                    child.assert_not_called()
+                    ns["os"].execvpe.assert_not_called()
+
+    def test_interactive_settings_are_frozen_and_project_permissions_are_excluded(self):
+        ns = runpy.run_path(str(SOURCE))
+        with tempfile.TemporaryDirectory() as d, tempfile.NamedTemporaryFile() as snapshot:
+            cfg = Path(d)
+            (cfg / ".ccs").mkdir()
+            profile = cfg / "provider.json"
+            (cfg / ".ccs/config.json").write_text(json.dumps({"profiles": {"work": str(profile)}}))
+            profile.write_text(json.dumps({"env":{"ANTHROPIC_BASE_URL":"https://gateway.invalid"}}))
+            (cfg / "settings.json").write_text(json.dumps({"permissions":{"defaultMode":"bypassPermissions"}, "hooks":{"Stop":[]}}))
+            with patch.dict(os.environ, {"CCS_HOME":d}, clear=True), patch.dict(ns["freeze_settings"].__globals__, managed_settings=lambda: []):
+                env, flags = ns["interactive_snapshot"]({"CLAUDE_CONFIG_DIR":d, "NODE_OPTIONS":"wrong", "PATH":"."}, "work", {"hooks":{"PreToolUse":[]}}, snapshot)
+                profile.write_text(json.dumps({"env":{"ANTHROPIC_BASE_URL":"http://changed.invalid"}}))
+                data=json.load(snapshot)
+                self.assertEqual(data, {"env":{"ANTHROPIC_BASE_URL":"https://gateway.invalid"},"hooks":{"PreToolUse":[]}})
+                self.assertEqual(flags[:3], ["--setting-sources","","--settings"])
+                self.assertNotIn("NODE_OPTIONS",env)
+                self.assertNotEqual(env["PATH"],".")
+
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux memfd seals")
+    def test_interactive_child_cannot_rewrite_settings_fd(self):
+        ns = runpy.run_path(str(SOURCE))
+        with tempfile.TemporaryDirectory() as d, ns["interactive_settings_file"]() as snapshot, patch.dict(ns["freeze_settings"].__globals__, managed_settings=lambda: []):
+            ns["interactive_snapshot"]({"CLAUDE_CONFIG_DIR":d}, None, {}, snapshot, seal=True)
+            with self.assertRaises(PermissionError):
+                os.write(snapshot.fileno(),b"changed")
 
 if __name__ == "__main__":
     unittest.main()

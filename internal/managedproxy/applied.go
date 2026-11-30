@@ -88,6 +88,7 @@ func (r *StoreReader) Load(profile string) (Store, error) {
 	defer clear(plain)
 	s, err := parseStore(plain, false)
 	if err == nil {
+		s.wireDigest = digest
 		r.path, r.digest, r.value = record.Path, digest, s
 	}
 	return s, err

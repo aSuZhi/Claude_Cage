@@ -23,6 +23,7 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
     private var nativeInput: CageNativeInput!
     private var accountDeviceBusy = false
     private var expectedPort = 0
+    private let agentWindowID = UUID().uuidString.lowercased()
     private var allowQuit = false
     private var bootstrapGeneration = 0
     private var lastWebProcessTermination: Date?
@@ -488,6 +489,11 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         DispatchQueue.global(qos: .userInitiated).async {
             let process = Process(); process.executableURL = executable
             process.arguments = arguments
+            if arguments.first == "register-agent-window" {
+                var env = ProcessInfo.processInfo.environment
+                env["CAGE_DESKTOP_OWNER_PID"] = String(ProcessInfo.processInfo.processIdentifier)
+                process.environment = env
+            }
             let output = Pipe(); process.standardOutput = output; process.standardError = FileHandle.nullDevice
             do {
                 if let reader = clipboardReader {
@@ -844,6 +850,8 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
             } else {
                 replyHandler(false, nil)
             }
+        case "registerAgentWindow":
+            fileCommand(["register-agent-window", "http://localhost:\(expectedPort)", agentWindowID], seconds: 10, reply: replyHandler)
         case "refreshSession":
             requestEntry(options: controllerNeedsUpdate ? ["--existing"] : []) { result in
                 switch result {

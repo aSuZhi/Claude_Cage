@@ -39,10 +39,11 @@ var reviewedDesktopApps = map[string]desktopAppReview{
 }
 
 type desktopAppInstallPlan struct {
-	script           string
-	httpsHosts       []string
-	allowedAPTAppID  string
-	unreviewedPlugin string
+	script                        string
+	httpsHosts                    []string
+	allowedAPTAppID               string
+	aptRepository, aptFingerprint string
+	unreviewedPlugin              string
 }
 
 func prepareDesktopAppInstall(t desktopAppTarget, review desktopAppReview) (desktopAppInstallPlan, error) {
@@ -77,6 +78,7 @@ func prepareDesktopAppInstall(t desktopAppTarget, review desktopAppReview) (desk
 	}
 	if t.app.Source.Type == hostbridge.SourceApt {
 		plan.allowedAPTAppID = t.id
+		plan.aptRepository, plan.aptFingerprint = t.app.Source.Repository, t.app.Source.Fingerprint
 	}
 	script, err := desktopAppInstallScript(t)
 	if err != nil {

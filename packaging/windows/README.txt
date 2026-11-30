@@ -3,8 +3,8 @@ Cage for Windows 10 and Windows 11 (x64)
 Install Cage for the current Windows user. On the Shortcuts page, choose a
 desktop shortcut and Start menu entries. Both are selected on a fresh install.
 Upgrades remember the selection. Open Cage from either selected location.
-For a first installation, the default is D:\Cage when D: is a local fixed
-drive, or %LOCALAPPDATA%\Programs\Cage otherwise. Upgrades keep the existing
+For a first installation, the default is D:\CageHardened when D: is a local fixed
+drive, or %LOCALAPPDATA%\Programs\CageHardened otherwise. Upgrades keep the existing
 installation folder. You can choose another location in the installer.
 No Go, Node.js, .NET SDK, QEMU, OpenSSH or Clash installation is required.
 The installer includes the Microsoft WebView2 offline runtime installer.
@@ -48,7 +48,7 @@ before attempting another installation.
 
 Uninstall using Windows Settings > Apps > Installed apps (Windows 11) or
 Apps & features (Windows 10). Uninstall removes application files and shortcuts.
-It preserves user data in %USERPROFILE%\.claude-cage and all shared projects.
+It preserves user data in %USERPROFILE%\.claude-cage-hardened and all shared projects.
 If personal files remain inside the installation folder, the folder remains
 available for a later installation.
 Microsoft WebView2 is a shared runtime and is not removed by Cage uninstall.

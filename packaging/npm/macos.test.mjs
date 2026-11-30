@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { findInstallation, installRelease, upgradeExisting } from './macos.mjs';
 
-test('a pre-CLI installation is protected before its executable runs', async () => {
-  await assert.rejects(upgradeExisting('/missing/old-installation/cage', '0.2.1', '0.2.2'), /About Cage/);
+import { installRelease as installWindows } from './windows.mjs';
+import { installRelease as installLinux } from './linux.mjs';
+
+test('platform installer and upgrade exports reject before consulting the OS or artifacts', async () => {
+  for (const operation of [installWindows, installLinux, installRelease, upgradeExisting]) {
+    await assert.rejects(operation(), /已关闭宿主安装及更新/);
+  }
 });
 
 test('an unverified local app cannot trigger a parallel installation', { skip: process.platform !== 'darwin' }, async t => {
@@ -24,19 +28,4 @@ test('an unverified local app cannot trigger a parallel installation', { skip: p
     process.env.PATH = before.path;
     await rm(home, { recursive: true, force: true });
   }
-});
-
-test('rejects altered disk image before launching a system installer', { skip: process.platform !== 'darwin' }, async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'cage-npm-mac-test-'));
-  try {
-    const arch = process.arch === 'arm64' ? 'arm64' : 'amd64';
-    const asset = `Cage-0.2.2-macos-${arch}.dmg`;
-    const plan = { release: 'v0.2.2', asset, platform: 'darwin-' + arch, size: 3, path: join(dir, asset),
-      url: 'https://github.com/Lee-xeo/Claude-Cage/releases/download/v0.2.2/' + asset,
-      sha256: createHash('sha256').update('old').digest('hex') };
-    await writeFile(plan.path, 'new');
-    await assert.rejects(installRelease(plan, null), /SHA-256/);
-    await assert.rejects(installRelease({ ...plan, unsigned: true }, null), /Invalid official/);
-    await assert.rejects(installRelease(plan, '/existing/cage'), /existing installation/);
-  } finally { await rm(dir, { recursive: true, force: true }); }
 });

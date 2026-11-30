@@ -414,17 +414,10 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 			return nil, err
 		}
 	}
-	launchCommand := command
 	if input.Kind == "claude" && !sharedCLILauncher(command) {
-		directories, err := s.projectAdditionalDirectories(workspace)
-		if err != nil {
-			return nil, err
-		}
-		for _, directory := range directories {
-			launchCommand += " --add-dir " + shellescape.Quote(directory)
-		}
+		return nil, errors.New("无法静态核验此终端命令的提供商，请选择 claude 或静态 ccs 配置，或从人工 CLI 显式启动")
 	}
-	script := terminalScript(guestPath(workspace), input.Kind, launchCommand)
+	script := terminalScript(guestPath(workspace), input.Kind, command)
 	var selection claudeSelection
 	var finished func()
 	if managed {
@@ -468,7 +461,7 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 			if !login && selection.Subject == "" {
 				return nil, errors.New("Claude 账号状态已变化，请重试")
 			}
-			script = managedClaudeTerminalScript(guestPath(workspace), launchCommand, selection.GuestID, selection.Subject, login)
+			script = managedClaudeTerminalScript(guestPath(workspace), command, selection.GuestID, selection.Subject, login)
 			if login {
 				if input.loginDraft == nil {
 					finished = func() {

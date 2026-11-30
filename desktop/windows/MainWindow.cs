@@ -426,6 +426,7 @@ internal sealed class MainWindow : Form
     }
 
     // The pipe values are consumed by the native cookie store, never by page JavaScript.
+    private readonly string agentWindowId = Guid.NewGuid().ToString("D");
     private readonly SemaphoreSlim sessionInstall = new(1, 1);
     private async Task<Uri> InstallSession(JsonElement data, bool renewal = false)
     {
@@ -757,6 +758,15 @@ internal sealed class MainWindow : Form
                 case "openNotificationSettings":
                     System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ms-settings:notifications") { UseShellExecute = true });
                     result = true; break;
+                case "registerAgentWindow":
+                {
+                    var origin = $"http://localhost:{expectedPort}";
+                    var registration = await Backend.Json(["register-agent-window", origin, agentWindowId], lifetime.Token);
+                    if (registration.Exit != 0 || registration.Data.Text("origin") != origin || origin != $"http://localhost:{expectedPort}")
+                        throw new IOException("原生窗口注册失败");
+                    result = registration.Data;
+                    break;
+                }
                 case "refreshSession":
                     if (updater.Installing) throw new IOException("正在安装更新，Cage 将自动重新启动");
                     var (exit, data) = await Backend.Json(controllerNeedsUpdate ? ["desktop", "--json", "--existing"] : ["desktop", "--json"], lifetime.Token);

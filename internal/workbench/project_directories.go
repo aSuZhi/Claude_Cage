@@ -34,8 +34,16 @@ func (s *Server) projectDirectories(w http.ResponseWriter, r *http.Request) {
 		home, err = os.UserHomeDir()
 		if err == nil {
 			var other []string
-			other, err = privateProjectDirectories(filepath.Join(home, ".claude-cage"))
-			reserved = append(reserved, other...)
+			for _, defaultProfile := range defaultProfileDirectories(home) {
+				if paths.Equal(defaultProfile, s.profile) {
+					continue
+				}
+				other, err = privateProjectDirectories(defaultProfile)
+				if err != nil {
+					break
+				}
+				reserved = append(reserved, other...)
+			}
 		}
 	}
 	if err != nil {

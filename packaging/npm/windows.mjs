@@ -53,51 +53,6 @@ export async function findInstallation() {
   return cli;
 }
 
-// Hold the exact download open against writes and renames until NSIS exits.
-// Authenticode verifies the certificate chain. Match the official organization
-// and country used by the native updater, including after certificate renewal.
-const install = String.raw`
-$file = $env:CAGE_NPM_INSTALLER
-$handle = [IO.File]::Open($file, 'Open', 'Read', 'Read')
-try {
-  $sha = [Security.Cryptography.SHA256]::Create()
-  try { $hash = [BitConverter]::ToString($sha.ComputeHash($handle)).Replace('-', '') } finally { $sha.Dispose() }
-  if ($hash -ne $env:CAGE_NPM_DIGEST) { throw 'The installer SHA-256 changed after download.' }
-  $signature = Get-AuthenticodeSignature -LiteralPath $file
-  if ($signature.Status -ne 'Valid' -or !$signature.SignerCertificate) { throw 'Windows could not verify the Authenticode signature of the Cage installer.' }
-  $parts = $signature.SignerCertificate.SubjectName.Decode('UseNewLines') -split '[\r\n]+' | ForEach-Object { $_.Trim() }
-  $org = @($parts | Where-Object { $_ -match '^O=' })
-  $country = @($parts | Where-Object { $_ -match '^C=' })
-  if ($org.Count -ne 1 -or $country.Count -ne 1 -or $org[0] -cne 'O=LI SHI HAO' -or $country[0] -cne 'C=CN') { throw 'The installer is not signed by the official Cage publisher.' }
-  $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($file)
-  if ($info.ProductName -cne 'Cage' -or $info.ProductVersion -cne $env:CAGE_NPM_VERSION) { throw 'The signed installer has a different product name or version.' }
-  $start = [Diagnostics.ProcessStartInfo]::new($file, '/S')
-  $start.UseShellExecute = $false
-  $start.WorkingDirectory = [IO.Path]::GetDirectoryName($file)
-  foreach ($name in @('CAGE_NPM_INSTALLER','CAGE_NPM_DIGEST','CAGE_NPM_VERSION')) { $start.EnvironmentVariables.Remove($name) }
-  $installer = [Diagnostics.Process]::Start($start)
-  try {
-    $installer.WaitForExit()
-    if ($installer.ExitCode -ne 0) { throw ('Cage setup exited with code ' + $installer.ExitCode + '. Save your work, stop the environment and quit Cage before retrying.') }
-  } finally { $installer.Dispose() }
-} finally { $handle.Dispose() }
-`;
-
-export async function installRelease(plan, currentCLI) {
-  const version = plan.release.replace(/^v/, '');
-  if (plan.platform !== 'win32-amd64' || !/^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(version) ||
-      plan.asset !== `Cage-${version}-windows-amd64-setup.exe` || !path.isAbsolute(plan.path) ||
-      path.basename(plan.path) !== plan.asset || !/^[a-f0-9]{64}$/i.test(plan.sha256)) {
-    throw new Error('This release has no official signed Cage installer for Windows x64.');
-  }
-  // The per-user installer uses the original registered path for an upgrade,
-  // preserves user data, and checks that any existing installation can be replaced.
-  if ((await findInstallation()) !== currentCLI) throw new Error('The registered Cage installation changed. Retry the command.');
-  process.stderr.write(`Installing the official Cage ${version} package for this Windows user…\n`);
-  await powershell(install, { CAGE_NPM_INSTALLER: plan.path, CAGE_NPM_DIGEST: plan.sha256, CAGE_NPM_VERSION: version });
-  const installed = await findInstallation();
-  if (!installed || (currentCLI && installed.toLowerCase() !== currentCLI.toLowerCase())) {
-    throw new Error('Setup finished without registering Cage in the expected location.');
-  }
-  return installed;
+export async function installRelease() {
+  throw new Error('此构建已关闭宿主安装及更新');
 }

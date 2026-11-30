@@ -16,12 +16,8 @@ function consumerForTest(dependencies) {
   return createAgentNativeConsumer({
     ...dependencies,
     getOrigin: () => "http://localhost:17777",
-    native: async (action, extra) => action === "refreshSession" ? { url: "http://localhost:17777/#fresh-native-ticket" } : dependencies.native(action, extra),
+    native: async (action, extra) => action === "registerAgentWindow" ? { origin: "http://localhost:17777", window_proof: "private-window-proof" } : dependencies.native(action, extra),
     api: async (path, body, method, headers) => {
-      if (path === "/agent/native/window") {
-        assert.deepEqual(body, { ticket: "fresh-native-ticket" });
-        return { window_proof: "private-window-proof" };
-      }
       assert.equal(headers?.["X-Cage-Agent-Window"], "private-window-proof");
       return dependencies.api(path, body, method, headers);
     },
@@ -80,21 +76,20 @@ test("a late native result is rejected and a request for an old generation never
   const dependencies = { storage: storage(), getContext: () => current, native: () => { calls++; return new Promise(resolve => { release = resolve; }); } };
   await assert.rejects(executeAgentNative({ connection_id: "old", request: { action: "chooseFolder" } }, dependencies), { code: "connection_changed" });
   assert.equal(calls, 0);
-  const pending = executeAgentNative({ connection_id: context.connection_id, request: { action: "accountDevice", operation: "unlock", kind: "biometric", connection_id: "malicious-override" } }, dependencies);
+  const pending = executeAgentNative({ connection_id: context.connection_id, request: { action: "accountDevice", operation: "status", connection_id: "malicious-override" } }, dependencies);
   current = { ...context, connection_id: "generation-b" };
   release({ unlocked: true });
   await assert.rejects(pending, { code: "connection_changed" });
   assert.equal(calls, 1);
 });
 
-test("native operations retain their production checks and never return the refresh ticket", async () => {
-  let received;
-  const deps = { storage: storage(), getContext: () => context, native: async (action, input) => { received = { action, input }; return { url: "http://localhost:17777/#private-ticket" }; } };
-  const result = await executeAgentNative({ connection_id: context.connection_id, request: { action: "refreshSession", connection_id: "override" } }, deps);
-  assert.deepEqual(result, { refreshed: true });
-  assert.deepEqual(received, { action: "refreshSession", input: {} });
-  deps.native = async () => { throw new Error("macOS 要求 Touch ID"); };
-  await assert.rejects(executeAgentNative({ connection_id: context.connection_id, request: { action: "accountDevice", operation: "unlock" } }, deps), /Touch ID/);
+test("queue denies clipboard, window registration and credential operations before calling native", async () => {
+  let calls = 0;
+  const deps = { storage: storage(), getContext: () => context, native: async () => { calls++; } };
+  for (const action of ["clipboardRead", "clipboardCopyContent", "registerAgentWindow", "refreshSession", "accountDevice", "quitNow"]) {
+    await assert.rejects(executeAgentNative({ connection_id: context.connection_id, request: { action, operation: "unlock" } }, deps), /用户/);
+  }
+  assert.equal(calls, 0);
 });
 
 test("lost completion response retries the receipt without repeating a native action", async () => {
@@ -103,7 +98,7 @@ test("lost completion response retries the receipt without repeating a native ac
     ...timers, getContext: () => context, storage: storage(), reload: () => {}, nativeAvailable: () => true,
     native: async () => { actions++; return { ok: true }; },
     api: async path => {
-      if (path.includes("consumer=window")) { claims++; return claims === 1 ? { id: "request-1", connection_id: context.connection_id, request: { action: "clipboardRead" } } : {}; }
+      if (path.includes("consumer=window")) { claims++; return claims === 1 ? { id: "request-1", connection_id: context.connection_id, request: { action: "notificationStatus" } } : {}; }
       completes++; if (completes === 1) throw new Error("lost acknowledgement"); return { ok: true };
     },
   });
@@ -160,10 +155,10 @@ test("a window stopped while waiting for a claim reports non-execution", async (
 test("a native registration ticket never goes to a changed origin or starts an action", async () => {
   const timers = clock(); let requests = 0, actions = 0;
   const consumer = createAgentNativeConsumer({ ...timers, getOrigin: () => "http://localhost:17777", getContext: () => context, storage: storage(), reload: () => {}, nativeAvailable: () => true,
-    native: async action => { if (action === "refreshSession") return { url: "http://attacker.invalid/#secret-ticket" }; actions++; },
+    native: async action => { if (action === "registerAgentWindow") return { origin: "http://other.invalid", window_proof: "opaque" }; actions++; },
     api: async () => { requests++; },
   });
-  consumer.start(); await flush(); consumer.stop();
+  consumer.start(); await flush(); assert.equal(timers.scheduled.length, 0); consumer.stop();
   assert.equal(requests, 0); assert.equal(actions, 0);
 });
 
@@ -171,9 +166,8 @@ test("expired window proof registers anew and retries only the original completi
   const timers = clock(); let registrations = 0, actions = 0, claims = 0, completes = 0;
   const receipts = [];
   const consumer = createAgentNativeConsumer({ ...timers, getOrigin: () => "http://localhost:17777", getContext: () => context, storage: storage(), reload: () => {}, nativeAvailable: () => true,
-    native: async action => action === "refreshSession" ? { url: `http://localhost:17777/#ticket-${registrations + 1}` } : (actions++, { ok: true }),
+    native: async action => action === "registerAgentWindow" ? { origin: "http://localhost:17777", window_proof: `proof-${++registrations}` } : (actions++, { ok: true }),
     api: async (path, body, method, headers) => {
-      if (path === "/agent/native/window") { registrations++; assert.equal(body.ticket, `ticket-${registrations}`); return { window_proof: `proof-${registrations}` }; }
       assert.equal(headers["X-Cage-Agent-Window"], `proof-${registrations}`);
       if (path.includes("consumer=window")) { claims++; return { id: "original", connection_id: context.connection_id, request: { action: "chooseFolder" } }; }
       completes++; receipts.push(body);
@@ -195,10 +189,9 @@ test("independent desktop consumers retain distinct private window proofs", asyn
   for (let i = 0; i < 2; i++) {
     const timers = clock();
     const consumer = createAgentNativeConsumer({ ...timers, getOrigin: () => "http://localhost:17777", getContext: () => context, storage: storage(), reload: () => {}, nativeAvailable: () => true,
-      native: async () => ({ url: `http://localhost:17777/#window-${i}` }),
+      native: async action => { assert.equal(action, "registerAgentWindow"); registrations++; return { origin: "http://localhost:17777", window_proof: `window-${i}` }; },
       api: async (path, body, method, headers) => {
-        if (path === "/agent/native/window") { registrations++; return { window_proof: body.ticket + "-proof" }; }
-        proofs.add(headers["X-Cage-Agent-Window"]); return {};
+          proofs.add(headers["X-Cage-Agent-Window"]); return {};
       },
     });
     consumers.push(consumer); consumer.start();
@@ -230,6 +223,17 @@ test("consumer uses long-poll wait parameter and backs off only when server retu
   assert.equal(delays[0], 0);
   mode = "immediate";
   scheduled.shift()?.(); await flush();
-  assert.equal(delays[1], 750);
+  assert.equal(delays[1], 1000);
   consumer.stop();
+});
+
+test("a persistent authorization refusal stops after one renewal", async () => {
+  const timers = clock();
+  let registrations = 0;
+  const consumer = createAgentNativeConsumer({ ...timers, getOrigin: () => "http://localhost:17777", nativeAvailable: () => true,
+    native: async () => ({ origin: "http://localhost:17777", window_proof: String(++registrations) }),
+    api: async () => { throw Object.assign(new Error("forbidden"), { status: 403 }); } });
+  consumer.start(); await flush(); await timers.tick();
+  assert.equal(registrations, 2);
+  assert.equal(timers.scheduled.length, 0);
 });

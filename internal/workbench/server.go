@@ -570,7 +570,7 @@ func (s *Server) handler() http.Handler {
 		}
 		// Launcher-token routes are handled only by this listener, never by a
 		// selected workload. They perform their own authentication.
-		if strings.HasPrefix(r.URL.Path, "/api/desktop-local/") || r.URL.Path == "/api/desktop-owner" {
+		if strings.HasPrefix(r.URL.Path, "/api/desktop-local/") || r.URL.Path == "/api/desktop-owner" || r.URL.Path == "/api/agent/native/window" {
 			if (strings.HasPrefix(r.URL.Path, "/api/desktop-local/") && (s.desktopEntry || s.clientOnly)) || (r.URL.Path == "/api/desktop-owner" && !s.desktopEntry) {
 				http.NotFound(w, r)
 				return
@@ -861,6 +861,11 @@ func (s *Server) proposed(w http.ResponseWriter, r *http.Request) (savedProfile,
 	return v, ok
 }
 
+func protectedSettingsChanged(a, b Preferences) bool {
+	return permissionModeOrDefault(a.ClaudePermissionMode) != permissionModeOrDefault(b.ClaudePermissionMode) ||
+		claudeTerminalCommand(a) != claudeTerminalCommand(b) || a.MobileRelay != b.MobileRelay || a.LocationIPInfoFallback != b.LocationIPInfoFallback
+}
+
 func (s *Server) proposedWithOptions(w http.ResponseWriter, r *http.Request) (savedProfile, bool, bool) {
 	var input struct {
 		Settings
@@ -868,7 +873,9 @@ func (s *Server) proposedWithOptions(w http.ResponseWriter, r *http.Request) (sa
 	}
 	// Older clients omit preferences introduced after their release.
 	s.mu.Lock()
-	previousMode := permissionModeOrDefault(s.preferences.ClaudePermissionMode)
+	previous := s.preferences
+	input.ClaudeTerminalCommand = previous.ClaudeTerminalCommand
+	previousMode := permissionModeOrDefault(previous.ClaudePermissionMode)
 	input.ClaudePermissionMode = previousMode
 	previousRelay := s.preferences.MobileRelay
 	input.MobileRelay = previousRelay
@@ -893,16 +900,12 @@ func (s *Server) proposedWithOptions(w http.ResponseWriter, r *http.Request) (sa
 	if !readJSON(w, r, &input) {
 		return savedProfile{}, false, false
 	}
+	if (input.ClaudePermissionMode != previousMode || protectedSettingsChanged(input.Preferences, previous)) && !s.hasNativeSettingsGrant(r) {
+		http.Error(w, "请在原生工作台确认受保护设置", http.StatusForbidden)
+		return savedProfile{}, false, false
+	}
 	if !validClaudePermissionMode(input.ClaudePermissionMode) {
 		requestError(w, errors.New("Claude 权限模式无效"))
-		return savedProfile{}, false, false
-	}
-	if (input.ClaudePermissionMode != previousMode || input.MobileRelay != previousRelay) && (r.URL.Path != "/api/settings" || r.Header.Get("X-Cage-Untrusted-Settings") != "" || !s.hasPluginControlView(r)) {
-		http.Error(w, "请在本机工作台设置中更改 Claude 权限或中继地址", http.StatusForbidden)
-		return savedProfile{}, false, false
-	}
-	if input.LocationIPInfoFallback != previousLocationApproval && (r.Header.Get("X-Cage-Untrusted-Settings") != "" || !s.hasPluginControlView(r)) {
-		http.Error(w, "请在工作台设置中授权出口国家查询", http.StatusForbidden)
 		return savedProfile{}, false, false
 	}
 	// The tools that act on this computer have their own route, open only to
@@ -984,6 +987,15 @@ func (s *Server) probe(w http.ResponseWriter, r *http.Request) {
 	jsonReply(w, loc)
 }
 func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request) {
+	// Decode omitted fields from the current record under the same operation lock
+	// that serializes admission with other settings writers.
+	if err := s.lockCompletion(r.Context()); err != nil {
+		if _, _, ok := s.proposedWithOptions(w, r); ok {
+			http.Error(w, err.Error(), http.StatusConflict)
+		}
+		return
+	}
+	defer s.op.Unlock()
 	v, saveStaticDraft, ok := s.proposedWithOptions(w, r)
 	if !ok {
 		return
@@ -996,8 +1008,13 @@ func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request) {
 	if err == nil && old == v.Config && previous.AutoTimezone == v.Preferences.AutoTimezone && previous.AutoLanguage == v.Preferences.AutoLanguage && previous.Workspace != v.Preferences.Workspace {
 		kind = "project"
 	}
+	nativeGrant := s.hasNativeSettingsGrant(r)
 	s.launchRequest(w, r, kind, func() error {
 		s.mu.Lock()
+		if protectedSettingsChanged(v.Preferences, s.preferences) && !nativeGrant {
+			s.mu.Unlock()
+			return errors.New("设置已更改，请重新读取并在原生工作台确认受保护设置")
+		}
 		v.Preferences.BrowserHomeURL = s.preferences.BrowserHomeURL
 		s.mu.Unlock()
 		return s.applyWithOptions(v, true, saveStaticDraft)

@@ -9,33 +9,26 @@ if systemctl is-active --quiet cage-claude-desktop.service; then
 fi
 case "$(dpkg --print-architecture)" in arm64|amd64) ;; *) echo 'Unsupported desktop architecture.' >&2; exit 1;; esac
 temporary=$(mktemp -d)
-trap 'rm -rf "$temporary"' EXIT
+trap 'cage_finish_verified_apt; rm -rf "$temporary"' EXIT
 
 refresh_desktop_key() (
   set -euo pipefail
   local target=/usr/share/keyrings/claude-desktop-archive-keyring.asc
   cage_curl_download "$temporary/key.asc" --proto '=https' --proto-redir '=https' -fSL --connect-timeout 15 https://downloads.claude.ai/claude-desktop/key.asc -o "$temporary/key.asc"
-  verify_repository_key "$temporary/key.asc" 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE "$temporary/verified.asc" asc || {
-    echo 'Anthropic repository must contain exactly the approved primary key.' >&2
-    exit 1
-  }
-  local stage
-  stage=$(sudo mktemp "$target.XXXXXXXX")
-  trap 'sudo rm -f -- "$stage"' EXIT
-  sudo install -m 0644 "$temporary/verified.asc" "$stage"
-  sudo mv -fT -- "$stage" "$target"
+  cage_publish_repository_key "$target" 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE asc <"$temporary/key.asc"
 )
 
-# Repairs must replace the old keyring before APT can consult its vendor source.
-if [[ -e /etc/apt/sources.list.d/claude-desktop.list ]]; then refresh_desktop_key; fi
+cage_check_apt_sources debian
+cage_ensure_gpg
+refresh_desktop_key
+cage_check_apt_sources
 printf '正在准备安装依赖…\n'
 cage_desktop_apt update
 # Satisfy the vendor's kde-cli-tools | ... | libglib2.0-bin dependency before
 # resolving Claude, so apt does not pull in a KDE/Qt desktop toolchain.
 cage_desktop_apt install -y --no-install-recommends ca-certificates curl gnupg dbus-x11 xauth x11-utils x11-xserver-utils tigervnc-standalone-server tigervnc-tools openbox gnome-keyring gcr bubblewrap socat openssh-client libglib2.0-bin ibus ibus-gtk3 gir1.2-ibus-1.0 gir1.2-gtk-3.0 python3-gi python3-pil python3-xlib xsettingsd
-if [[ ! -e /etc/apt/sources.list.d/claude-desktop.list ]]; then refresh_desktop_key; fi
 printf '%s\n' 'deb [arch=amd64,arm64 signed-by=/usr/share/keyrings/claude-desktop-archive-keyring.asc] https://downloads.claude.ai/claude-desktop/apt/stable stable main' | sudo tee /etc/apt/sources.list.d/claude-desktop.list >/dev/null
-declare -F cage_refresh_apt_sources >/dev/null && cage_refresh_apt_sources || :
+cage_check_apt_sources
 cage_desktop_apt update
 printf '正在下载并安装 Claude Desktop…\n'
 # Cowork's nested VM packages are intentionally optional; Chat and Code share

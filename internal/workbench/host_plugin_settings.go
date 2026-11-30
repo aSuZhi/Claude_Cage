@@ -278,7 +278,7 @@ func (s *Server) savePluginSettings(name string, values map[string]*string, conf
 	if name == "" || name != filepath.Base(name) || strings.HasPrefix(name, ".") {
 		return errors.New("插件名称无效")
 	}
-	manifest, err := hostbridge.LoadManifest(filepath.Join(s.hostPluginDir(), name))
+	manifest, err := hostbridge.LoadInstalledManifest(filepath.Join(s.hostPluginDir(), name))
 	if err != nil || manifest.Name != name {
 		return errors.New("没有找到这个插件")
 	}

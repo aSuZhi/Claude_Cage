@@ -21,9 +21,26 @@ cage_curl_download() {
 # Substitute the privileged prefix and user symlink, leaving archive validation and publishing intact.
 cage_publish_claude() {
   "$py" - "$root/internal/cage/publish_claude.py" "$tmp/prefix" "$@" <<'PY'
-import runpy,sys
+import contextlib, functools, os, runpy, sys, tempfile
 from pathlib import Path
-runpy.run_path(sys.argv[1])["publish"](*sys.argv[3:],prefix=Path(sys.argv[2]))
+ns = runpy.run_path(sys.argv[1])
+prefix = Path(sys.argv[2])
+prefix.mkdir(mode=0o700, exist_ok=True)
+publish = ns["publish"]
+if os.name == "nt":
+    # Windows exercises package parsing, hash locks, repair and atomic replacement.
+    # Linux-only file flags and dir_fd confinement have separate POSIX tests.
+    os.O_NOFOLLOW = os.O_NONBLOCK = 0
+    @contextlib.contextmanager
+    def fixture_stage(directory, name):
+        directory.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=directory,delete=False) as f:
+            yield f
+        os.replace(f.name, directory / name)
+    publish.__globals__["publish_file"] = fixture_stage
+else:
+    publish.__globals__["install_directory"] = functools.partial(ns["install_directory"], anchor=prefix, owner=os.geteuid())
+publish(*sys.argv[3:],prefix=prefix)
 PY
 }
 ln() { [[ $1 == -sfnT && $2 == /usr/local/bin/claude ]]; }

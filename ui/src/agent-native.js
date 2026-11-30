@@ -1,5 +1,4 @@
-// External agents use the same native bridge as this window. No script or
-// expression is accepted: native actions retain their existing platform checks.
+// The native queue exposes a small subset of window actions.
 import { clientStorageKey } from "./client-context.mjs";
 
 export const agentClientPreferences = Object.freeze([
@@ -87,37 +86,39 @@ export async function executeAgentNative(item, { native, getContext, storage }) 
   else {
     const { action, connection_id: ignoredConnection, ...extra } = request;
     void ignoredConnection;
+    if (!(action === "chooseFolder" || action === "notificationStatus" || (action === "accountDevice" && extra.operation === "status"))) {
+      throw new Error("此操作需要用户在原生窗口中执行。");
+    }
     result = await native(action, extra);
-    // Native session tickets belong to the transport. An agent can request a
-    // refresh, but never receives the launch URL or its secret fragment.
-    if (action === "refreshSession") result = { refreshed: true };
   }
   if (getContext().connection_id !== item.connection_id) throw connectionChanged();
   return result === undefined ? null : result;
 }
 
-export function createAgentNativeConsumer({ api, native, nativeAvailable, getContext, storage, reload, getOrigin = () => globalThis.location?.origin, schedule = setTimeout, cancel = clearTimeout, interval = 750, waitSeconds = 25, now = Date.now, onError = () => {} }) {
+export function createAgentNativeConsumer({ api, native, nativeAvailable, getContext, storage, reload, getOrigin = () => globalThis.location?.origin, schedule = setTimeout, cancel = clearTimeout, interval = 1000, waitSeconds = 25, now = Date.now, onError = () => {} }) {
   let stopped = true;
   let timer;
   let running = false;
   let completion;
   let proof;
+  let renewing = false;
+  let failures = 0;
   const registerWindow = async () => {
-    const entry = await native("refreshSession");
-    let url;
-    try { url = new URL(entry?.url); } catch { throw new Error("无法验证原生窗口入口，请重新连接 Cage。"); }
-    if (url.origin !== getOrigin() || !url.hash.slice(1)) throw new Error("原生窗口入口已改变；未把验证票据发送到其他地址，请重新连接 Cage。");
-    const value = await api("/agent/native/window", { ticket: url.hash.slice(1) });
-    if (typeof value?.window_proof !== "string" || !value.window_proof) throw new Error("原生窗口认证未完成，请重新连接 Cage。");
+    const value = await native("registerAgentWindow");
+    if (value?.origin !== getOrigin() || typeof value?.window_proof !== "string" || !value.window_proof) {
+      throw new Error("原生窗口认证失败，请重新连接 Cage。");
+    }
     proof = value.window_proof;
   };
   const poll = async () => {
     if (stopped || running) return;
-    if (!nativeAvailable()) { timer = schedule(poll, interval); return; }
+    if (!nativeAvailable()) { stopped = true; return; }
     running = true;
     let nextDelay = interval;
     try {
-      if (!proof) await registerWindow();
+      if (!proof) {
+        try { await registerWindow(); } catch (error) { stopped = true; throw error; }
+      }
       if (!completion) {
         if (stopped) return;
         const started = now();
@@ -145,11 +146,17 @@ export function createAgentNativeConsumer({ api, native, nativeAvailable, getCon
         completion = undefined;
         if (pending.reload && !stopped) { stopped = true; reload(); }
       }
+      renewing = false;
+      failures = 0;
     } catch (error) {
       // Only a completion receipt is retried. An accepted native action is
       // never re-executed after a lost connection or lost response.
-      if (error?.status === 401 || error?.status === 403) proof = undefined;
-      nextDelay = interval;
+      if (error?.status === 401 || error?.status === 403) {
+        if (renewing) stopped = true;
+        renewing = true;
+        proof = undefined;
+      }
+      nextDelay = Math.min(30000, interval * 2 ** Math.min(failures++, 5));
       onError(error);
     } finally {
       running = false;
@@ -157,7 +164,7 @@ export function createAgentNativeConsumer({ api, native, nativeAvailable, getCon
     }
   };
   return {
-    start() { if (!stopped) return; stopped = false; void poll(); },
+    start() { if (!stopped) return; stopped = false; renewing = false; failures = 0; void poll(); },
     stop() { stopped = true; if (timer !== undefined) cancel(timer); },
   };
 }
@@ -180,7 +187,5 @@ export function installAgentNativeConsumer(dependencies, environment = globalThi
   environment.window.addEventListener("cage-session-ready", start);
   environment.window.addEventListener("pagehide", () => consumer.stop());
   environment.window.addEventListener("pageshow", start);
-  // A fresh launch URL must first be exchanged by ClientRoot/AccountProvider.
-  // Existing windows without a fragment already hold their session cookie.
-  if (!environment.location?.hash) start();
+  start();
 }

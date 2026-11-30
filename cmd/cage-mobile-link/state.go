@@ -54,12 +54,54 @@ func readPrivate(path string, limit int64) ([]byte, error) {
 }
 
 func identityFile(dir string) host.SecretFile {
-	return host.SecretFile{Path: filepath.Join(dir, "device.seed"), Purpose: "mobilelink.cli.seed.v1", Limit: ed25519.SeedSize, LegacyBinary: true, Validate: func(b []byte) error {
+	return host.SecretFile{Path: filepath.Join(dir, "device.seed"), Purpose: "mobilelink.cli.seed.v1", Limit: ed25519.SeedSize, ValidateLegacy: func([]byte) error {
+		return errors.New("旧身份需要使用 recover-identity 和独立核对的原设备指纹恢复")
+	}, Validate: func(b []byte) error {
 		if len(b) != ed25519.SeedSize {
 			return errors.New("invalid device identity")
 		}
 		return nil
 	}}
+}
+
+func identityFormat(dir string) host.SecretFile {
+	return host.SecretFile{Path: filepath.Join(dir, "device.format"), Purpose: "mobilelink.cli.seed-format.v1", Limit: 80,
+		Validate: func(b []byte) error {
+			if !validPin(string(b)) {
+				return host.ErrSealedRecord
+			}
+			return nil
+		},
+		ValidateLegacy: func([]byte) error { return host.ErrSealedRecord }}
+}
+
+func rememberSealedIdentity(dir, pin string) error {
+	marker := identityFormat(dir)
+	b, err := marker.Read()
+	if os.IsNotExist(err) {
+		if err = marker.Create([]byte(pin)); !os.IsExist(err) {
+			return err
+		}
+		b, err = marker.Read()
+	}
+	if err != nil {
+		return err
+	}
+	if string(b) != pin {
+		return host.ErrSealedRecord
+	}
+	return nil
+}
+
+func sealedIdentity(dir string, seed []byte) (*remotelink.Identity, error) {
+	id, err := remotelink.IdentityFromKey(ed25519.NewKeyFromSeed(seed))
+	if err != nil {
+		return nil, err
+	}
+	if err := rememberSealedIdentity(dir, id.Pin); err != nil {
+		return nil, err
+	}
+	return id, nil
 }
 
 func createIdentity(dir string) (*remotelink.Identity, error) {
@@ -77,7 +119,41 @@ func createIdentity(dir string) (*remotelink.Identity, error) {
 	if err := identityFile(dir).Create(seed); err != nil {
 		return nil, err
 	}
-	return remotelink.IdentityFromKey(ed25519.NewKeyFromSeed(seed))
+	return sealedIdentity(dir, seed)
+}
+
+func recoverIdentity(dir, trustedPin string) error {
+	if !validPin(trustedPin) {
+		return errors.New("需要已独立验证的原设备指纹")
+	}
+	file := identityFile(dir)
+	verify := func(seed []byte) error {
+		if len(seed) != ed25519.SeedSize {
+			return host.ErrSealedRecord
+		}
+		key := ed25519.NewKeyFromSeed(seed)
+		defer clear(key)
+		id, err := remotelink.IdentityFromKey(key)
+		if err != nil || id.Pin != trustedPin {
+			return host.ErrSealedRecord
+		}
+		return nil
+	}
+	file.ValidateLegacy = func(raw []byte) error {
+		if _, err := identityFormat(dir).Read(); !os.IsNotExist(err) {
+			return host.ErrSealedRecord
+		}
+		return verify(raw)
+	}
+	seed, err := file.Read()
+	if err != nil {
+		return err
+	}
+	defer clear(seed)
+	if err := verify(seed); err != nil {
+		return err
+	}
+	return rememberSealedIdentity(dir, trustedPin)
 }
 
 func loadIdentity(dir string) (*remotelink.Identity, error) {
@@ -89,7 +165,7 @@ func loadIdentity(dir string) (*remotelink.Identity, error) {
 	if len(seed) != ed25519.SeedSize {
 		return nil, errors.New("invalid device identity; preserve its state directory")
 	}
-	return remotelink.IdentityFromKey(ed25519.NewKeyFromSeed(seed))
+	return sealedIdentity(dir, seed)
 }
 
 func validPin(value string) bool {

@@ -43,7 +43,7 @@ func resumeChannelRequest(record *mobileRecord) map[string]any {
 // guest by digest. Command lines then stay small on every host: Windows limits
 // CreateProcessW to 32767 UTF-16 units, including the ssh.exe arguments.
 var cliChannelBundle = sync.OnceValue(func() []byte {
-	helper, _ := json.Marshal([]string{cliChannelHelper, terminalJobHelper})
+	helper, _ := json.Marshal([]string{cliChannelHelper, terminalJobHelper, mobileCLIIdentity})
 	var compressed bytes.Buffer
 	writer, _ := gzip.NewWriterLevel(&compressed, gzip.BestCompression)
 	_, _ = writer.Write(helper)
@@ -60,42 +60,58 @@ const cliChannelMissing = 75
 var cliChannelTimeout = 15 * time.Second
 
 func cliChannelDigest() string {
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(cliChannelHelper+terminalJobHelper+cliResumePrompt+claudeAccountResumePrompt)))
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(cliChannelHelper+terminalJobHelper+mobileCLIIdentity+cliResumePrompt+claudeAccountResumePrompt)))
 }
 
-// Installs the compressed helper read from standard input. The file name is
-// the version digest; the content must match the expected SHA-256.
-func cliChannelInstallCommand() string {
+const terminalChannelDirectory = "/usr/local/lib/cage-cli-channel"
+
+// The PTY executes the root-owned copy. Both installers authenticate the bundle on stdin.
+func cliChannelInstallCommand(terminal bool) string {
 	content := sha256.Sum256(cliChannelBundle())
-	script := fmt.Sprintf(`import gzip,hashlib,json,os,pathlib,sys,tempfile
-d=pathlib.Path.home()/".local/share/cage/cli-channel-code"
-d.mkdir(parents=True,exist_ok=True,mode=0o700)
-p=d/"%s.py"
+	directory := `pathlib.Path.home()/".local/share/cage/cli-channel-code"`
+	command := []string{"python3", "-I", "-c"}
+	mode := "0o700"
+	if terminal {
+		directory = fmt.Sprintf("pathlib.Path(%q)", terminalChannelDirectory)
+		command = []string{"/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c"}
+		mode = "0o755"
+	}
+	script := fmt.Sprintf(`import gzip,hashlib,json,os,pathlib,stat,sys,tempfile
 b=sys.stdin.buffer.read()
 if hashlib.sha256(b).hexdigest()!="%x":sys.exit(2)
-core,job=json.loads(gzip.decompress(b))
-for target,source in [(p.with_suffix(".terminal.py"),job),(p,core)]:
- if target.is_file():continue
+d=%s
+d.mkdir(parents=True,exist_ok=True,mode=%s)
+st=d.lstat()
+if not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.geteuid() or st.st_mode&0o022:sys.exit(2)
+os.chmod(d,%s)
+p=d/"%s.py"
+core,job,provider=json.loads(gzip.decompress(b))
+for target,source in [(p.with_suffix(".terminal.py"),job),(p.with_suffix(".provider.py"),provider),(p,core)]:
+ if target.is_file() and not target.is_symlink() and target.read_bytes()==source.encode():continue
  with tempfile.NamedTemporaryFile(dir=d,delete=False) as f:
   f.write(source.encode())
+  os.fchmod(f.fileno(),%s & 0o666)
   t=f.name
  os.replace(t,target)
-`, cliChannelDigest(), content)
-	return shellescape.QuoteCommand([]string{"python3", "-I", "-c", script})
+`, content, directory, mode, mode, cliChannelDigest(), mode)
+	return shellescape.QuoteCommand(append(command, script))
 }
 
-func (s *Server) installCLIChannel(ctx context.Context) error {
+func (s *Server) installCLIChannel(ctx context.Context, terminal bool) error {
 	ctx, cancel := context.WithTimeout(ctx, cliChannelTimeout)
 	defer cancel()
-	script := "exec /bin/bash -lc " + shellescape.Quote("exec "+cliChannelInstallCommand())
+	script := "exec " + cliChannelInstallCommand(terminal)
 	bundle := cliChannelBundle()
 	var err error
-	if reply, sent, runErr := s.link().shared(ctx, script, bundle, 64<<10); sent {
-		err = runErr
-		if err == nil && reply.code != 0 {
+	var sent bool
+	if !terminal {
+		var reply guestSessionReply
+		reply, sent, err = s.link().shared(ctx, script, bundle, 64<<10)
+		if sent && err == nil && reply.code != 0 {
 			err = fmt.Errorf("exit status %d", reply.code)
 		}
-	} else {
+	}
+	if !sent {
 		command := "exec /bin/bash -c " + shellescape.Quote(script)
 		cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", command)
 		cmd.Stdin = bytes.NewReader(bundle)
@@ -174,6 +190,9 @@ type conversationView struct {
 const conversationViewLimit = 32
 
 func cliChannelCommand(mode, argument string) string {
+	if mode == "terminal" {
+		return shellescape.QuoteCommand([]string{"/usr/bin/python3", "-I", terminalChannelDirectory + "/" + cliChannelDigest() + ".py", mode, argument})
+	}
 	// Versioned helpers let an open terminal keep its original protocol while a
 	// rebuilt host begins new sessions. No account configuration is overwritten.
 	bootstrap := fmt.Sprintf(`import os,pathlib,sys
@@ -244,7 +263,7 @@ func (s *Server) runCLIChannel(parent context.Context, mode string, input any, o
 		if attempt > 0 || err == nil || exit != cliChannelMissing {
 			break
 		}
-		if err = s.installCLIChannel(baseCtx); err != nil {
+		if err = s.installCLIChannel(baseCtx, false); err != nil {
 			return err
 		}
 	}
@@ -712,7 +731,7 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 	if loadErr != nil {
 		return "", nil, loadErr
 	}
-	if err := s.installCLIChannel(s.lifetimeContext()); err != nil {
+	if err := s.installCLIChannel(s.lifetimeContext(), true); err != nil {
 		return "", nil, err
 	}
 	m := &s.mobileCLI
@@ -745,7 +764,11 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 	if record.ResumeTranscript != "" && record.Switch != nil {
 		record.Connection = record.Switch.ID
 	}
-	payload := map[string]any{"id": record.Connection, "session_id": record.CLIID, "prefix": prefix, "config": record.GuestConfig}
+	program, profile := interactiveLaunchTarget(prefix)
+	payload := map[string]any{"id": record.Connection, "session_id": record.CLIID, "prefix": program, "config": record.GuestConfig}
+	if profile != "" {
+		payload["ccs_profile"] = profile
+	}
 	if record.PermissionMode != "" {
 		payload["permission_mode"] = record.PermissionMode
 	}
@@ -767,7 +790,7 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 	data, _ := json.Marshal(payload)
 	record.CanSend = new(bool)
 	record.ConnectionNotice = ""
-	body := "exec " + cliChannelCommand("terminal", string(data))
+	body := cliChannelCommand("terminal", string(data))
 	directory := record.GuestWorkspace
 	if directory == "" {
 		directory = guestPath(workspace)
@@ -776,7 +799,7 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 	if err := writePrivate(mobileRecordPath(s.profile, id), record); err != nil {
 		return "", nil, err
 	}
-	script := "cd " + shellescape.Quote(directory) + " && exec env TERM=xterm-256color COLORTERM=truecolor CAGE_WORKBENCH=1 bash -lic " + shellescape.Quote(body)
+	script := "cd " + shellescape.Quote(directory) + " && unset BASH_ENV ENV LD_PRELOAD LD_LIBRARY_PATH PYTHONHOME PYTHONPATH && export PATH=/usr/local/bin:/usr/bin:/bin TERM=xterm-256color COLORTERM=truecolor CAGE_WORKBENCH=1 && exec " + body
 	return script, record, nil
 }
 

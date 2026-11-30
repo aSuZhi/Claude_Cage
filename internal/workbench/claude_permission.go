@@ -18,7 +18,7 @@ func permissionModeOrDefault(mode string) string {
 // The launcher remains a bare identity for account selection and handoff.
 // Only a new official interactive session snapshots the trusted preference.
 func terminalPermissionMode(launcher, preference, saved string, fresh bool) string {
-	if launcher != "claude" {
+	if !sharedCLILauncher(launcher) {
 		return ""
 	}
 	if fresh {

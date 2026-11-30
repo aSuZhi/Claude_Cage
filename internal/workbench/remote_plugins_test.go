@@ -557,3 +557,30 @@ func TestRemotePluginViewGatewayProxyEnforcesStrictCSPAndBlocksInternalRoutes(t 
 		t.Fatalf("expected 403 for untrusted browser mutating remote host-tools, got %d", rec.Code)
 	}
 }
+
+func TestReverseRegistrationRequiresEntireEmbeddedDescriptorSet(t *testing.T) {
+	data, err := os.ReadFile("../hostbridge/use_cage_tools.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tools []*mcp.Tool
+	if err = json.Unmarshal(data, &tools); err != nil {
+		t.Fatal(err)
+	}
+	spec := bridgePluginSpec{Name: "use-cage", DisplayName: "Use Cage", Tools: tools}
+	if !validBridgeRegistration([]bridgePluginSpec{spec}) {
+		t.Fatal("approved tools refused")
+	}
+	if validBridgeRegistration([]bridgePluginSpec{spec, spec}) {
+		t.Fatal("duplicate owner")
+	}
+	spec.Name = "other"
+	if validBridgeRegistration([]bridgePluginSpec{spec}) {
+		t.Fatal("wrong binding")
+	}
+	spec.Name = "use-cage"
+	tools[0].InputSchema = map[string]any{"type": "string"}
+	if validBridgeRegistration([]bridgePluginSpec{spec}) {
+		t.Fatal("changed input schema")
+	}
+}

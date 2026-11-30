@@ -51,7 +51,7 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		config = filepath.Join(home, ".claude-cage", "client", "config.json")
+		config = filepath.Join(cage.DefaultProfile(home), "client", "config.json")
 	}
 	config, err := filepath.Abs(config)
 	if err != nil {
@@ -77,6 +77,11 @@ func run(args []string) error {
 			return errors.New("unsupported client service")
 		}
 		return relay(config)
+	case "register-agent-window":
+		if len(args) != 3 {
+			return errors.New("原生窗口参数无效")
+		}
+		return printJSON(workbench.RegisterAgentWindow(config, args[1], args[2], true))
 	case "desktop":
 		options := workbench.DesktopOptions{}
 		for _, argument := range args[1:] {

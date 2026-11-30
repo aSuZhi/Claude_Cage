@@ -8,7 +8,7 @@ const run = promisify(execFile);
 // Prereleases of 0.2.2 can carry this CLI. Older release lines forward
 // unfamiliar words to Claude and must never see the user's arguments.
 const cliFloor = '0.2.2-0';
-const updateUsage = 'Usage: cage update [--check] [--yes]';
+const updateUsage = 'Usage: cage update [--check]';
 const installationGuide = 'https://claude-cage.com/docs/installation/';
 // These commands were already handled by Cage in the first 0.2.2 previews.
 // Other first words may be account names and must never reach their Claude fallback.
@@ -73,7 +73,7 @@ export async function nativeCommand(version, adapter, args = []) {
   const first = args[0];
   const update = first === 'update';
   if (update && args.length === 2 && ['-h', '--help'].includes(args[1])) {
-    console.log(`${updateUsage}\n  --check  Show the disabled host update policy.\n  --yes    Confirm installation.`);
+    console.log(`${updateUsage}\n  --check  Show the disabled host update policy.`);
     return null;
   }
   if (update && args.slice(1).some(arg => !['--check', '--yes', '-y'].includes(arg))) {

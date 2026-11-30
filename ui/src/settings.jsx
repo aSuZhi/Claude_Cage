@@ -160,7 +160,9 @@ export function SettingsPanel({
     setProbeFailed(false);
     setError("");
     try {
-      const result = await api("/settings/probe", draft);
+      const network = { ...draft };
+      for (const key of ["claude_permission_mode", "claude_terminal_command", "mobile_relay", "location_ipinfo_fallback"]) delete network[key];
+      const result = await api("/settings/probe", network);
       setProbe(result);
       if (draft.auto_timezone)
         setDraft((previous) => ({ ...previous, timezone: result.timezone }));
@@ -204,7 +206,9 @@ export function SettingsPanel({
     try {
       const payload = { ...draft };
       delete payload.browser_home_url;
-      if (draft.claude_permission_mode === current.claude_permission_mode) delete payload.claude_permission_mode;
+      for (const key of ["claude_permission_mode", "claude_terminal_command", "mobile_relay", "location_ipinfo_fallback"]) {
+        if (draft[key] === current[key]) delete payload[key];
+      }
       if (saveStaticDraft) payload.save_static_draft = true;
       const result = await api("/settings", payload);
       setJobId(result.id);

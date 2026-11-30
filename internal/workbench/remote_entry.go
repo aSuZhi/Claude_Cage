@@ -78,11 +78,19 @@ func (s *Server) remoteManifest(w http.ResponseWriter, r *http.Request) {
 		}})
 }
 
-// ServerEntry is used only over an authenticated SSH command channel. It
-// attaches to the existing server without triggering desktop build takeover.
-// The returned ticket must travel on that private pipe, never a shared log.
-func ServerEntry(configPath string) (RemoteEntry, error)       { return serverEntry(configPath, true) }
-func MobileServerEntry(configPath string) (RemoteEntry, error) { return serverEntry(configPath, false) }
+// WriteServerEntry checks and writes the same OS handle. SSH without a PTY and
+// the mobile helper supply a pipe; no ticket is issued before this check.
+func WriteServerEntry(configPath string, remoteDesktop bool, output *os.File) error {
+	if err := checkEntryPipe(output); err != nil {
+		return err
+	}
+	result, err := serverEntry(configPath, remoteDesktop)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(output).Encode(result)
+}
+
 func serverEntry(configPath string, remoteDesktop bool) (RemoteEntry, error) {
 	var result RemoteEntry
 	c, err := connectController(filepath.Dir(configPath))
@@ -116,4 +124,15 @@ func serverEntry(configPath string, remoteDesktop bool) (RemoteEntry, error) {
 	result.Ticket = u.Fragment
 	result.ExchangeProof = loopback.Proof(c.record.Token, loopback.Remote, u.Fragment)
 	return result, nil
+}
+
+func checkEntryPipe(output *os.File) error {
+	if output == nil {
+		return errors.New("远程凭据需要专用管道")
+	}
+	st, err := output.Stat()
+	if err != nil || st.Mode()&os.ModeNamedPipe == 0 {
+		return errors.New("远程凭据仅可写入专用连接管道")
+	}
+	return nil
 }

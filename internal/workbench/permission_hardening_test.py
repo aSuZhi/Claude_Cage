@@ -50,6 +50,7 @@ def linux_channel(home):
 class PermissionHardeningTests(unittest.TestCase):
     def test_plugin_cannot_change_mode_or_inject_launcher(self):
         ns = runpy.run_path(str(HERE.parent / "hostbridge/defaults/use-cage/server.py"))
+        self.assertEqual(ns["TOOLS"], json.loads((HERE.parent / "hostbridge/use_cage_tools.json").read_text(encoding="utf8")))
         call = ns["handle_tool_call"]
         api = Mock(return_value=(True, {}))
         schema = next(t for t in ns["TOOLS"] if t["name"] == "workspace_update_preferences")
@@ -95,10 +96,11 @@ class PermissionHardeningTests(unittest.TestCase):
             ns = linux_channel(home)
             history_root = ns["ROOT"].parent / "cli-account-switches"
             account_helper = home / "cage-claude-account"
-            account_helper.write_text("def profile(name): return name\ndef has_status_line(_): return True\n", encoding="utf8")
+            account_helper.write_text("FROZEN_TERMINAL_VERSION = 1\ndef profile(name): return name\ndef has_status_line(_): return True\n", encoding="utf8")
             ns.update(client_runtime=lambda: {"command_text": lambda *_: "fixture",
                 "command": lambda *_: ["fixture"], "path": str, "environment": dict},
                 migrate_cage_policy=lambda: True, process_birth=lambda _: "fixture",
+                subprocess=types.SimpleNamespace(run=Mock(return_value=types.SimpleNamespace(returncode=0,stdout="[]"))),
                 active_session=lambda _: False, terminal_status=lambda _: "exited",
                 connection_for=lambda *_: ("", {}), config_directory=lambda name: home / name,
                 handoff_receipt=lambda *_: home / "no-receipt",

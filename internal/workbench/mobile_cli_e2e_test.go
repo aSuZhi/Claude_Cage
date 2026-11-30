@@ -136,6 +136,9 @@ func mobileTestSSHRewrite(t *testing.T, s *Server, home string, env []string, re
 								return
 							}
 							_ = req.Reply(true, nil)
+							// The fake guest may install only into its private fixture home.
+							in.Command = strings.ReplaceAll(in.Command, terminalChannelDirectory, filepath.Join(home, "lib", "cage-cli-channel"))
+							in.Command = strings.ReplaceAll(in.Command, "/usr/bin/sudo -n /usr/bin/python3", "/usr/bin/python3")
 							if rewrite != nil {
 								in.Command = rewrite(in.Command)
 							}

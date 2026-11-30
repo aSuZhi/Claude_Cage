@@ -551,3 +551,22 @@ func TestAgentCannotPatchClaudeExecutionPolicy(t *testing.T) {
 		t.Fatal("existing permission changed")
 	}
 }
+
+func TestAgentSettingsSchemaOmitsNativeOnlyFields(t *testing.T) {
+	for _, op := range AgentOperations() {
+		if op.Name != "settings.patch" {
+			continue
+		}
+		patch := op.InputSchema["properties"].(map[string]any)["patch"].(map[string]any)["properties"].(map[string]any)
+		for _, key := range []string{"claude_permission_mode", "claude_terminal_command", "mobile_relay", "location_ipinfo_fallback", "host_tools", "host_plugins_off"} {
+			if _, ok := patch[key]; ok {
+				t.Errorf("protected field advertised: %s", key)
+			}
+		}
+		if _, ok := patch["clock_12_hour"]; !ok {
+			t.Error("ordinary preference missing")
+		}
+		return
+	}
+	t.Fatal("missing settings.patch")
+}

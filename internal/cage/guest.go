@@ -323,13 +323,20 @@ var aptSourcePolicy string
 //go:embed repository-key.sh
 var repositoryKeyVerifier string
 
-func toolInstallFunctions() string {
-	return toolVersions + "\n" + repositoryKeyVerifier + `
-cage_apt_keyrings() {
-  /usr/bin/python3 -I - <<'CAGE_APT_SOURCES'
+// VerifiedAPTPrelude constructs the source/key snapshot before a maintenance
+// prologue can issue its own Debian package transaction.
+func VerifiedAPTPrelude() string {
+	return repositoryKeyVerifier + `
+cage_apt_snapshot() {
+  sudo /usr/bin/python3 -I - "$@" <<'CAGE_APT_SOURCES'
 ` + aptSourcePolicy + `
 CAGE_APT_SOURCES
 }
+`
+}
+
+func toolInstallFunctions() string {
+	return toolVersions + "\n" + VerifiedAPTPrelude() + `
 cage_publish_claude() {
   sudo /usr/bin/python3 -I - "$@" <<'CAGE_CLAUDE_PUBLISH'
 ` + claudePublisher + `
@@ -391,6 +398,8 @@ func ToolsUpdateScript() string { return ToolsUpdateScriptFor(false) }
 func ToolsUpdateScriptFor(tls12Compat bool) string {
 	return "set -euo pipefail\nexport PATH=\"$HOME/.local/bin:$PATH\"\n" + InstallTLS12Prelude(tls12Compat) + ToolInstallPrelude() + `
 cage_claude_lock
+trap cage_finish_verified_apt EXIT
+cage_ensure_gpg
 cage_check_apt_sources
 sudo env DEBIAN_FRONTEND=noninteractive dpkg --configure -a </dev/null
 ` + APTBootstrapScript + `

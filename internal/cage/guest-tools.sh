@@ -166,6 +166,28 @@ cage_install_mise() (
   mv -f "$stage" "$HOME/.local/bin/mise"
 )
 
+# Install only the digest-checked stdin snapshot. APT output stays visible
+# while callers may capture the installed package name on stdout.
+cage_install_local_deb() {
+  local artifact=$1 checksum=$2
+  [[ $artifact =~ ^[a-z0-9-]+\.deb$ && $checksum =~ ^[0-9a-f]{64}$ ]] || {
+    echo 'An approved SHA-256 is required for local deb installation.' >&2; return 1;
+  }
+  sudo /bin/bash -c '
+    set -euo pipefail
+    umask 077
+    temporary=$(mktemp -d /var/cache/apt/.cage-deb.XXXXXXXX)
+    trap '\''rm -rf -- "$temporary"'\'' EXIT
+    cd -- "$temporary"
+    cat >"$1"
+    printf "%s  %s\n" "$2" "$1" | sha256sum --check --status
+    package=$(dpkg-deb -f "$1" Package)
+    [[ $package =~ ^[a-z0-9][a-z0-9+.-]{1,62}$ ]]
+    DEBIAN_FRONTEND=noninteractive APT_CONFIG="$3" apt-get -o Acquire::Retries=3 install -y --no-install-recommends "$temporary/$1" </dev/null >&2
+    printf "%s\n" "$package"
+  ' cage-deb "$artifact" "$checksum" "${CAGE_APT_CONFIG:?verified APT configuration required}"
+}
+
 cage_install_tool() (
   set -euo pipefail
   local tool="$1" arch current='' wanted url checksum artifact mirror=''
@@ -219,5 +241,5 @@ cage_install_tool() (
   fi
   cage_download_tool "$url" "$checksum" "$cache/$artifact" sha256sum "$mirror"
   if [ "${CAGE_SETUP_PROGRESS:-}" = 1 ]; then printf 'Installing %s...\n' "$tool"; fi
-  sudo env DEBIAN_FRONTEND=noninteractive APT_CONFIG="${CAGE_APT_CONFIG:-/dev/null}" apt-get -o Acquire::Retries=3 install -y --no-install-recommends "$cache/$artifact" </dev/null
+  cage_install_local_deb "$artifact" "$checksum" <"$cache/$artifact"
 )

@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/Lee-xeo/Claude-Cage/internal/loopback"
+	"github.com/google/uuid"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -70,6 +73,19 @@ func TestAgentRawInputAndBinaryOutputUseProductionHandler(t *testing.T) {
 	}
 }
 
+func testWindowRegistration(t *testing.T, s *Server) string {
+	t.Helper()
+	in := windowRegistration{Origin: s.origin, Window: uuid.NewString(), Owner: os.Getpid()}
+	in.Authorization = loopback.Proof(s.token, "register-agent-window", in.binding())
+	body, _ := json.Marshal(in)
+	response := request(s, "POST", "/api/agent/native/window", s.origin, string(body), true)
+	var result map[string]string
+	if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &result) != nil || result["origin"] != s.origin || len(result["window_proof"]) != 64 {
+		t.Fatal("native window registration failed", response.Code)
+	}
+	return result["window_proof"]
+}
+
 func TestAgentNativeQueueClaimsOnceAndKeepsReceipts(t *testing.T) {
 	s := agentTestController(t)
 	s.account.lock() // Native account unlock must be reachable from the lock screen.
@@ -89,21 +105,14 @@ func TestAgentNativeQueueClaimsOnceAndKeepsReceipts(t *testing.T) {
 		t.Fatal("ordinary session could claim native request", w.Code)
 	}
 	ticket := s.issueTicket()
-	registered := request(s, "POST", "/api/agent/native/window", s.origin, `{"ticket":"`+ticket+`"}`, true)
-	var grant struct {
-		Proof string `json:"window_proof"`
-	}
-	_ = json.Unmarshal(registered.Body.Bytes(), &grant)
-	if registered.Code != 200 || len(grant.Proof) != 64 {
-		t.Fatal("native ticket was not exchanged", registered.Code)
-	}
+	proof := testWindowRegistration(t, s)
 	if replay := request(s, "POST", "/api/agent/native/window", s.origin, `{"ticket":"`+ticket+`"}`, true); replay.Code != 403 {
 		t.Fatal("native ticket replay accepted")
 	}
 	claim := func(connection string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest("GET", s.origin+"/api/agent/native?consumer=window", nil)
 		r.Header.Set(connectionHeader, connection)
-		r.Header.Set("X-Cage-Agent-Window", grant.Proof)
+		r.Header.Set("X-Cage-Agent-Window", proof)
 		r.AddCookie(&http.Cookie{Name: s.cookieName(), Value: s.session})
 		w := httptest.NewRecorder()
 		s.handler().ServeHTTP(w, r)
@@ -119,6 +128,14 @@ func TestAgentNativeQueueClaimsOnceAndKeepsReceipts(t *testing.T) {
 		t.Fatal("native operation replayed")
 	}
 	complete := "/api/agent/native/" + item.ID + "/complete"
+	other := httptest.NewRequest("POST", s.origin+complete, strings.NewReader("{}"))
+	other.Header.Set("X-Cage-Agent-Window", testWindowRegistration(t, s))
+	other.SetPathValue("id", item.ID)
+	denied := httptest.NewRecorder()
+	s.agentNative(denied, other)
+	if denied.Code != 403 {
+		t.Fatal("different window completed claim", denied.Code)
+	}
 	for _, body := range []string{`{"result":{"supported":false}}`, `{"result":{"supported":true}}`} {
 		if denied := request(s, "POST", complete, s.origin, body, true); denied.Code != 403 {
 			t.Fatal("ordinary session forged native completion")
@@ -126,7 +143,7 @@ func TestAgentNativeQueueClaimsOnceAndKeepsReceipts(t *testing.T) {
 		r := httptest.NewRequest("POST", s.origin+complete, strings.NewReader(body))
 		r.Header.Set("Origin", s.origin)
 		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("X-Cage-Agent-Window", grant.Proof)
+		r.Header.Set("X-Cage-Agent-Window", proof)
 		r.AddCookie(&http.Cookie{Name: s.cookieName(), Value: s.session})
 		w := httptest.NewRecorder()
 		s.handler().ServeHTTP(w, r)
@@ -294,19 +311,12 @@ func TestAgentSocketRejectsMalformedInputWithoutWaitingForRemote(t *testing.T) {
 
 func TestAgentNativeLongPollWakesOnSubmissionAndClose(t *testing.T) {
 	s := agentTestController(t)
-	ticket := s.issueTicket()
-	registered := request(s, "POST", "/api/agent/native/window", s.origin, `{"ticket":"`+ticket+`"}`, true)
-	var grant struct {
-		Proof string `json:"window_proof"`
-	}
-	if err := json.Unmarshal(registered.Body.Bytes(), &grant); err != nil || grant.Proof == "" {
-		t.Fatal("window proof failed", registered.Code, registered.Body.String())
-	}
+	proof := testWindowRegistration(t, s)
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
 		r := httptest.NewRequest("GET", s.origin+"/api/agent/native?consumer=window&wait=5", nil)
 		r.Header.Set(connectionHeader, "local")
-		r.Header.Set("X-Cage-Agent-Window", grant.Proof)
+		r.Header.Set("X-Cage-Agent-Window", proof)
 		r.AddCookie(&http.Cookie{Name: s.cookieName(), Value: s.session})
 		w := httptest.NewRecorder()
 		s.handler().ServeHTTP(w, r)
@@ -318,7 +328,7 @@ func TestAgentNativeLongPollWakesOnSubmissionAndClose(t *testing.T) {
 		t.Fatalf("long poll returned early without work: %d %s", w.Code, w.Body.String())
 	default:
 	}
-	data, err := AgentCall(context.Background(), s.configPath, "native.submit", json.RawMessage(`{"connection_id":"local","request":{"action":"clipboardRead"}}`))
+	data, err := AgentCall(context.Background(), s.configPath, "native.submit", json.RawMessage(`{"connection_id":"local","request":{"action":"notificationStatus"}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -337,7 +347,7 @@ func TestAgentNativeLongPollWakesOnSubmissionAndClose(t *testing.T) {
 	go func() {
 		r := httptest.NewRequest("GET", s.origin+"/api/agent/native?consumer=window&wait=10", nil)
 		r.Header.Set(connectionHeader, "local")
-		r.Header.Set("X-Cage-Agent-Window", grant.Proof)
+		r.Header.Set("X-Cage-Agent-Window", proof)
 		r.AddCookie(&http.Cookie{Name: s.cookieName(), Value: s.session})
 		w := httptest.NewRecorder()
 		s.handler().ServeHTTP(w, r)
@@ -352,5 +362,124 @@ func TestAgentNativeLongPollWakesOnSubmissionAndClose(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("long poll did not unblock on server close")
+	}
+}
+
+func TestAgentCannotSubmitProtectedSettings(t *testing.T) {
+	s := agentTestController(t)
+	for field, value := range map[string]any{"claude_permission_mode": "bypassPermissions", "claude_terminal_command": "ccs other", "mobile_relay": "https://relay.invalid", "location_ipinfo_fallback": true} {
+		for _, path := range []string{"/api/settings", "/api/settings/probe", "/api/agent/settings"} {
+			body := map[string]any{field: value}
+			if path == "/api/agent/settings" {
+				body = map[string]any{"patch": body}
+			}
+			raw, _ := json.Marshal(body)
+			res, err := AgentRequest(t.Context(), s.configPath, AgentTarget{}, "POST", path, strings.NewReader(string(raw)), "application/json", "")
+			if res.HTTPStatus != 403 || err == nil {
+				t.Fatalf("%s %s: %d %v", path, field, res.HTTPStatus, err)
+			}
+		}
+	}
+}
+
+func TestNativeWindowUsesDedicatedOriginBoundAuthorization(t *testing.T) {
+	s := &Server{origin: "http://localhost:17643", token: "only-fixture"}
+	send := func(v windowRegistration, origin string) (int, map[string]string) {
+		b, _ := json.Marshal(v)
+		r := httptest.NewRequest("POST", s.origin+"/api/agent/native/window", strings.NewReader(string(b)))
+		r.Header.Set("Origin", origin)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		s.agentNativeWindow(w, r)
+		var out map[string]string
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		return w.Code, out
+	}
+	v := windowRegistration{Origin: s.origin, Window: uuid.NewString(), Owner: os.Getpid()}
+	v.Authorization = loopback.Proof(s.token, "controller", v.binding())
+	if code, _ := send(v, s.origin); code != 403 {
+		t.Fatal("ordinary controller proof accepted")
+	}
+	v.Authorization = loopback.Proof(s.token, "register-agent-window", v.binding())
+	if code, _ := send(v, "http://localhost:17644"); code != 403 {
+		t.Fatal("wrong origin accepted")
+	}
+	code, first := send(v, s.origin)
+	if code != 200 || len(first["window_proof"]) != 64 {
+		t.Fatal("registration failed", code)
+	}
+	v.Window = uuid.NewString()
+	if code, _ := send(v, s.origin); code != 403 {
+		t.Fatal("unbound window accepted")
+	}
+	v.Authorization = loopback.Proof(s.token, "register-agent-window", v.binding())
+	code, second := send(v, s.origin)
+	if code != 200 || first["window_proof"] == second["window_proof"] {
+		t.Fatal("window identities shared")
+	}
+}
+
+// The JS consumer receives its real server-issued registration over the fixture
+// parent pipe. Only the OS bridge is substituted. Claim and receipt use HTTP.
+func TestNoFragmentWindowConsumerContract(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("Node unavailable")
+	}
+	s := &Server{token: randomToken()}
+	mux := http.NewServeMux()
+	s.agentNativeRoutes(mux)
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	s.origin = server.URL
+	v := windowRegistration{Origin: s.origin, Owner: os.Getpid(), Window: uuid.NewString()}
+	v.Authorization = loopback.Proof(s.token, "register-agent-window", v.binding())
+	body, _ := json.Marshal(v)
+	r := httptest.NewRequest("POST", s.origin+"/api/agent/native/window", strings.NewReader(string(body)))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Origin", s.origin)
+	w := httptest.NewRecorder()
+	s.agentNativeWindow(w, r)
+	if w.Code != 200 {
+		t.Fatalf("registration: %d", w.Code)
+	}
+	item := &agentNativeItem{ID: "one", Connection: "local", Request: json.RawMessage(`{"action":"notificationStatus"}`), Status: "pending", created: time.Now()}
+	s.agentNativeQueue.items = []*agentNativeItem{item}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, node, "--input-type=module", "-e", `
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import {createAgentNativeConsumer} from '../../ui/src/agent-native.js';
+let data=''; for await (const b of process.stdin) data+=b;
+const registration=JSON.parse(data);
+const url=new URL(registration.origin+'/'); assert.equal(url.hash,'');
+assert.equal(url.hostname,'127.0.0.1');
+const actions=[];
+const consumer=createAgentNativeConsumer({
+  getOrigin:()=>url.origin,getContext:()=>({connection_id:'local'}),nativeAvailable:()=>true,waitSeconds:0,
+  native:async (action)=>{actions.push(action);if(action==='registerAgentWindow')return registration;
+    assert.equal(action,'notificationStatus');return {supported:true};},
+  api:async (path,body,_,headers)=>new Promise((resolve,reject)=>{
+    const req=http.request(url.origin+'/api'+path,{agent:false,method:body?'POST':'GET',headers:{...headers,
+      Origin:url.origin,'Content-Type':'application/json','X-Cage-Connection':'local'}},res=>{
+      let raw='';res.on('data',b=>raw+=b);res.on('end',()=>{
+        if(res.statusCode!==200)return reject(Error('queue HTTP '+res.statusCode));
+        if(body)consumer.stop();resolve(JSON.parse(raw));
+      });
+    });req.on('error',reject);req.end(body?JSON.stringify(body):undefined);
+  }),onError:e=>{consumer.stop();console.error(e.message);process.exitCode=1;}
+});
+consumer.start();
+process.on('beforeExit',()=>assert.deepEqual(actions,['registerAgentWindow','notificationStatus']));
+`)
+	cmd.Stdin = strings.NewReader(w.Body.String())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("headless JS consumer: %v %s", err, out)
+	}
+	s.agentNativeQueue.mu.Lock()
+	defer s.agentNativeQueue.mu.Unlock()
+	if item.Status != "completed" || string(item.Result) != `{"supported":true}` {
+		t.Fatalf("missing real queue receipt: %s", item.Status)
 	}
 }

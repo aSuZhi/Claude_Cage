@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path"
@@ -14,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -67,19 +69,14 @@ const IconLimit = 256 << 10
 
 // ReadIcon returns the picture of the plugin in dir and its media type.
 func ReadIcon(dir string) ([]byte, string, error) {
-	manifest, err := LoadManifest(dir)
+	manifest, err := LoadInstalledManifest(dir)
 	if err != nil {
 		return nil, "", err
 	}
 	if manifest.Icon == "" {
 		return nil, "", os.ErrNotExist
 	}
-	file := filepath.Join(dir, filepath.FromSlash(manifest.Icon))
-	// The picture must be a file of the plugin itself, not a link out of it.
-	if info, err := os.Lstat(file); err != nil || !info.Mode().IsRegular() || info.Size() > IconLimit {
-		return nil, "", os.ErrNotExist
-	}
-	data, err := os.ReadFile(file)
+	data, err := ReadPluginAsset(dir, manifest, manifest.Icon, IconLimit)
 	return data, IconType(manifest.Icon), err
 }
 
@@ -113,11 +110,105 @@ var pluginName = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 
 // LoadManifest reads and checks the manifest of the plugin in dir.
 func LoadManifest(dir string) (Manifest, error) {
-	data, err := os.ReadFile(filepath.Join(dir, ManifestFile))
+	data, err := readRootFile(dir, ManifestFile, 1<<20)
 	if err != nil {
 		return Manifest{}, err
 	}
 	return parseManifest(data)
+}
+
+// A serving path must never substitute mutable host metadata for the embedded manifest.
+func LoadInstalledManifest(dir string) (Manifest, error) {
+	m, err := LoadManifest(dir)
+	if err != nil {
+		return Manifest{}, err
+	}
+	if m.Name != filepath.Base(dir) {
+		return Manifest{}, ErrHostPluginDisabled
+	}
+	if m.Kind == KindGuest && m.Name != "use-cage" {
+		return m, nil
+	}
+	if err := CheckBundledHostPlugin(m, dir); err != nil {
+		return Manifest{}, err
+	}
+	bundled, _ := DefaultPluginByName("use-cage")
+	return bundled.Manifest, nil
+}
+
+func readRootFile(dir, name string, limit int64) ([]byte, error) {
+	parentDir := filepath.Dir(dir)
+	info, err := os.Lstat(parentDir)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode().Type() != os.ModeDir {
+		return nil, os.ErrInvalid
+	}
+	parent, err := os.OpenRoot(parentDir)
+	if err != nil {
+		return nil, err
+	}
+	defer parent.Close()
+	current, err := parent.Stat(".")
+	if err != nil || !os.SameFile(info, current) {
+		return nil, os.ErrInvalid
+	}
+	base := filepath.Base(dir)
+	info, err = parent.Lstat(base)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode().Type() != os.ModeDir {
+		return nil, os.ErrInvalid
+	}
+	root, err := parent.OpenRoot(base)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	current, err = root.Stat(".")
+	if err != nil || !os.SameFile(info, current) {
+		return nil, os.ErrInvalid
+	}
+	var part string
+	for _, component := range strings.Split(filepath.ToSlash(name), "/") {
+		part = filepath.Join(part, component)
+		entry, err := root.Lstat(part)
+		if err != nil {
+			return nil, err
+		}
+		if entry.Mode()&os.ModeSymlink != 0 {
+			return nil, os.ErrInvalid
+		}
+		if part == filepath.FromSlash(name) && !entry.Mode().IsRegular() {
+			return nil, os.ErrInvalid
+		}
+	}
+	file, err := root.OpenFile(filepath.FromSlash(name), os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	st, err := file.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() > limit {
+		return nil, os.ErrInvalid
+	}
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if int64(len(data)) > limit {
+		return nil, os.ErrInvalid
+	}
+	return data, err
+}
+
+func ReadPluginAsset(dir string, manifest Manifest, name string, limit int64) ([]byte, error) {
+	if manifest.Kind == KindHost {
+		if manifest.Name != "use-cage" {
+			return nil, ErrHostPluginDisabled
+		}
+		return defaultPluginFiles.ReadFile("defaults/use-cage/" + name)
+	}
+	return readRootFile(dir, name, limit)
 }
 
 // Supported reports whether the plugin runs on this system.
@@ -804,9 +895,9 @@ func LoadPlugins(ctx context.Context, dir string, options LoadOptions) ([]*Exter
 			continue
 		}
 		path := filepath.Join(dir, entry.Name())
-		manifest, err := LoadManifest(path)
+		manifest, err := LoadInstalledManifest(path)
 		if err != nil {
-			if !os.IsNotExist(err) {
+			if !os.IsNotExist(err) && !errors.Is(err, ErrHostPluginDisabled) {
 				failures = append(failures, fmt.Errorf("%s: %w", entry.Name(), err))
 			}
 			continue

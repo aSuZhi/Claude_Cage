@@ -55,6 +55,15 @@ func claudeProfileArgs(mode string, account claudeSelection) ([]string, error) {
 	return []string{"env", "CAGE_CLAUDE_SUBJECT=" + account.Subject, "/usr/local/bin/cage-claude-account", mode, account.GuestID}, nil
 }
 
+// The interactive request carries a static profile name as data. Only the
+// noninteractive identity resolver also consumes the old two-word descriptor.
+func interactiveLaunchTarget(prefix []string) ([]string, string) {
+	if len(prefix) == 2 && prefix[0] == "ccs" {
+		return []string{"claude"}, prefix[1]
+	}
+	return prefix, ""
+}
+
 func sharedCLILauncher(launcher string) bool {
 	_, err := mobileLaunchArgs(launcher, claudeSelection{})
 	return err == nil

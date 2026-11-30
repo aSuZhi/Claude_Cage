@@ -275,7 +275,7 @@ Function SetDefaultInstallDirectory
   ${EndIf}
   System::Call 'kernel32::GetDriveTypeW(w "D:\") i .r0'
   ${If} $0 == 3
-    StrCpy $INSTDIR "D:\Cage"
+    StrCpy $INSTDIR "D:\CageHardened"
   ${EndIf}
 FunctionEnd
 

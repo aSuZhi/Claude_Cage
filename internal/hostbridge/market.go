@@ -138,12 +138,7 @@ func sanitizeI18n(raw map[string]LocalizedText) map[string]LocalizedText {
 // LoadI18n reads the optional i18n.json inside an installed plugin folder.
 // Missing, linked or malformed files yield nil so plugins still load cleanly.
 func LoadI18n(dir string) map[string]LocalizedText {
-	file := filepath.Join(dir, I18nFile)
-	info, err := os.Lstat(file)
-	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > I18nLimit {
-		return nil
-	}
-	data, err := os.ReadFile(file)
+	data, err := readRootFile(dir, I18nFile, I18nLimit)
 	if err != nil {
 		return nil
 	}

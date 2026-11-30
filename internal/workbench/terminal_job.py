@@ -167,6 +167,9 @@ class TerminalJob:
                         os._exit(1)
                     os.close(ready)
                     self.channel["launch"](self.request)
+                except ValueError as error:
+                    print(str(error), file=sys.stderr, flush=True)
+                    os._exit(78)
                 except Exception as error:
                     print(str(error), file=sys.stderr, flush=True)
                 os._exit(1)
@@ -242,7 +245,7 @@ def main():
     job = TerminalJob(channel, request)
     code = job.run()
     status = code if code >= 0 else 128 - code
-    if not job.closing:
+    if not job.closing and status != 78:
         os.umask(shell_umask)
         fallback_shell(channel, request, status)
     return status

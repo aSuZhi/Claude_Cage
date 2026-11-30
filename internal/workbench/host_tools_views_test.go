@@ -27,8 +27,9 @@ func TestPluginViewFilesAreServedConfined(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write(hostbridge.ManifestFile, `{"name":"notes","version":"1","description":"A plugin.","permissions":[],"engines":{"cage":">=0.1.0"},"kind":"host",
-		"contributes":{"views":[{"id":"main","title":"Notes","entry":"view/index.html"}]}}`)
+	manifest := `{"name":"notes","version":"1","description":"A plugin.","permissions":[],"engines":{"cage":">=0.1.0"},"kind":"host",
+		"contributes":{"views":[{"id":"main","title":"Notes","entry":"view/index.html"}]}}`
+	write(hostbridge.ManifestFile, manifest)
 	write("view/index.html", "<p>page</p>")
 	write("view/app.js", "1")
 	write("secret.txt", "outside the page's folder")
@@ -42,6 +43,10 @@ func TestPluginViewFilesAreServedConfined(t *testing.T) {
 	if !strings.HasPrefix(base, "/plugin-views/notes/") || !strings.HasSuffix(base, "/main/") {
 		t.Fatalf("address %s", base)
 	}
+	if res := get(base); res.Code != 404 {
+		t.Fatal("unapproved host plugin served a view", res.Code)
+	}
+	write(hostbridge.ManifestFile, strings.Replace(manifest, `"kind":"host"`, `"kind":"guest"`, 1))
 	page := get(base)
 	policy := page.Header().Get("Content-Security-Policy")
 	if page.Code != 200 || page.Body.String() != "<p>page</p>" || !strings.HasPrefix(page.Header().Get("Content-Type"), "text/html") {
@@ -109,11 +114,10 @@ func TestPluginViewFilesAreServedConfined(t *testing.T) {
 		}
 	}
 	s.preferences.HostPluginsOff = ""
-	// A plugin on this computer has nothing behind its page while the tools
-	// are turned off.
+	// Allowed Guest views also work when host tools are off.
 	for _, plugin := range s.hostToolsView().Plugins {
-		if plugin.Name == "notes" && plugin.Contributes.Views[0].URL != "" {
-			t.Errorf("address given with the tools turned off: %q", plugin.Contributes.Views[0].URL)
+		if plugin.Name == "notes" && plugin.Contributes.Views[0].URL != base {
+			t.Errorf("guest page unavailable with host tools off")
 		}
 	}
 	s.preferences.HostTools = true

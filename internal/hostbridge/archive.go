@@ -92,7 +92,6 @@ func ArchivePlugin(dir, name string) ([]byte, string, error) {
 	}
 	type entry struct {
 		rel   string
-		full  string
 		isDir bool
 		mode  int64
 		size  int64
@@ -121,7 +120,7 @@ func ArchivePlugin(dir, name string) ([]byte, string, error) {
 		}
 		switch linfo.Mode().Type() {
 		case os.ModeDir:
-			entries = append(entries, entry{rel: relSlash, full: current, isDir: true, mode: 0o755})
+			entries = append(entries, entry{rel: relSlash, isDir: true, mode: 0o755})
 		case 0:
 			files++
 			total += linfo.Size()
@@ -132,7 +131,7 @@ func ArchivePlugin(dir, name string) ([]byte, string, error) {
 			if linfo.Mode().Perm()&0o111 != 0 || filepath.Separator == '\\' {
 				mode = 0o755
 			}
-			entries = append(entries, entry{rel: relSlash, full: current, mode: mode, size: linfo.Size()})
+			entries = append(entries, entry{rel: relSlash, mode: mode, size: linfo.Size()})
 		default:
 			return fmt.Errorf("%s is not a plain file or folder", relSlash)
 		}
@@ -157,7 +156,7 @@ func ArchivePlugin(dir, name string) ([]byte, string, error) {
 			_, _ = contentHash.Write([]byte("D\x00" + item.rel + "\x00\n"))
 			continue
 		}
-		data, err := os.ReadFile(item.full)
+		data, err := readRootFile(dir, item.rel, item.size)
 		if err != nil {
 			return nil, "", err
 		}

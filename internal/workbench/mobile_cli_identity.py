@@ -1,7 +1,9 @@
 """Bind mobile history to the actual guest provider. Never print raw configuration."""
+import contextlib
 import hashlib
 import hmac
 import json
+import io
 import os
 from pathlib import Path
 import runpy
@@ -218,7 +220,70 @@ def shared_channels_disabled():
     return any(policy.get("channelsEnabled") is False for policy in policies)
 
 
-def freeze_settings(env, settings, snapshot):
+# Only routing inputs with known semantics may reach a credentialed interactive CLI.
+PROVIDER_ENV = {"ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+                "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"}
+
+
+def terminal_environment(values):
+    validate_provider_transport(values)
+    allowed = {"HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "COLORTERM",
+               "DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "CLAUDE_CONFIG_DIR",
+               "SYSTEMROOT", "WINDIR", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP",
+               "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"}
+    if any(values.get(k) for k in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_GATEWAY", "ANTHROPIC_PROFILE",
+            "ANTHROPIC_CONFIG_DIR", "ANTHROPIC_FEDERATION_RULE_ID")):
+        raise TransportDenied()
+    env = {k: v for k, v in values.items() if k.upper() in allowed or k in PROVIDER_ENV}
+    if os.name == "nt":
+        import ctypes
+        system = ctypes.create_unicode_buffer(32768)
+        size = ctypes.windll.kernel32.GetSystemDirectoryW(system, len(system))
+        if not 0 < size < len(system):
+            raise TransportDenied()
+        env.update(PATH=system.value, NoDefaultCurrentDirectoryInExePath="1")
+    else:
+        env["PATH"] = "/usr/local/bin:/usr/bin:/bin"
+    env["DISABLE_AUTOUPDATER"] = "1"
+    return env
+
+
+@contextlib.contextmanager
+def interactive_settings_file():
+    if sys.platform.startswith("linux"):
+        fd = os.memfd_create("claude-settings", os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC)
+        with os.fdopen(fd, "w+b") as stream:
+            yield stream
+    elif os.name == "nt":
+        with io.BytesIO() as stream:
+            yield stream
+    else:
+        with tempfile.TemporaryFile() as stream:
+            yield stream
+
+
+def interactive_snapshot(values, profile, channel_settings, snapshot, *, seal=False, official=False):
+    try:
+        env = terminal_environment(values)
+        profile_settings = static_ccs_settings(profile) if profile else {}
+        _, settings, _, _, flags, _ = freeze_settings(env, profile_settings, snapshot, channel_settings)
+        endpoint = settings.get("env", {}).get("ANTHROPIC_BASE_URL", env.get("ANTHROPIC_BASE_URL", ""))
+        if (profile and not endpoint) or (official and endpoint.rstrip("/") not in ("", "https://api.anthropic.com")):
+            raise TransportDenied()
+        if os.name == "nt":
+            env.update(settings["env"])
+        if seal and sys.platform.startswith("linux"):
+            import fcntl
+            fcntl.fcntl(snapshot.fileno(), fcntl.F_ADD_SEALS, fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW |
+                        fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
+        return env, flags
+    except (OSError, ValueError, KeyError, TypeError, Unverified, TransportDenied):
+        raise ValueError("无法静态确认提供商 HTTPS 地址、TLS 或凭据配置，启动已取消") from None
+
+
+def freeze_settings(env, settings, snapshot, channel_settings=None):
     validate_provider_transport(env)
     config = Path(env.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
     if not config.is_absolute():
@@ -243,12 +308,26 @@ def freeze_settings(env, settings, snapshot):
             any(k in route_settings and route_settings[k] != env.get(k) for k in
                 ("HOME", "XDG_CONFIG_HOME", "APPDATA", "USERPROFILE", "CLAUDE_CONFIG_DIR"))):
         raise Unverified()
+    if channel_settings is not None:
+        # Discard local permission rules, hooks and status commands. Dynamic
+        # credentials, TLS overrides or unknown routing inputs cannot be attested.
+        if settings_env.keys() - (PROVIDER_ENV | {"DISABLE_AUTOUPDATER"}) or any(k in settings for k in (
+                "awsAuthRefresh", "awsCredentialExport", "forceLoginMethod", "otelHeadersHelper")):
+            raise TransportDenied()
+        settings = {**{k: settings[k] for k in ("model", "language", "effortLevel", "tui") if k in settings},
+                    "env": settings_env, **channel_settings}
     # User and CCS settings are captured once. Both auth status and the real
     # turn read the identical anonymous file rather than reopening mutable
     # profile settings between the check and the first provider request.
     snapshot.write(json.dumps(settings).encode())
     snapshot.flush()
     snapshot.seek(0)
+    if os.name == "nt" and channel_settings is not None:
+        # Windows has no /dev/fd. Pass credentials only in the vetted child
+        # environment; the inline settings argument contains only non-secret UI options and hooks.
+        public = {k: v for k, v in settings.items() if k != "env"}
+        flags = ["--setting-sources", "", "--settings", json.dumps(public)]
+        return config, settings, route_env, route_settings, flags, policies
     fd = snapshot.fileno()
     # Unix reopens this inherited descriptor. Windows reads the private path;
     # it must not inherit the file handle into later CLI/proxy descendants.
@@ -280,6 +359,8 @@ def resolve_actual_context(binary, prefix, args, env, settings, snapshot):
     config, settings, route_env, route_settings, flags, policies = freeze_settings(env, settings, snapshot)
     env = {key: value for key, value in env.items() if not key.upper().startswith("CAGE_")}
     effective = {**route_env, **route_settings}
+    if prefix[0] == "ccs" and not effective.get("ANTHROPIC_BASE_URL"):
+        raise TransportDenied()
     fd = snapshot.fileno()
     status = subprocess.run([binary, *flags, "auth", "status"], env=env, pass_fds=() if os.name == "nt" else (fd,),
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12)

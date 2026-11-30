@@ -86,7 +86,7 @@ cage diagnostics --json PATH.zip   Export a redacted diagnostic bundle
 cage version       Print this build's version. --min VERSION fails if older
 cage licenses      Print third-party license notices
 
-Configuration: ~/.claude-cage/config.json (override CLAUDE_CAGE_CONFIG).
+Configuration: ~/.claude-cage/config.json (Windows: ~/.claude-cage-hardened/config.json). Override with CLAUDE_CAGE_CONFIG.
 Each configuration directory is an independent cage profile.
 Project commands share their current folder. Management commands do not.
 `
@@ -200,7 +200,7 @@ func run() int {
 	path := os.Getenv(cage.ConfigEnv)
 	if path == "" {
 		home, _ := os.UserHomeDir()
-		path = filepath.Join(home, ".claude-cage", "config.json")
+		path = filepath.Join(cage.DefaultProfile(home), "config.json")
 	}
 	path, err = filepath.Abs(path)
 	if err != nil {
@@ -359,20 +359,25 @@ func run() int {
 		}
 		return 0
 	}
+	if args[0] == "register-agent-window" {
+		if len(args) != 3 {
+			return 2
+		}
+		result, err := workbench.RegisterAgentWindow(path, args[1], args[2], false)
+		if err != nil {
+			return fail(err)
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
+			return fail(err)
+		}
+		return 0
+	}
 	if args[0] == "server-entry" {
 		if (len(args) != 2 && len(args) != 3) || args[1] != "--json" || (len(args) == 3 && args[2] != "--phone") {
 			return fail(errors.New("server-entry --json [--phone]"))
 		}
-		issue := workbench.ServerEntry
-		if len(args) == 3 {
-			issue = workbench.MobileServerEntry
-		}
-		entry, err := issue(path)
-		if err != nil {
+		if err := workbench.WriteServerEntry(path, len(args) == 2, os.Stdout); err != nil {
 			return fail(err)
-		}
-		if err := json.NewEncoder(os.Stdout).Encode(entry); err != nil {
-			return 1
 		}
 		return 0
 	}

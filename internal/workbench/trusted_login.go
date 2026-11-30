@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/loopback"
 )
 
 // Only the local launcher possesses the controller token. Its independent
@@ -22,21 +23,37 @@ func trustedViewProof(token string) string {
 	digest := sha256.Sum256([]byte("trusted desktop view\x00" + token))
 	return hex.EncodeToString(digest[:])
 }
-func (s *Server) hasTrustedView(r *http.Request) bool {
-	c, err := r.Cookie(s.cookieName() + "-desktop")
-	return err == nil && equalSecret(c.Value, trustedViewProof(s.token))
-}
-
-// remoteDesktopProof authenticates a desktop client that established its
-// session via SSH server-entry. Browsers and paired phones never receive it.
-func remoteDesktopProof(token string) string {
-	digest := sha256.Sum256([]byte("trusted remote desktop\x00" + token))
+func agentViewProof(token string) string {
+	digest := sha256.Sum256([]byte("agent view\x00" + token))
 	return hex.EncodeToString(digest[:])
 }
 
+func (s *Server) hasTrustedView(r *http.Request) bool {
+	c, err := r.Cookie(s.cookieName() + "-agent")
+	return (err == nil && equalSecret(c.Value, agentViewProof(s.token))) || s.hasLocalNativeView(r)
+}
+
+func nativeSettingsProof(token, origin, role string) string {
+	return loopback.Proof(token, "native-settings/"+role, origin)
+}
+
+func (s *Server) nativeCookie(r *http.Request, role string) bool {
+	c, err := r.Cookie(s.cookieName() + "-" + role)
+	return err == nil && equalSecret(c.Value, nativeSettingsProof(s.token, s.origin, role))
+}
+
+func (s *Server) hasNativeSettingsGrant(r *http.Request) bool {
+	return r.URL.Path == "/api/settings" && requestInitiator(r) != jobInitiatorAgent &&
+		len(r.Header.Values("X-Cage-Untrusted-Settings")) == 0 && (s.nativeCookie(r, "desktop") || s.nativeCookie(r, "remote-desktop"))
+}
+
+func (s *Server) hasLocalNativeView(r *http.Request) bool {
+	c, err := r.Cookie(s.cookieName() + "-desktop")
+	return err == nil && (equalSecret(c.Value, trustedViewProof(s.token)) || s.nativeCookie(r, "desktop"))
+}
+
 func (s *Server) hasRemoteDesktopView(r *http.Request) bool {
-	c, err := r.Cookie(s.cookieName() + "-remote-desktop")
-	return err == nil && equalSecret(c.Value, remoteDesktopProof(s.token))
+	return s.nativeCookie(r, "remote-desktop")
 }
 
 // hasPluginControlView reports whether r comes from the local desktop window or

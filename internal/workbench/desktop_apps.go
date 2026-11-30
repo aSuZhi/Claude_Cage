@@ -518,6 +518,8 @@ func (s *Server) changeDesktopApp(t desktopAppTarget, action string) error {
 		opts := maintenanceOptions{
 			installHTTPSHosts: plan.httpsHosts,
 			allowedAPTAppID:   plan.allowedAPTAppID,
+			aptRepository:     plan.aptRepository,
+			aptFingerprint:    plan.aptFingerprint,
 			unreviewedPlugin:  plan.unreviewedPlugin,
 		}
 		return runInstallMaintenanceScript(s.operationContext(), s.configPath, script, opts, s.jobs.execution(), s.jobs.execution())

@@ -679,10 +679,13 @@ func (s *Server) applyProxy(p managedproxy.Store, old cage.Config, resumeVersion
 	if err := managedproxy.Stop(s.profile); err != nil {
 		return err
 	}
-	committed := false
+	saved, committed := false, false
 	defer func() {
 		if returned != nil && !committed {
-			if rollbackErr := previous.Save(s.profile); rollbackErr != nil {
+			if !saved {
+				return
+			}
+			if rollbackErr := p.Restore(s.profile, previous); rollbackErr != nil {
 				returned = errors.Join(returned, rollbackErr)
 			} else {
 				returned = errors.Join(returned, writePrivate(s.configPath, old))
@@ -697,6 +700,7 @@ func (s *Server) applyProxy(p managedproxy.Store, old cage.Config, resumeVersion
 	if err := p.Save(s.profile); err != nil {
 		return err
 	}
+	saved = true
 	cfg.ProxyURL = p.Endpoint()
 	cfg.ProxyRevision = p.Revision
 	if err := writePrivate(s.configPath, cfg); err != nil {

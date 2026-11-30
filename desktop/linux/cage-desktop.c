@@ -30,7 +30,7 @@ typedef struct {
     WebKitWebContext *web_context;
     WebKitUserContentManager *content;
     GdkRGBA background_color;
-    char *backend, *profile, *token, *smoke_output, *web_data, *web_cache;
+    char *agent_window_id, *backend, *profile, *token, *smoke_output, *web_data, *web_cache;
     const char *storage_phase, *storage_marker;
     int port, result;
     guint backend_commands;
@@ -230,7 +230,7 @@ static Command *backend_arguments_limited(const char *const *args, guint seconds
     GSubprocessLauncher *launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE);
     sanitize_child_media_env(launcher);
     g_subprocess_launcher_setenv(launcher, "CLAUDE_CAGE_CONFIG", app.profile, TRUE);
-    if (g_strcmp0(args[1], "desktop") == 0) {
+    if (g_strcmp0(args[1], "desktop") == 0 || g_strcmp0(args[1], "register-agent-window") == 0) {
         char owner[32];
         g_snprintf(owner, sizeof(owner), "%ld", (long)getpid());
         g_subprocess_launcher_setenv(launcher, "CAGE_DESKTOP_OWNER_PID", owner, TRUE);
@@ -1383,6 +1383,12 @@ static gboolean bridge_received(WebKitUserContentManager *manager, JSCValue *val
     } else if (!strcmp(name, "refreshLanguage")) {
         const char *args[] = {"interface-language", "--json", NULL};
         backend_arguments_limited(args, 4, 64 * 1024, language_refreshed, pending_reply(reply, context));
+    } else if (!strcmp(name, "registerAgentWindow")) {
+        if (!app.agent_window_id) app.agent_window_id = g_uuid_string_random();
+        char *origin = g_strdup_printf("http://localhost:%d", app.port);
+        const char *args[] = {app.backend, "register-agent-window", origin, app.agent_window_id, NULL};
+        backend_arguments(args, 10, browser_file_finished, pending_reply(reply, context));
+        g_free(origin);
     } else if (!strcmp(name, "refreshSession")) {
         backend("desktop", app.needs_update ? "--existing" : NULL, session_refreshed, pending_reply(reply, context));
     } else if (!strcmp(name, "reconnect")) {

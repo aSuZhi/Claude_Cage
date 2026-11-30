@@ -62,26 +62,21 @@ if ! declare -F cage_install_tool >/dev/null; then
   source "$here/repository-key.sh"
   source "$here/guest-tools.sh"
   cage_curl_download() { shift; curl "$@"; }
-  cage_apt_keyrings() { /usr/bin/python3 -I "$here/apt_source_policy.py"; }
+  cage_apt_snapshot() { sudo /usr/bin/python3 -I - "$@" <"$here/apt_source_policy.py"; }
   cage_publish_claude() { sudo /usr/bin/python3 -I "$here/publish_claude.py" "$@"; }
 fi
 
 install_repository_key() (
   set -euo pipefail
-  local url=$1 target=$2 pin=${3:-} format=${4:-} temporary replacement=''
+  local url=$1 target=$2 pin=${3:-} format=${4:-} temporary
   [[ $pin =~ ^[0-9A-F]{40}$ && $target == *."$format" && $format =~ ^(asc|gpg)$ ]] || {
     echo 'Repository requires an approved full primary fingerprint and keyring format.' >&2; return 1;
   }
   temporary=$(mktemp -d)
-  trap 'rm -rf -- "$temporary"; if [[ -n $replacement ]]; then sudo rm -f -- "$replacement"; fi' EXIT
+  trap 'rm -rf -- "$temporary"' EXIT
   cage_curl_download "$temporary/raw" --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --location --retry 3 "$url" -o "$temporary/raw" || return 1
-  verify_repository_key "$temporary/raw" "$pin" "$temporary/verified" "$format" || {
-    echo 'APT keyring is not the single approved primary key.' >&2; return 1;
-  }
-  replacement=$(sudo mktemp "$target.XXXXXXXX") || return 1
-  sudo install -m 0644 -o root -g root "$temporary/verified" "$replacement" || return 1
-  sudo mv -fT -- "$replacement" "$target" || return 1
-  replacement=''
+  cage_publish_repository_key "$target" "$pin" "$format" <"$temporary/raw"
+
 )
 
 for key in ${!AGENT_VM_INSTALL_@}; do
@@ -100,8 +95,10 @@ INSTALL_CODE_SERVER=${AGENT_VM_INSTALL_CODE_SERVER:-1}
 export DISABLE_AUTOUPDATER=1
 if [[ $INSTALL_CLAUDE == 1 ]]; then cage_claude_lock || exit 1; fi
 
+trap cage_finish_verified_apt EXIT
+cage_ensure_gpg || exit 1
 cage_check_apt_sources || exit 1
-if declare -F cage_prepare_base >/dev/null; then cage_prepare_base; fi
+if declare -F cage_prepare_base >/dev/null; then cage_prepare_base; cage_check_apt_sources; fi
 
 nodesource_key() {
   sudo install -d -m 0755 /etc/apt/keyrings
@@ -118,11 +115,16 @@ export PATH="$HOME/.local/bin:$PATH"
 # apt-get` below went out without the proxy and failed (#25). Keeping them
 # through sudo covers this script and every VM cloned from this base. Checked
 # with visudo before it is installed: a broken sudoers file breaks sudo.
-printf 'Defaults env_keep += "http_proxy https_proxy ftp_proxy no_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY NO_PROXY"\n' \
-  > /tmp/agent-vm-proxy.sudoers
-sudo visudo -cqf /tmp/agent-vm-proxy.sudoers
-sudo install -m 0440 -o root -g root /tmp/agent-vm-proxy.sudoers /etc/sudoers.d/10-agent-vm-proxy
-rm -f /tmp/agent-vm-proxy.sudoers
+sudo /bin/bash -c '
+  set -eu
+  stage=$(mktemp /etc/sudoers.d/.cage-proxy.XXXXXXXX)
+  trap '\''rm -f -- "$stage"'\'' EXIT
+  printf "%s\n" '\''Defaults env_keep += "http_proxy https_proxy ftp_proxy no_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY NO_PROXY"'\'' >"$stage"
+  chmod 0440 "$stage"
+  visudo -cf "$stage"
+  mv -fT -- "$stage" /etc/sudoers.d/10-agent-vm-proxy
+'
+
 
 # Disable needrestart's interactive prompts
 sudo mkdir -p /etc/needrestart/conf.d
@@ -232,6 +234,7 @@ if [[ "$INSTALL_NODE" == "1" ]]; then
   nodesource_key
   echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/nodesource.asc] https://deb.nodesource.com/node_24.x nodistro main" | sudo tee /etc/apt/sources.list.d/nodesource.list > /dev/null
   printf 'Package: nodejs\nPin: origin deb.nodesource.com\nPin-Priority: 600\n' | sudo tee /etc/apt/preferences.d/nodejs > /dev/null
+  cage_check_apt_sources
   apt_get update
   apt_get install -y --no-install-recommends nodejs
 fi

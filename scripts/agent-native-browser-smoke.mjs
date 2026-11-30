@@ -2,12 +2,12 @@
 // No VM is created. The initialization record is an isolated existing-user
 // fixture so the stopped workbench, including its sidebar, can be inspected.
 import assert from 'node:assert/strict';
+import { createHmac, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import { request as httpRequest } from 'node:http';
 import { setTimeout } from 'node:timers/promises';
 
 const binary = process.argv[2];
@@ -19,7 +19,8 @@ let pid, browser;
 const errors = [];
 const operations = [];
 const claims = [];
-const refreshTickets = new Set();
+const windowId = randomUUID();
+const windowProofs = new Set();
 let registrations = 0;
 let prooflessClaims = 0;
 
@@ -40,23 +41,28 @@ async function cli(args, input) {
   return result;
 }
 
-async function entry() {
+async function fixtureSession(context) {
   const record = JSON.parse(await readFile(join(profile, 'profile', 'control.json'), 'utf8'));
-  return new Promise((resolve, reject) => {
-    const body = JSON.stringify({ token: record.token });
-    const request = httpRequest({ hostname: 'localhost', port: record.port, path: '/api/launch', method: 'POST', headers: { Origin: `http://localhost:${record.port}`, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } }, response => {
-      let data = '';
-      response.setEncoding('utf8');
-      response.on('data', chunk => { data += chunk; });
-      response.on('end', () => {
-        if (response.statusCode !== 200) { reject(new Error('Could not authenticate the isolated launch entry.')); return; }
-        resolve(JSON.parse(data).url);
-      });
-    });
-    request.on('error', reject);
-    request.setTimeout(10000, () => request.destroy(new Error('Isolated controller launch timed out.')));
-    request.end(body);
-  });
+  assert.equal(record.pid, pid);
+  const origin = `http://localhost:${record.port}`;
+  const post = async (path, data, headers = {}) => {
+    const response = await context.request.post(origin + path, { data, headers: { Origin: origin, ...headers } });
+    assert.equal(response.status(), 200);
+    return response.json();
+  };
+  const sign = (domain, value) => createHmac('sha256', record.token)
+    .update('cage/private-session/v1\x00' + domain + '\x00' + value).digest('hex');
+  const launch = new URL((await post('/api/launch', { token: record.token })).url);
+  assert.equal(launch.origin, origin);
+  const ticket = launch.hash.slice(1);
+  await post('/api/session', { token: ticket }, { 'X-Cage-Session-Audience': 'controller', 'X-Cage-Session-Proof': sign('controller', ticket) });
+  return { origin, register: async () => {
+    registrations++;
+    const authorization = sign('register-agent-window', [origin, process.pid, windowId].join('\x00'));
+    const result = await post('/api/agent/native/window', { origin, owner: process.pid, window: windowId, authorization });
+    windowProofs.add(result.window_proof);
+    return result;
+  } };
 }
 
 async function submit(request) {
@@ -88,10 +94,10 @@ try {
   await cli(['call', 'account.create', '--input', '-'], { username: 'Agent browser acceptance', password: 'Ephemeral-Browser-Password-123!', confirm_password: 'Ephemeral-Browser-Password-123!' });
   browser = await chromium.launch({ headless: true, executablePath: process.env.CAGE_TEST_BROWSER_PATH });
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const fixture = await fixtureSession(context);
   const page = await context.newPage();
   page.on('pageerror', error => errors.push(error.message));
   page.on('response', async response => {
-    if (new URL(response.url()).pathname === '/api/agent/native/window' && response.status() === 200) registrations++;
     if (new URL(response.url()).pathname === '/api/agent/native' && response.request().method() === 'GET') {
       if (!response.request().headers()['x-cage-agent-window']) prooflessClaims++;
       try {
@@ -105,11 +111,8 @@ try {
       if (request.operation === 'status') return { supported: true, biometric_available: true, device_status: { automatic: 'disabled', biometric: 'disabled' } };
       throw new Error('请完成 Touch ID 用户验证（操作系统桥验收替身）。');
     }
-    if (request.action === 'refreshSession') {
-      const url = await entry();
-      refreshTickets.add(new URL(url).hash.slice(1));
-      return { url };
-    }
+    if (request.action === 'registerAgentWindow') return fixture.register();
+    if (request.action === 'refreshSession') return { url: fixture.origin + '/' };
     if (request.action === 'appUpdate') return { phase: 'manual', currentVersion: 'acceptance-fixture', message: 'OS updater fixture; no app files are modified.' };
     if (request.action === 'appearance' || request.action === 'workbenchReady' || request.action === 'clipboardSyncCancel') return true;
     throw new Error(`Unexpected OS bridge action in this smoke test: ${request.action}`);
@@ -119,7 +122,7 @@ try {
     // Count real document boots across the consumer's requested reload.
     sessionStorage.setItem('agent-native-browser-boots', String(Number(sessionStorage.getItem('agent-native-browser-boots') || 0) + 1));
   });
-  await page.goto(await entry());
+  await page.goto(fixture.origin + "/");
   await page.locator('.app').waitFor({ timeout: 20000 });
   await page.getByRole('complementary', { name: '项目与终端' }).waitFor();
   const boot = await page.evaluate(() => Number(sessionStorage.getItem('agent-native-browser-boots')));
@@ -144,17 +147,11 @@ try {
   assert.equal(read.result.values['cage-sidebar-collapsed'], 'true');
   assert.equal(read.result.values['cage-browser-tab-layout'], '"vertical"');
 
-  const biometric = await completed(await submit({ action: 'accountDevice', operation: 'enable', kind: 'biometric' }));
-  assert.equal(biometric.status, 'failed');
-  assert.match(biometric.error, /请完成 Touch ID 用户验证/);
-  assert.equal(operations.filter(item => item.action === 'accountDevice' && item.operation === 'enable').length, 1, 'The failed biometric action was repeated.');
-
-  const refreshed = await completed(await submit({ action: 'refreshSession' }));
-  assert.equal(refreshed.status, 'completed');
-  assert.deepEqual(refreshed.result, { refreshed: true });
-  assert.ok(refreshTickets.size > 0);
-  for (const ticket of refreshTickets) assert.ok(!JSON.stringify(refreshed).includes(ticket), 'The native refresh ticket reached Agent output.');
-  const forgedCompletion = await context.request.post(`${origin}/api/agent/native/${refreshed.id}/complete`, { headers: { Origin: origin, 'X-Cage-Connection': 'local' }, data: { result: { forged: true } } });
+  const status = await completed(await submit({ action: 'accountDevice', operation: 'status' }));
+  assert.equal(status.result.supported, true);
+  await assert.rejects(submit({ action: 'clipboardRead' }));
+  assert.equal(operations.filter(item => item.action === 'clipboardRead').length, 0);
+  const forgedCompletion = await context.request.post(`${origin}/api/agent/native/${status.id}/complete`, { headers: { Origin: origin, 'X-Cage-Connection': 'local' }, data: { result: { forged: true } } });
   assert.equal(forgedCompletion.status(), 403, 'A browser session without window proof could forge an OS completion.');
 
   const restored = await completed(await submit({ action: 'clientPreferences', operation: 'set', values: { 'cage-sidebar-collapsed': 'false' } }));
@@ -171,10 +168,10 @@ try {
   assert.ok(registrations >= 2, 'Document reload did not establish an independent native window proof.');
   assert.equal(prooflessClaims, 0, 'The real consumer omitted its window proof.');
   const persistedClientState = await page.evaluate(() => JSON.stringify({ local: { ...localStorage }, session: { ...sessionStorage } }));
-  for (const ticket of refreshTickets) assert.ok(!persistedClientState.includes(ticket), 'A native registration ticket was persisted by the UI.');
+  for (const ticket of windowProofs) assert.ok(!persistedClientState.includes(ticket), 'A native registration ticket was persisted by the UI.');
   assert.equal(claims.filter(id => id === preference).length, 1, 'A native request was claimed more than once.');
   assert.deepEqual(errors, []);
-  console.log('PASS: real Cage CLI + HTTP + compiled UI native queue, private window registration, ordinary-session claim/completion rejection, single claim, bidirectional sidebar preference, persistence/reload, OS verification failure, private refresh result and no VM startup. OS bridge was a fixture; no physical Touch ID or app installation was tested.');
+  console.log('PASS: real Cage CLI + HTTP + compiled UI native queue, private window registration, ordinary-session claim/completion rejection, single claim, bidirectional sidebar preference, persistence/reload, blocked clipboard requests, private registration and no VM startup. OS bridge was a fixture; no physical Touch ID or app installation was tested.');
 } finally {
   await browser?.close();
   if (pid) {

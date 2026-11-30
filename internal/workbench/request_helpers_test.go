@@ -16,7 +16,7 @@ func desktopRequestForTest(s *Server, method, path string, body []byte) *httptes
 	r.Header.Set("Origin", s.origin)
 	r.Header.Set("Content-Type", "application/json")
 	r.AddCookie(&http.Cookie{Name: s.cookieName(), Value: s.session})
-	r.AddCookie(&http.Cookie{Name: s.cookieName() + "-desktop", Value: trustedViewProof(s.token)})
+	r.AddCookie(&http.Cookie{Name: s.cookieName() + "-desktop", Value: nativeSettingsProof(s.token, s.origin, "desktop")})
 	w := httptest.NewRecorder()
 	s.handler().ServeHTTP(w, r)
 	return w

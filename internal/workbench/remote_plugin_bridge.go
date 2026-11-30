@@ -38,6 +38,17 @@ type bridgePluginSpec struct {
 	Tools       []*mcp.Tool `json:"tools"`
 }
 
+func validBridgeRegistration(specs []bridgePluginSpec) bool {
+	if len(specs) == 0 {
+		return true
+	}
+	if len(specs) != 1 || specs[0].Name != workspaceControlPlugin {
+		return false
+	}
+	bundled, ok := hostbridge.DefaultPluginByName(workspaceControlPlugin)
+	return ok && specs[0].DisplayName == bundled.Manifest.DisplayName && hostbridge.MatchesBundledTools(specs[0].Tools)
+}
+
 type bridgeFrame struct {
 	Type      string                    `json:"type"`
 	ID        string                    `json:"id,omitempty"`
@@ -367,6 +378,9 @@ func (s *Server) remoteClientPluginBridge(w http.ResponseWriter, r *http.Request
 		switch frame.Type {
 		case "pong":
 		case "register":
+			if !validBridgeRegistration(frame.Plugins) {
+				return
+			}
 			client.mu.Lock()
 			client.plugins = frame.Plugins
 			client.mu.Unlock()
@@ -589,7 +603,7 @@ func (m *clientPluginBridgeManager) setShared(ctx context.Context, name string, 
 	}
 
 	dir := filepath.Join(m.pluginsDir(), name)
-	manifest, err := hostbridge.LoadManifest(dir)
+	manifest, err := hostbridge.LoadInstalledManifest(dir)
 	if err != nil || manifest.Name != name {
 		return m.snapshot(), errors.New("本机没有找到这个插件")
 	}
@@ -909,7 +923,7 @@ func (m *clientPluginBridgeManager) snapshot() clientBridgeStatus {
 			continue
 		}
 		dir := filepath.Join(m.pluginsDir(), entry.Name())
-		manifest, err := hostbridge.LoadManifest(dir)
+		manifest, err := hostbridge.LoadInstalledManifest(dir)
 		if err != nil || manifest.Name != entry.Name() || manifest.Kind != hostbridge.KindHost {
 			continue
 		}

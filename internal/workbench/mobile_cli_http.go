@@ -93,6 +93,7 @@ func (s *Server) connectTerminal(w http.ResponseWriter, r *http.Request, automat
 		jsonReply(w, view)
 		return
 	}
+	var ccsProfile string
 	if needsTerminal {
 		s.mu.Lock()
 		launcher := claudeTerminalCommand(s.preferences)
@@ -101,6 +102,8 @@ func (s *Server) connectTerminal(w http.ResponseWriter, r *http.Request, automat
 			http.Error(w, "主机启动命令与原会话不一致，请恢复原配置后重试", 422)
 			return
 		}
+		prefix, _ := mobileLaunchArgs(launcher, claudeSelection{})
+		_, ccsProfile = interactiveLaunchTarget(prefix)
 	}
 	if (record.Resume || record.Connection != "") && needsTerminal {
 		var state struct {
@@ -118,6 +121,9 @@ func (s *Server) connectTerminal(w http.ResponseWriter, r *http.Request, automat
 			mode = "handoff"
 		}
 		query := map[string]any{"cli_id": record.CLIID, "config": record.GuestConfig, "workspace": record.GuestWorkspace}
+		if ccsProfile != "" {
+			query["ccs_profile"] = ccsProfile
+		}
 		if err := s.runCLIChannel(r.Context(), mode, query, &state); err != nil {
 			http.Error(w, err.Error(), 503)
 			return
