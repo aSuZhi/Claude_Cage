@@ -6,6 +6,7 @@ import fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { startFixtureController } from "./private-workbench-fixture.mjs";
 import { seed, verify } from "./personal-data-fixture.mjs";
 
 const source = process.argv[2];
@@ -58,13 +59,14 @@ try {
     assert.equal(await hash(path.join(installed, "Contents/Resources/cage")), result.backend_sha256);
     cli("verify-web-assets");
     running = true;
-    const entry = JSON.parse(cli("desktop", "--json"));
-    assert.equal(entry.status, "ready");
+    const { origin, cookie } = await startFixtureController(path.join(installed,"Contents/Resources/cage"), env);
     const page = await browser.newPage();
+    const split = cookie.indexOf("=");
+    await page.context().addCookies([{url:origin,name:cookie.slice(0,split),value:cookie.slice(split+1),httpOnly:true,sameSite:"Strict"}]);
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     try {
-      await page.goto(entry.url);
+      await page.goto(origin);
       if (phase === "install") {
         await page.getByRole("heading", { name: "注册 Cage 账户", exact: true }).waitFor();
         await page.getByRole("checkbox", { name: /^记住我/ }).uncheck();

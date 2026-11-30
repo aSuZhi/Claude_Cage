@@ -10,6 +10,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable instancetype)connectSavedRelay:(NSString *)relay lookup:(NSString *)lookup pin:(NSString *)pin
     assets:(NSString *)assets error:(NSError **)error NS_SWIFT_NAME(connectSaved(relay:lookup:pin:assets:));
 @property(nonatomic, readonly) NSURL *launchURL;
+@property(nonatomic, readonly) NSString *viewSession;
 - (void)suspend;
 - (BOOL)resume;
 - (void)close;

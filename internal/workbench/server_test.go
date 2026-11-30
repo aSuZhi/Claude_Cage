@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/loopback"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -127,6 +128,16 @@ func TestHostManagementBoundary(t *testing.T) {
 		t.Fatal("guest frames allowed")
 	}
 }
+func privateTestExchange(s *Server, ticket, audience string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest("POST", s.origin+"/api/session", strings.NewReader(`{"token":"`+ticket+`"}`))
+	r.Header.Set("Origin", s.origin)
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set(loopback.AudienceHeader, audience)
+	r.Header.Set(loopback.ProofHeader, loopback.Proof(s.token, audience, ticket))
+	w := httptest.NewRecorder()
+	s.handler().ServeHTTP(w, r)
+	return w
+}
 func TestBootstrapRequiresSecretAndIssuesHostOnlyCookie(t *testing.T) {
 	s := testServer(t)
 	if w := request(s, "POST", "/api/session", s.origin, `{"token":"wrong"}`, false); w.Code != 401 {
@@ -136,11 +147,15 @@ func TestBootstrapRequiresSecretAndIssuesHostOnlyCookie(t *testing.T) {
 		t.Fatal("extra JSON accepted")
 	}
 	ticket := s.issueTicket()
-	w := request(s, "POST", "/api/session", s.origin, `{"token":"`+ticket+`"}`, false)
+	external := request(s, "POST", "/api/session", s.origin, `{"token":"`+ticket+`"}`, false)
+	if external.Code != 401 || len(external.Result().Cookies()) != 0 {
+		t.Fatal("external browser obtained cookie")
+	}
+	w := privateTestExchange(s, ticket, loopback.Controller)
 	if w.Code != 200 {
 		t.Fatal(w.Code)
 	}
-	if replay := request(s, "POST", "/api/session", s.origin, `{"token":"`+ticket+`"}`, false); replay.Code != 401 {
+	if replay := privateTestExchange(s, ticket, loopback.Controller); replay.Code != 401 {
 		t.Fatal("bootstrap ticket may be replayed")
 	}
 	cookies := w.Result().Cookies()

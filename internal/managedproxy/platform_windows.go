@@ -238,6 +238,7 @@ func startWindowsCore(ctx context.Context, profile string, s Store) error {
 	}
 	go func() {
 		err := cmd.Wait()
+		defer sweepExitedRuntime(profile)
 		_ = log.Close()
 		if err != nil {
 			_ = diagnostics.New(profile).Record("error", "proxy", "core exited: "+err.Error())
@@ -264,4 +265,35 @@ func startWindowsCore(ctx context.Context, profile string, s Store) error {
 			}
 		}
 	}
+}
+
+func inactiveCore(ctx context.Context, profile string) (bool, error) {
+	path := windowsCoreRecordPath(profile)
+	b, err := host.ReadPrivateBytes(path, 4096)
+	if os.IsNotExist(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var r windowsCoreRecord
+	if json.Unmarshal(b, &r) != nil || r.PID < 2 || r.Created == 0 || r.Executable == "" {
+		return false, errors.New("无法核验代理进程记录")
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, r.PID)
+	if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer windows.CloseHandle(h)
+	if status, err := windows.WaitForSingleObject(h, 0); err == nil && status == windows.WAIT_OBJECT_0 {
+		return true, nil
+	}
+	image, started, err := identifyCore(h)
+	if err != nil {
+		return false, err
+	}
+	return !sameCore(r, image, started), nil
 }

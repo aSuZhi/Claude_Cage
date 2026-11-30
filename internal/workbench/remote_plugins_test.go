@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/Lee-xeo/Claude-Cage/internal/loopback"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -59,7 +60,7 @@ func startTestRemoteSession(t *testing.T, remote *Server, remoteDesktop bool) (*
 	transport := &originCookieTransport{base: ts.Client().Transport, jar: jar, origin: ts.URL}
 	client := &http.Client{Transport: transport}
 
-	launchBody, _ := json.Marshal(map[string]any{"token": remote.token, "remote_desktop": remoteDesktop})
+	launchBody, _ := json.Marshal(map[string]any{"token": remote.token, "remote_desktop": remoteDesktop, "audience": loopback.Remote})
 	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/launch", bytes.NewReader(launchBody))
 	req.Header.Set("Content-Type", "application/json")
 	res, err := client.Do(req)
@@ -75,6 +76,8 @@ func startTestRemoteSession(t *testing.T, remote *Server, remoteDesktop bool) (*
 
 	sessBody, _ := json.Marshal(map[string]string{"token": parsed.Fragment})
 	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/session", bytes.NewReader(sessBody))
+	req.Header.Set(loopback.AudienceHeader, loopback.Remote)
+	req.Header.Set(loopback.ProofHeader, loopback.Proof(remote.token, loopback.Remote, parsed.Fragment))
 	req.Header.Set("Content-Type", "application/json")
 	res, err = client.Do(req)
 	if err != nil || res.StatusCode != http.StatusOK {

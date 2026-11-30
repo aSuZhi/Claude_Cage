@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
@@ -69,8 +68,7 @@ func proxyCommand(command, profile string, cfg cage.Config) error {
 	if path == "" {
 		path = filepath.Join(profile, "config.json")
 	}
-	data, _ := json.MarshalIndent(cfg, "", "  ")
-	if err = managedproxy.Write(path, data); err != nil {
+	if err = cage.SaveConfig(path, cfg); err != nil {
 		return err
 	}
 	files, err := managedGateFiles(profile)

@@ -12,9 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -25,30 +23,13 @@ import (
 	"unicode/utf8"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"github.com/Lee-xeo/Claude-Cage/internal/keepawake"
+	"github.com/Lee-xeo/Claude-Cage/internal/loopback"
 	"github.com/Lee-xeo/Claude-Cage/internal/mobilelink"
 	"github.com/Lee-xeo/Claude-Cage/internal/remotelink"
 	qrcode "github.com/skip2/go-qrcode"
 )
-
-const maxPairedPhones = 8
-
-// UI-managed mobile enrollments on this host. CLI-managed devices keep their separate identities.
-type phoneRecord struct {
-	ID       string                 `json:"id,omitempty"`
-	Seed     []byte                 `json:"Seed"`
-	Pin      string                 `json:"Pin"`
-	Relay    string                 `json:"Relay"`
-	Lookup   string                 `json:"Lookup"`
-	Admin    string                 `json:"Admin"`
-	Device   *mobilelink.DeviceInfo `json:"device,omitempty"`
-	PairedAt time.Time              `json:"paired_at,omitempty"`
-}
-
-type phoneStore struct {
-	Version int           `json:"version"`
-	Devices []phoneRecord `json:"devices"`
-}
 
 type pairedPhoneView struct {
 	RelayPaused bool                   `json:"relay_paused,omitempty"`
@@ -93,13 +74,6 @@ func newPhoneID() string {
 	return hex.EncodeToString(b[:])
 }
 
-func legacyPhoneID(seed []byte) string {
-	h := sha256.New()
-	h.Write([]byte("cage-phone-id:"))
-	h.Write(seed)
-	return hex.EncodeToString(h.Sum(nil)[:12])
-}
-
 func (s *Server) phoneFile() string { return filepath.Join(s.profile, "mobile-paired-device.json") }
 
 func (p *mobilePairing) matchPhoneLocked(r *http.Request) *phoneSlot {
@@ -135,71 +109,47 @@ func (p *mobilePairing) recordsLocked() []phoneRecord {
 	return records
 }
 
-func (s *Server) savePhones(records []phoneRecord) error {
-	if len(records) == 0 {
-		if err := os.Remove(s.phoneFile()); err != nil && !os.IsNotExist(err) {
-			return err
-		}
+func (s *Server) readPhoneRecords() ([]byte, error) {
+	file, err := phoneRecordFile(s.profile)
+	if err != nil {
+		return nil, err
+	}
+	return file.Read()
+}
+
+func (s *Server) checkPhoneStorage() error {
+	plain, err := s.readPhoneRecords()
+	if os.IsNotExist(err) {
 		return nil
 	}
-	return writePrivate(s.phoneFile(), phoneStore{Version: 2, Devices: records})
+	if err != nil {
+		return err
+	}
+	defer clear(plain)
+	return validatePhoneRecords(plain)
 }
+func (s *Server) savePhones(records []phoneRecord) (err error) {
+	// Callers can hold account.mu then phones.mu. Gate revocation acquires
+	// other server locks; schedule it only after the file operation returns.
+	defer func() {
+		if errors.Is(err, host.ErrSealedRecord) {
+			go s.closeProxyGate("手机配对记录无法解密，外网保持关闭")
+		}
+	}()
 
-// Legacy records may contain a local HTTP test relay. Retain it for removal;
-// transport admission still requires an approved HTTPS origin.
-func validStoredPhoneRelay(origin string) bool {
-	if mobilelink.ValidRelayOrigin(origin) {
-		return true
+	file, err := phoneRecordFile(s.profile)
+	if err != nil {
+		return err
 	}
-	u, err := url.Parse(origin)
-	if err != nil || u.Scheme != "http" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || strings.Contains(origin, "#") {
-		return false
+	if len(records) == 0 {
+		return file.Save(nil)
 	}
-	ip := net.ParseIP(u.Hostname())
-	return strings.EqualFold(u.Hostname(), "localhost") || ip != nil && ip.IsLoopback()
-}
-
-func parsePhoneRecords(b []byte) ([]phoneRecord, error) {
-	var envelope struct {
-		Devices json.RawMessage `json:"devices"`
+	b, err := json.Marshal(phoneStore{Version: 2, Devices: records})
+	if err != nil {
+		return err
 	}
-	var records []phoneRecord
-	if json.Unmarshal(b, &envelope) == nil && len(envelope.Devices) > 0 {
-		var store phoneStore
-		if err := json.Unmarshal(b, &store); err != nil {
-			return nil, errors.New("无法读取手机配对记录")
-		}
-		records = store.Devices
-	} else {
-		var single phoneRecord
-		if err := json.Unmarshal(b, &single); err != nil {
-			return nil, errors.New("无法读取手机配对记录")
-		}
-		records = []phoneRecord{single}
-	}
-	if len(records) > maxPairedPhones {
-		return nil, errors.New("无法读取手机配对记录")
-	}
-	seenIDs := make(map[string]struct{}, len(records))
-	seenLookups := make(map[string]struct{}, len(records))
-	for i := range records {
-		r := &records[i]
-		if len(r.Seed) != ed25519.SeedSize || !validStoredPhoneRelay(r.Relay) || r.Lookup == "" {
-			return nil, errors.New("无法读取手机配对记录")
-		}
-		if r.ID == "" {
-			r.ID = legacyPhoneID(r.Seed)
-		}
-		if _, dup := seenIDs[r.ID]; dup {
-			return nil, errors.New("无法读取手机配对记录")
-		}
-		if _, dup := seenLookups[r.Lookup]; dup {
-			return nil, errors.New("无法读取手机配对记录")
-		}
-		seenIDs[r.ID] = struct{}{}
-		seenLookups[r.Lookup] = struct{}{}
-	}
-	return records, nil
+	defer clear(b)
+	return file.Save(b)
 }
 
 // The transport proof grants only phone operations and is revoked with the
@@ -218,7 +168,8 @@ func (s *Server) pairedPhoneRoom(r *http.Request) context.Context {
 }
 
 func (s *Server) restorePhone() error {
-	b, err := os.ReadFile(s.phoneFile())
+	b, err := s.readPhoneRecords()
+	defer clear(b)
 	if os.IsNotExist(err) {
 		return nil
 	}
@@ -353,11 +304,15 @@ func (s *Server) phoneRoom(ctx context.Context, slot *phoneSlot) error {
 	seed := append([]byte(nil), slot.record.Seed...)
 	relayOrigin, admin, lookup, pin := slot.record.Relay, slot.record.Admin, slot.record.Lookup, slot.record.Pin
 	p.mu.Unlock()
-	id, err := remotelink.IdentityFromKey(ed25519.NewKeyFromSeed(seed))
+	defer clear(seed)
+	privateKey := ed25519.NewKeyFromSeed(seed)
+	defer clear(privateKey)
+	id, err := remotelink.IdentityFromKey(privateKey)
 	if err != nil {
 		return err
 	}
-	b, err := mobilelink.OpenWorkbench(ctx, s.origin, s.issueTicket())
+	ticket := s.tickets.issueFor(ticketPlain, loopback.Remote)
+	b, err := mobilelink.OpenWorkbench(ctx, s.origin, ticket, loopback.Proof(s.token, loopback.Remote, ticket))
 	if err != nil {
 		return err
 	}
@@ -526,13 +481,13 @@ func (s *Server) removePhone(w http.ResponseWriter, r *http.Request) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if targetID == "" {
-		if p.pending != nil {
-			p.pending()
-			p.pending = nil
-		}
 		if err := s.savePhones(nil); err != nil {
 			requestError(w, err)
 			return
+		}
+		if p.pending != nil {
+			p.pending()
+			p.pending = nil
 		}
 		for _, slot := range p.slots {
 			if slot.serving != nil {

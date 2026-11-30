@@ -16,6 +16,7 @@ import (
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/Lee-xeo/Claude-Cage/internal/exitpolicy"
 	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 	"github.com/Lee-xeo/Claude-Cage/internal/mobilelink"
 	"github.com/Lee-xeo/Claude-Cage/internal/mounts"
 	"github.com/Lee-xeo/Claude-Cage/internal/paths"
@@ -185,6 +186,23 @@ type savedProfile struct {
 }
 
 func writePrivate(path string, v any) error {
+	if c, ok := v.(cage.Config); ok {
+		return cage.SaveConfig(path, c)
+	}
+	if snapshot, ok := v.(savedProfile); ok {
+		disk, err := snapshot.Config.ForStorage()
+		if err != nil {
+			return err
+		}
+		snapshot.Config = disk
+		return host.WithPrivateLock(path+".lock", func() error {
+			b, err := json.MarshalIndent(snapshot, "", "  ")
+			if err != nil {
+				return err
+			}
+			return host.ReplacePrivate(path, b, nil)
+		})
+	}
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
@@ -384,4 +402,52 @@ func probeLocationForIP(ctx context.Context, c cage.Config, ip string, options e
 		loc.routeFingerprint = c.Fingerprint()
 	}
 	return loc, err
+}
+
+// The restore path always selects the current proxy. Scrub credentials from
+// older rollback snapshots too, preserving other fields and the saved revision.
+func migratePreviousProxy(profile string) error {
+	path := filepath.Join(profile, "previous-profile.json")
+	if _, err := os.Lstat(path); os.IsNotExist(err) {
+		return nil
+	}
+	return host.WithPrivateLock(path+".lock", func() error {
+		b, err := host.ReadPrivateBytes(path, 1<<20)
+		if err != nil {
+			return err
+		}
+		defer clear(b)
+		var snapshot map[string]json.RawMessage
+		if json.Unmarshal(b, &snapshot) != nil {
+			return errors.New("历史配置无法解析，已保留原文件")
+		}
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(snapshot["config"], &fields) != nil {
+			return errors.New("历史代理配置无法解析")
+		}
+		var c cage.Config
+		if err := json.Unmarshal(fields["proxy_url"], &c.ProxyURL); err != nil {
+			return err
+		}
+		safe, err := c.ForStorage()
+		if err != nil || safe.ProxyURL == c.ProxyURL {
+			return err
+		}
+		if _, err := os.Stat(filepath.Join(managedproxy.Dir(profile), "sources.json")); err != nil {
+			return err
+		}
+		if _, err := managedproxy.Load(profile); err != nil {
+			return err
+		}
+		fields["proxy_url"], _ = json.Marshal(safe.ProxyURL)
+		snapshot["config"], err = json.Marshal(fields)
+		if err != nil {
+			return err
+		}
+		updated, err := json.MarshalIndent(snapshot, "", "  ")
+		if err != nil {
+			return err
+		}
+		return host.ReplacePrivate(path, updated, nil)
+	})
 }

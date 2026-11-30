@@ -690,6 +690,11 @@ public final class MainActivity extends Activity {
                     if (didBackground) worker.execute(connected::suspend);
                     ConnectedDevice next = new ConnectedDevice(relay + "\n" + pin, connected, url,
                         getString(R.string.computer_numbered, connections.size() + 1));
+                    if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) && !connections.isEmpty()) {
+                        worker.execute(() -> close(connected));
+                        status.setText("请更新 Android System WebView 后再同时连接多台电脑");
+                        return;
+                    }
                     connections.put(next.hostKey, next);
                     createBrowser(next);
                     enterDevice(next);
@@ -780,12 +785,23 @@ public final class MainActivity extends Activity {
     private void createBrowser(ConnectedDevice connected) {
         WebView view = new WebView(this);
         connected.view = view;
+        final boolean isolated = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE);
+        final CookieManager cookies;
+        if (isolated) {
+            // Reuse a profile for this paired host only. Each live WebView has
+            // its own cookie manager when several host ports are open.
+            String name = "cage-" + java.util.UUID.nameUUIDFromBytes(connected.hostKey.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            WebViewCompat.setProfile(view, name);
+            cookies = WebViewCompat.getProfile(view).getCookieManager();
+        } else {
+            cookies = CookieManager.getInstance();
+        }
         WebView.setWebContentsDebuggingEnabled(false);
         WebSettings settings = view.getSettings(); settings.setJavaScriptEnabled(true); settings.setAllowFileAccess(false); settings.setAllowContentAccess(false);
         String language = "ru".equals(getString(R.string.ui_language)) ? " CageLocale/ru" : "";
         settings.setUserAgentString(settings.getUserAgentString() + " CageMobile/1" + language);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW); settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
-        CookieManager.getInstance().setAcceptThirdPartyCookies(view,false);
+        cookies.setAcceptThirdPartyCookies(view,false);
         final int port = connected.launch.getPort();
         java.util.Set<String> origins = java.util.Collections.singleton("http://127.0.0.1:" + port);
         if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
@@ -838,7 +854,14 @@ public final class MainActivity extends Activity {
             launch = launch.buildUpon().appendQueryParameter("page", "archived").build();
             openArchivedAfterConnect = false;
         }
-        view.loadUrl(launch.toString());
+        final String destination = launch.toString();
+        String secret = connected.client.viewSession();
+        if (secret == null || !secret.matches("[A-Za-z0-9_-]{43}")) { close(connected.client); return; }
+        cookies.removeSessionCookies(removed -> {
+            if (connections.get(connected.hostKey) != connected || connected.view != view) return;
+            cookies.setCookie(destination, "cage_mobile_link_" + port + "=" + secret + "; Path=/; HttpOnly; SameSite=Strict",
+                accepted -> { if (Boolean.TRUE.equals(accepted) && connections.get(connected.hostKey) == connected) view.loadUrl(destination); });
+        });
     }
     private void openArchivedSessions() {
         if (activeDevice != null && connections.containsValue(activeDevice)) {

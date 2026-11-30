@@ -16,8 +16,9 @@ type sessionTickets struct {
 }
 
 type sessionTicket struct {
-	expires time.Time
-	scope   ticketScope
+	expires  time.Time
+	audience string
+	scope    ticketScope
 }
 
 const sessionTicketLifetime = time.Minute
@@ -30,7 +31,8 @@ func (t *sessionTickets) now() time.Time {
 }
 
 // issue returns a new ticket and forgets the ones that expired unused.
-func (t *sessionTickets) issue(scope ticketScope) string {
+func (t *sessionTickets) issue(scope ticketScope) string { return t.issueFor(scope, "controller") }
+func (t *sessionTickets) issueFor(scope ticketScope, audience string) string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := t.now()
@@ -43,16 +45,22 @@ func (t *sessionTickets) issue(scope ticketScope) string {
 		}
 	}
 	token := randomToken()
-	t.issued[token] = sessionTicket{expires: now.Add(sessionTicketLifetime), scope: scope}
+	t.issued[token] = sessionTicket{expires: now.Add(sessionTicketLifetime), scope: scope, audience: audience}
 	return token
 }
 
 // redeem spends a ticket. It is gone afterwards whether or not it was still
 // valid, so a ticket seen once on the wire cannot be tried again.
 func (t *sessionTickets) redeem(token string) (ticketScope, bool) {
+	return t.redeemFor(token, "controller")
+}
+func (t *sessionTickets) redeemFor(token, audience string) (ticketScope, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	ticket, ok := t.issued[token]
+	if ok && ticket.audience != audience {
+		return ticketPlain, false
+	}
 	delete(t.issued, token)
 	if !ok || !t.now().Before(ticket.expires) {
 		return ticketPlain, false

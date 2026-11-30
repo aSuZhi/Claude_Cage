@@ -115,10 +115,7 @@ export function ClientRoot({ children }) {
     document.addEventListener("visibilitychange", shown);
     window.addEventListener("cage-window-visibility", shown);
     (async () => {
-      if (location.hash) {
-        await api("/session", { token: location.hash.slice(1) });
-        history.replaceState(null, "", location.pathname);
-      }
+      if (location.hash) history.replaceState(null, "", location.pathname + location.search);
       try {
         await applyInterfaceLanguage(await api("/client/language"));
       } catch {

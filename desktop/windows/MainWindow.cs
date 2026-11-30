@@ -268,6 +268,12 @@ internal sealed class MainWindow : Form
             core.Settings.AreBrowserAcceleratorKeysEnabled = false;
             core.Settings.IsPasswordAutosaveEnabled = false; core.Settings.IsGeneralAutofillEnabled = false;
             core.NavigationStarting += (_, e) => { if (!UpdatePolicy.IsWorkbench(e.Uri, expectedPort)) e.Cancel = true; };
+            core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
+            core.WebResourceRequested += (_, e) => {
+                if (!UpdatePolicy.IsWorkbenchResource(e.Request.Uri, expectedPort))
+                    e.Response = environment.CreateWebResourceResponse(null, 403, "Origin refused", "Cache-Control: no-store");
+            };
+            core.FrameNavigationStarting += (_, e) => { if (e.Uri != "about:blank" && !UpdatePolicy.IsWorkbench(e.Uri, expectedPort)) e.Cancel = true; };
             core.NewWindowRequested += (_, e) => e.Handled = true;
             core.DownloadStarting += (_, e) => e.Cancel = true;
             core.PermissionRequested += (_, e) => {
@@ -419,6 +425,40 @@ internal sealed class MainWindow : Form
         finally { allowQuit = true; BeginInvoke(Close); }
     }
 
+    // The pipe values are consumed by the native cookie store, never by page JavaScript.
+    private readonly SemaphoreSlim sessionInstall = new(1, 1);
+    private async Task<Uri> InstallSession(JsonElement data, bool renewal = false)
+    {
+        await sessionInstall.WaitAsync(lifetime.Token);
+        try { return await InstallSessionLocked(data, renewal); }
+        finally { sessionInstall.Release(); }
+    }
+
+    private async Task<Uri> InstallSessionLocked(JsonElement data, bool renewal)
+    {
+        var entry = UpdatePolicy.Entry(data.Text("url"));
+        if (renewal && entry.Port != expectedPort) return entry;
+        string name = "cage_session_" + entry.Port;
+        var session = data.Text("session");
+        var proof = data.Text("desktop_proof");
+        static bool Valid(string value) => value.Length == 64 && value.All(char.IsAsciiHexDigit);
+        if (!Valid(session) || !Valid(proof)) throw new InvalidDataException("桌面会话凭据无效");
+        var manager = web.CoreWebView2.CookieManager;
+        if (entry.Port != expectedPort) expectedPort = 0;
+        foreach (var old in await manager.GetCookiesAsync(entry.AbsoluteUri))
+            if (old.Name.StartsWith("cage_session_", StringComparison.Ordinal)) manager.DeleteCookie(old);
+        foreach (var pair in new[] { (name, session), (name + "-desktop", proof) })
+        {
+            var cookie = manager.CreateCookie(pair.Item1, pair.Item2, entry.Host, "/");
+            cookie.IsHttpOnly = true;
+            cookie.IsSecure = false;
+            cookie.SameSite = CoreWebView2CookieSameSiteKind.Strict;
+            manager.AddOrUpdateCookie(cookie);
+        }
+        expectedPort = entry.Port;
+        return entry;
+    }
+
     private async Task Bootstrap(params string[] options)
     {
         if (bootstrapping || web.CoreWebView2 == null || updater.Installing) return;
@@ -437,7 +477,7 @@ internal sealed class MainWindow : Form
             {
                 message.Text = data.Text("message"); existing.Show(); complete.Show(); return;
             }
-            var entry = UpdatePolicy.Entry(data.Text("url")); expectedPort = entry.Port;
+            var entry = await InstallSession(data); expectedPort = entry.Port;
             smokePhase = "loading_workbench";
             Text = controllerNeedsUpdate ? InterfaceLanguage.Text("Cage（更新待完成）") : "Cage";
             web.CoreWebView2.Navigate(entry.AbsoluteUri);
@@ -721,7 +761,9 @@ internal sealed class MainWindow : Form
                     if (updater.Installing) throw new IOException("正在安装更新，Cage 将自动重新启动");
                     var (exit, data) = await Backend.Json(controllerNeedsUpdate ? ["desktop", "--json", "--existing"] : ["desktop", "--json"], lifetime.Token);
                     if (exit != 0) throw new IOException("工作台会话恢复失败");
-                    result = new { url = UpdatePolicy.Entry(data.Text("url")).AbsoluteUri }; break;
+                    var refreshed = UpdatePolicy.Entry(data.Text("url"));
+                    if (refreshed.Port == expectedPort) await InstallSession(data, renewal: true);
+                    result = new { url = refreshed.AbsoluteUri }; break;
                 case "reconnect": result = true; _ = Bootstrap(); break;
                 case "quitNow": result = true; allowQuit = true; BeginInvoke(Close); break;
                 default: throw new InvalidDataException("未知原生操作");

@@ -108,7 +108,7 @@ func newFixture(t *testing.T) *fixture {
 		}
 	}))
 	t.Cleanup(control.Close)
-	f.backend, err = mobilelink.OpenWorkbench(context.Background(), control.URL, ticket)
+	f.backend, err = mobilelink.OpenWorkbench(context.Background(), control.URL, ticket, strings.Repeat("a", 64))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,12 +216,14 @@ func TestNativeRequestsAcrossRealRelay(t *testing.T) {
 		t.Fatal(err)
 	}
 	u, err := url.Parse(entry)
-	if err != nil || u.Hostname() != "127.0.0.1" || u.Path != "/link-bootstrap" || u.Fragment == "" {
+	if err != nil || u.Hostname() != "127.0.0.1" || u.Path != "/" || u.Fragment != "" {
 		t.Fatal("invalid native UI entry")
 	}
 	browser := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 2 * time.Second}
 	defer browser.CloseIdleConnections()
-	res, err := browser.Get(u.Scheme + "://" + u.Host + u.Path)
+	nativeReq, _ := http.NewRequest("GET", entry, nil)
+	nativeReq.AddCookie(&http.Cookie{Name: "cage_mobile_link_" + u.Port(), Value: c.ViewSession()})
+	res, err := browser.Do(nativeReq)
 	if err != nil {
 		t.Fatal("cannot open native UI bootstrap")
 	}
@@ -235,7 +237,7 @@ func TestNativeRequestsAcrossRealRelay(t *testing.T) {
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if res, err := browser.Get(u.Scheme + "://" + u.Host + u.Path); err == nil {
+	if res, err := browser.Do(nativeReq); err == nil {
 		res.Body.Close()
 		t.Fatal("discarded native UI remained reachable")
 	}
@@ -348,37 +350,16 @@ func TestLocalBrowserSessionAndHostHeaders(t *testing.T) {
 	if res := call("GET", "/", "", nil, nil); res.StatusCode != 401 {
 		t.Fatal("unauthenticated browser obtained UI")
 	}
-	if res := call("GET", "/link-bootstrap?page=archived", "", nil, nil); res.StatusCode != 200 {
-		t.Fatal("native archive entry could not bootstrap")
+	if entry.Fragment != "" || entry.Path != "/" {
+		t.Fatal("native URL contained a ticket")
 	}
-	if res := call("GET", "/link-bootstrap?page=other", "", nil, nil); res.StatusCode != 401 {
-		t.Fatal("unexpected native bootstrap query accepted")
+	for _, ref := range []string{origin, "https://untrusted.invalid"} {
+		if res := call("POST", "/link-session", ref, nil, body); res.StatusCode != 403 || len(res.Cookies()) != 0 {
+			t.Fatal("browser minted a session")
+		}
 	}
-	russian, err := http.NewRequest("GET", origin+"/link-bootstrap?page=archived", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	russian.Header.Set("User-Agent", "Android WebView CageMobile/1 CageLocale/ru")
-	boot, err := web.Client().Do(russian)
-	if err != nil {
-		t.Fatal(err)
-	}
-	bodyRU, err := io.ReadAll(boot.Body)
-	boot.Body.Close()
-	if err != nil || boot.StatusCode != 200 || !strings.Contains(string(bodyRU), `lang="ru"`) || len(boot.Cookies()) != 0 {
-		t.Fatalf("Russian bootstrap changed session state or did not localize: status=%d err=%v", boot.StatusCode, err)
-	}
-	if res := call("POST", "/link-session", "https://untrusted.invalid", nil, body); res.StatusCode != 403 {
-		t.Fatal("cross-origin browser obtained session")
-	}
-	res := call("POST", "/link-session", origin, nil, body)
-	cookies := res.Cookies()
-	if res.StatusCode != 204 || len(cookies) != 1 || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode {
-		t.Fatal("browser bootstrap did not issue a protected local cookie")
-	}
-	if res := call("POST", "/link-session", origin, nil, body); res.StatusCode != 401 {
-		t.Fatal("bootstrap was usable twice")
-	}
+	cookies := []*http.Cookie{{Name: "cage_mobile_link_" + entry.Port(), Value: b.NativeSession()}}
+	var res *http.Response
 	for _, path := range []string{"/", "/?page=archived", "/api/mobile/cli/projects"} {
 		res = call("GET", path, "", cookies[0], nil)
 		if res.StatusCode != 200 || len(res.Cookies()) != 0 {

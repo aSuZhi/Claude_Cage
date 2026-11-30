@@ -294,6 +294,9 @@ func serve(configPath string, clientOnly bool, fullConfigPath string) (returned 
 				return err
 			}
 		}
+		if err := managedproxy.SweepRuntime(profile); err != nil {
+			return errors.Join(err, s.closeProxyGate("无法核验或清理代理运行配置，外网保持关闭"))
+		}
 		s.bundledPlugins().ensure()
 		if e := s.retireLocalProxyCore(); e != nil {
 			// Revoke the gate even if the old process cannot be stopped.
@@ -301,11 +304,6 @@ func serve(configPath string, clientOnly bool, fullConfigPath string) (returned 
 			s.safety.monitorError = "旧代理核心尚未停止，请迁移到远程节点后重新应用；外网保持关闭"
 			diagnostics.Log("error", "proxy", "停止旧代理核心失败："+e.Error())
 		}
-		go func() {
-			if e := managedproxy.SweepPreflight(profile); e != nil {
-				diagnostics.Log("warn", "proxy", "清理遗留候选代理失败："+e.Error())
-			}
-		}()
 		// A previously running VM cannot keep an unmanaged endpoint online.
 		if cfg, e := loadConfig(configPath); e != nil || cfg.RequireManagedProxy(profile) != nil {
 			_ = s.closeProxyGate("尚未配置有效节点，外网保持关闭")
@@ -313,11 +311,15 @@ func serve(configPath string, clientOnly bool, fullConfigPath string) (returned 
 		if s.networkPaused {
 			_ = s.closeProxyGate("网络保持暂停，请手动恢复后再联网")
 		}
-		s.startMonitors()
+		if err = migratePreviousProxy(profile); err != nil {
+			return errors.Join(err, s.closeProxyGate("历史配置迁移失败，外网保持关闭"))
+		}
 		if err = s.restorePhone(); err != nil {
-			s.phones.status = "无法恢复手机配对，请移除旧记录后重试"
+			s.phones.status = "无法解密或校验手机配对记录，请保留原件并核对系统用户或备份"
+			return errors.Join(err, s.closeProxyGate(s.phones.status))
 		}
 		defer s.stopPhone()
+		s.startMonitors()
 	}
 	s.identity, err = currentController()
 	if err != nil {
@@ -381,35 +383,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("DELETE /api/mobile-pair", s.removePhone)
 	mux.HandleFunc("POST /api/mobile/device", s.reportPhoneDevice)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { jsonReply(w, map[string]bool{"ready": true}) })
-	mux.HandleFunc("POST /api/launch", func(w http.ResponseWriter, r *http.Request) {
-		var input struct {
-			Token         string `json:"token"`
-			RemoteDesktop bool   `json:"remote_desktop,omitempty"`
-			TrustedView   bool   `json:"trusted_view,omitempty"`
-		}
-		if !readJSON(w, r, &input) {
-			return
-		}
-		if !equalSecret(input.Token, s.token) {
-			http.Error(w, "Launcher refused", http.StatusUnauthorized)
-			return
-		}
-		// Only the desktop entry hands its window the trusted-view proof. A
-		// workload controller keeps that proof in launcher cookie jars.
-		if input.TrustedView && (!s.desktopEntry || input.RemoteDesktop) {
-			http.Error(w, "Launcher refused", http.StatusBadRequest)
-			return
-		}
-		scope := ticketPlain
-		switch {
-		case input.RemoteDesktop:
-			scope = ticketRemoteDesktop
-		case input.TrustedView:
-			scope = ticketTrustedView
-		}
-		ticket := s.issueScopedTicket(scope)
-		jsonReply(w, launchResponse{ConfigPath: s.configPath, ClientOnly: s.clientOnly, DesktopGateway: s.desktopEntry, SessionID: desktopSessionID(), URL: s.origin + "/?launch=" + randomToken()[:8] + "#" + ticket, Controller: s.identity})
-	})
+	mux.HandleFunc("POST /api/launch", s.launchTicket)
 	if s.desktopEntry || s.clientOnly {
 		mux.HandleFunc("POST /api/handoff", s.handoffEntry)
 	} else {
@@ -420,27 +394,7 @@ func (s *Server) handler() http.Handler {
 	if s.desktopEntry {
 		mux.HandleFunc("POST /api/desktop-owner", s.registerDesktopOwner)
 	}
-	mux.HandleFunc("POST /api/session", func(w http.ResponseWriter, r *http.Request) {
-		var v struct {
-			Token string `json:"token"`
-		}
-		if !readJSON(w, r, &v) {
-			return
-		}
-		scope, ok := s.consumeScopedTicket(v.Token)
-		if !ok {
-			http.Error(w, "访问凭证无效，请从 Cage 应用重新打开。", http.StatusUnauthorized)
-			return
-		}
-		http.SetCookie(w, &http.Cookie{Name: s.cookieName(), Value: s.session, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 86400 * 30})
-		switch scope {
-		case ticketRemoteDesktop:
-			http.SetCookie(w, &http.Cookie{Name: s.cookieName() + "-remote-desktop", Value: remoteDesktopProof(s.token), Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 86400 * 30})
-		case ticketTrustedView:
-			http.SetCookie(w, &http.Cookie{Name: s.cookieName() + "-desktop", Value: trustedViewProof(s.token), Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 86400 * 30})
-		}
-		jsonReply(w, map[string]bool{"ok": true})
-	})
+	mux.HandleFunc("POST /api/session", s.exchangeSession)
 	mux.HandleFunc("GET /api/status", s.status)
 	mux.HandleFunc("GET /api/host-cli", s.hostCLI)
 	mux.HandleFunc("GET /api/environment/initialization", s.initialization)
@@ -597,7 +551,8 @@ func (s *Server) handler() http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://"+origin.Host+"; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; object-src 'none'; frame-src "+s.origin+hostViewPrefix+"; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+		w.Header().Set("X-DNS-Prefetch-Control", "off")
+		w.Header().Set("Content-Security-Policy", workbenchCSP(s.origin, origin.Host))
 		if (r.Method != "GET" && r.Method != "HEAD") || strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 			if r.Header.Get("Origin") != s.origin {
 				http.Error(w, "Origin refused", 403)

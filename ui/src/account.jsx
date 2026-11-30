@@ -107,10 +107,7 @@ export function AccountProvider({ children }) {
     };
     const start = async () => {
       try {
-        if (location.hash) {
-          await api("/session", { token: location.hash.slice(1) });
-          history.replaceState(null, "", location.pathname);
-        }
+        if (location.hash) history.replaceState(null, "", location.pathname + location.search);
         window.dispatchEvent(new Event("cage-session-ready"));
         if (live) await poll();
       } catch (e) {

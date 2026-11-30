@@ -146,3 +146,15 @@ func TestProcargsExecutable(t *testing.T) {
 		}
 	}
 }
+
+func TestSweepRetainsUnverifiablePreflightOwner(t *testing.T) {
+	parent := t.TempDir()
+	dir := stalePreflightDir(t, parent, preflightDirPrefix+"fixture", nil)
+	if err := Write(filepath.Join(dir, preflightRecordName), []byte("{")); err != nil {
+		t.Fatal(err)
+	}
+	err := sweepPreflight(parent, func(preflightCoreRecord) error { t.Fatal("unverified PID used"); return nil })
+	if err == nil || !exists(filepath.Join(dir, "config.yaml")) {
+		t.Fatal("unverified runtime lost")
+	}
+}

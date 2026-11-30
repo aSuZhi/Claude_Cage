@@ -1106,11 +1106,7 @@ function App() {
     };
     (async () => {
       try {
-        const token = location.hash.slice(1);
-        if (token) {
-          await api("/session", { token });
-          history.replaceState(null, "", location.pathname);
-        }
+        if (location.hash) history.replaceState(null, "", location.pathname + location.search);
         const config = await api("/settings");
         window.dispatchEvent(new Event("cage-session-ready"));
         if (!live) return;

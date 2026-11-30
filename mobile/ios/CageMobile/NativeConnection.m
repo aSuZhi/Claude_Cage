@@ -101,7 +101,7 @@ static void setError(NSError **error, NSString *text) {
         [client close:nil]; setError(error, @"无法打开手机工作台。"); return nil;
     }
     CMConnection *result = [[CMConnection alloc] init];
-    result->_client = client; result->_launchURL = url.URL;
+    result->_client = client; result->_launchURL = url.URL; result->_viewSession = [[client viewSession] copy];
     return result;
 }
 + (NSString *)pairCode:(NSString *)code relay:(NSString *)relay error:(NSError **)error {

@@ -5,7 +5,7 @@ import path from "node:path";
 
 const parts = [];
 for await (const chunk of process.stdin) parts.push(chunk);
-const entry = Buffer.concat(parts).toString("utf8").trim();
+const { url: entry, session } = JSON.parse(Buffer.concat(parts).toString("utf8"));
 const engine = process.env.CAGE_TEST_CHANNEL_BROWSER;
 const playwright = await import(process.env.CAGE_PLAYWRIGHT_MODULE || "playwright");
 const browser = await playwright[engine].launch({headless:true});
@@ -13,6 +13,7 @@ let page;
 const snapshots = [];
 try {
   page = await browser.newPage({viewport:{width:390,height:844},isMobile:true,hasTouch:true});
+  await page.context().addCookies([{url:entry,name:"cage_mobile_link_"+new URL(entry).port,value:session,httpOnly:true,sameSite:"Strict"}]);
   await page.addInitScript(() => {
     window.fixtureInputEvents = [];
     for (const kind of ["input","change"]) document.addEventListener(kind,event=>{

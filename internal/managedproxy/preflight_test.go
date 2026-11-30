@@ -218,7 +218,7 @@ func TestStartPreflightUsesCandidateDNSAndIsolatesFromActiveProxy(t *testing.T) 
 	if len(workDirs) != 1 {
 		t.Fatalf("preflight work dirs=%v", workDirs)
 	}
-	if _, ok := readPreflightRecord(workDirs[0]); !ok {
+	if _, ok, err := readPreflightRecord(workDirs[0]); err != nil || !ok {
 		t.Fatal("preflight core record missing")
 	}
 	if err := sweepPreflight(Dir(profile), func(preflightCoreRecord) error { t.Fatal("live preflight swept"); return nil }); err != nil || !exists(workDirs[0]) {

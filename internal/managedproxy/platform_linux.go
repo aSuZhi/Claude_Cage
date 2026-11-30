@@ -248,6 +248,7 @@ func startLinuxCore(ctx context.Context, profile string, s Store) error {
 			_ = diagnostics.New(profile).Record("error", "proxy", "core exited: "+err.Error())
 		}
 		close(exited)
+		sweepExitedRuntime(profile)
 	}()
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
@@ -274,4 +275,23 @@ func startLinuxCore(ctx context.Context, profile string, s Store) error {
 			}
 		}
 	}
+}
+
+func inactiveCore(ctx context.Context, profile string) (bool, error) {
+	b, err := host.ReadPrivateBytes(linuxCoreRecordPath(profile), 4096)
+	if os.IsNotExist(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var record linuxCoreRecord
+	if json.Unmarshal(b, &record) != nil || record.PID < 2 || record.Started == 0 || record.BootID == "" {
+		return false, errors.New("无法核验代理进程记录")
+	}
+	current, err := identifyLinuxCore(record.PID)
+	if os.IsNotExist(err) {
+		return true, nil
+	}
+	return err == nil && current != record, err
 }

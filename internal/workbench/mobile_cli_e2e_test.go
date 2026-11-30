@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"github.com/Lee-xeo/Claude-Cage/internal/loopback"
 	"github.com/Lee-xeo/Claude-Cage/internal/testrelay"
 	"io"
 	"net"
@@ -303,7 +304,8 @@ func newMobileCLIWorkbench(t *testing.T) (*Server, *mobilelink.Workbench, string
 	s.origin = server.URL
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	b, err := mobilelink.OpenWorkbench(ctx, s.origin, s.issueTicket())
+	ticket := s.tickets.issueFor(ticketPlain, loopback.Remote)
+	b, err := mobilelink.OpenWorkbench(ctx, s.origin, ticket, loopback.Proof(s.token, loopback.Remote, ticket))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -370,7 +372,8 @@ func TestMobileCLIThroughRelayAndSSH(t *testing.T) {
 		web.Start()
 		defer web.Close()
 		driver := exec.CommandContext(ctx, "node", "../../ui/scripts/mobile-cli-live-smoke.mjs")
-		driver.Stdin = strings.NewReader(entry)
+		native, _ := json.Marshal(map[string]string{"url": entry, "session": handler.NativeSession()})
+		driver.Stdin = bytes.NewReader(native)
 		driver.Env = append(os.Environ(), "CAGE_TEST_MOBILE_MARKER="+filepath.Join(project, "mobile-approved.txt"), "CAGE_TEST_MOBILE_LEGACY_SESSION="+string(legacyJSON))
 		if output, err := driver.CombinedOutput(); err != nil {
 			t.Fatalf("browser: %v\n%s", err, output)

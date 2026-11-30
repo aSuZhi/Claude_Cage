@@ -44,7 +44,7 @@ func lockPreflightDir(dir string) (*os.File, error) {
 		err = errors.New("preflight lock already held")
 	}
 	if err == nil {
-		err = host.ProtectFile(f.Name())
+		err = host.ProtectSecretFile(f.Name())
 	}
 	if err != nil {
 		_ = f.Close()
@@ -122,7 +122,14 @@ func sweepPreflightDir(dir string, stop func(preflightCoreRecord) error) error {
 			return err // the owner is alive
 		}
 	}
-	if record, ok := readPreflightRecord(dir); ok {
+	record, ok, recordErr := readPreflightRecord(dir)
+	if recordErr != nil {
+		if lock != nil {
+			_ = lock.Close()
+		}
+		return recordErr
+	}
+	if ok {
 		if err := stop(record); err != nil {
 			if lock != nil {
 				_ = lock.Close()
@@ -138,17 +145,19 @@ func sweepPreflightDir(dir string, stop func(preflightCoreRecord) error) error {
 	return os.RemoveAll(dir)
 }
 
-func readPreflightRecord(dir string) (preflightCoreRecord, bool) {
+func readPreflightRecord(dir string) (preflightCoreRecord, bool, error) {
 	var record preflightCoreRecord
-	path := filepath.Join(dir, preflightRecordName)
-	if host.CheckPrivateFile(path) != nil {
-		return record, false
+	b, err := host.ReadPrivateBytes(filepath.Join(dir, preflightRecordName), 4096)
+	if os.IsNotExist(err) {
+		return record, false, nil
 	}
-	b, err := os.ReadFile(path)
-	if err != nil || len(b) > 4096 || json.Unmarshal(b, &record) != nil || record.PID <= 1 || record.Started == 0 {
-		return record, false
+	if err != nil {
+		return record, false, err
 	}
-	return record, true
+	if json.Unmarshal(b, &record) != nil || record.PID <= 1 || record.Started == 0 {
+		return record, false, errors.New("候选代理的进程身份无法验证，已保留配置")
+	}
+	return record, true, nil
 }
 
 // procargsExecutable returns the exec path from a macOS kern.procargs2 value:

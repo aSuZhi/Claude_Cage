@@ -1,0 +1,286 @@
+package host
+
+import (
+	"bytes"
+	"errors"
+	"github.com/Lee-xeo/Claude-Cage/internal/durable"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+)
+
+func EnsureSecretDir(path string) error {
+	if err := os.MkdirAll(path, 0700); err != nil {
+		return err
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+		return errors.New("私有目录不能是链接")
+	}
+	return protectSecret(path, true)
+}
+func ProtectSecretFile(path string) error { return protectSecret(path, false) }
+
+// Stable sibling lock files are never renamed with the record. All writers and
+// migration readers therefore serialize across processes and atomic replacements.
+func WithPrivateLock(path string, fn func() error) error {
+	if err := EnsureSecretDir(filepath.Dir(path)); err != nil {
+		return err
+	}
+	if st, err := os.Lstat(path); err == nil && !st.Mode().IsRegular() {
+		return ErrSealedRecord
+	} else if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	opened, e := f.Stat()
+	current, e2 := os.Lstat(path)
+	if e != nil || e2 != nil || !current.Mode().IsRegular() || !os.SameFile(opened, current) {
+		return ErrSealedRecord
+	}
+	if err = ProtectSecretFile(path); err != nil {
+		return err
+	}
+	if err = lockRecord(f); err != nil {
+		return err
+	}
+	defer unlockRecord(f)
+	return fn()
+}
+
+var errPrivateFileReplaced = errors.New("private file changed during open")
+
+func ReadPrivateBytes(path string, limit int) ([]byte, error) {
+	before, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !before.Mode().IsRegular() {
+		return nil, ErrSealedRecord
+	}
+	f, err := OpenSharedRead(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	now, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(st, now) {
+		return nil, errPrivateFileReplaced
+	}
+	if !now.Mode().IsRegular() {
+		return nil, ErrSealedRecord
+	}
+	if !st.Mode().IsRegular() || st.Size() > int64(limit) || (runtime.GOOS != "windows" && st.Mode().Perm() != 0600) {
+		return nil, ErrSealedRecord
+	}
+	if err := checkSecretHandle(f, st); err != nil {
+		return nil, err
+	}
+	b, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
+	if err != nil {
+		clear(b)
+		return nil, err
+	}
+	if len(b) > limit {
+		clear(b)
+		return nil, ErrSealedRecord
+	}
+	return b, err
+}
+
+// ReplacePrivate publishes only bytes that pass verification after closing and
+// reopening the staging file on the destination filesystem.
+func ReplacePrivate(path string, data []byte, verify func([]byte) error) error {
+	dir := filepath.Dir(path)
+	if err := EnsureSecretDir(dir); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".cage-private-*")
+	if err != nil {
+		return err
+	}
+	temp := f.Name()
+	defer os.Remove(temp)
+	if err = ProtectSecretFile(temp); err == nil {
+		_, err = f.Write(data)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	check, err := ReadPrivateBytes(temp, len(data))
+	if err != nil {
+		return err
+	}
+	defer clear(check)
+	if !bytes.Equal(check, data) {
+		return ErrSealedRecord
+	}
+	if verify != nil {
+		if err := verify(check); err != nil {
+			return err
+		}
+	}
+	if err = publishPrivate(temp, path); err != nil {
+		return err
+	}
+	return durable.SyncDir(dir)
+}
+
+type SecretFile struct {
+	Path, Purpose string
+	Limit         int
+	LegacyBinary  bool // for the original fixed-size CLI device seed only
+	Validate      func([]byte) error
+	Protector     Protector // nil selects the platform backend
+}
+
+func (s SecretFile) backend() Protector {
+	if s.Protector != nil {
+		return s.Protector
+	}
+	return systemProtector{}
+}
+func (s SecretFile) Open(envelope []byte) ([]byte, error) {
+	b, err := openWith(s.backend(), s.Purpose, envelope)
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > s.Limit {
+		clear(b)
+		return nil, ErrSealedRecord
+	}
+	return b, nil
+}
+func (s SecretFile) sealAndReplace(plain []byte) ([]byte, error) {
+	if len(plain) > s.Limit {
+		return nil, ErrSealedRecord
+	}
+	if err := s.Validate(plain); err != nil {
+		return nil, err
+	}
+	envelope, err := sealWith(s.backend(), s.Purpose, plain)
+	if err != nil {
+		return nil, err
+	}
+	err = ReplacePrivate(s.Path, envelope, func(wire []byte) error {
+		read, err := s.Open(wire)
+		if err != nil {
+			return err
+		}
+		defer clear(read)
+		if !bytes.Equal(read, plain) {
+			return ErrSealedRecord
+		}
+		return s.Validate(read)
+	})
+	if err != nil {
+		clear(envelope)
+		return nil, err
+	}
+	return envelope, nil
+}
+func (s SecretFile) raw() ([]byte, error) { return ReadPrivateBytes(s.Path, s.Limit+64*1024) }
+func isEnvelope(b []byte) bool            { return bytes.HasPrefix(b, []byte(sealMagic)) }
+func (s SecretFile) ReadEnvelope() ([]byte, error) {
+	if _, err := os.Stat(filepath.Dir(s.Path)); err != nil {
+		return nil, err
+	}
+	var out []byte
+	// Readers participate in the same OS lock as publishers. In particular,
+	// a second launcher must not keep an old Windows record open during rename.
+	err := WithPrivateLock(s.Path+".lock", func() error {
+		raw, err := s.raw()
+		if err != nil {
+			return err
+		}
+		if isEnvelope(raw) {
+			out = raw
+			return nil
+		}
+		defer clear(raw)
+		if trimmed := bytes.TrimSpace(raw); !s.LegacyBinary && (len(trimmed) == 0 || trimmed[0] != '{') {
+			return ErrSealedRecord
+		}
+		out, err = s.sealAndReplace(raw)
+		return err
+	})
+	return out, err
+}
+func (s SecretFile) Read() ([]byte, error) {
+	b, err := s.ReadEnvelope()
+	if err != nil {
+		return nil, err
+	}
+	defer clear(b)
+	return s.Open(b)
+}
+
+// A failed decryption never becomes permission to overwrite or delete a record.
+func (s SecretFile) Save(plain []byte) error {
+	return WithPrivateLock(s.Path+".lock", func() error {
+		b, err := s.raw()
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if err == nil {
+			defer clear(b)
+			old := b
+			if isEnvelope(b) {
+				old, err = s.Open(b)
+				if err != nil {
+					return err
+				}
+				defer clear(old)
+			}
+			if err = s.Validate(old); err != nil {
+				return err
+			}
+		}
+		if plain == nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			if err = os.Remove(s.Path); err != nil {
+				return err
+			}
+			return durable.SyncDir(filepath.Dir(s.Path))
+		}
+		wire, err := s.sealAndReplace(plain)
+		clear(wire)
+		return err
+	})
+}
+
+func (s SecretFile) Create(plain []byte) error {
+	return WithPrivateLock(s.Path+".lock", func() error {
+		if _, err := os.Lstat(s.Path); err == nil {
+			return os.ErrExist
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		wire, err := s.sealAndReplace(plain)
+		clear(wire)
+		return err
+	})
+}

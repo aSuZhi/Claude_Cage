@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"github.com/Lee-xeo/Claude-Cage/internal/mobilelink"
 )
 
@@ -64,9 +65,22 @@ func (s hostSettings) valid() bool {
 	return mobilelink.ValidRelayOrigin(s.Relay) && (s.AdminFile == "" || filepath.IsAbs(s.AdminFile)) && filepath.IsAbs(s.Config) && filepath.IsAbs(s.CageBinary)
 }
 
+func savedHostFile(state string) host.SecretFile {
+	return host.SecretFile{Path: filepath.Join(state, "saved-host.json"), Purpose: "mobilelink.cli.host.v1", Limit: 16 << 10, Validate: func(b []byte) error {
+		var h savedHost
+		if json.Unmarshal(b, &h) != nil || !h.Connection.valid() || !h.Settings.valid() || h.Connection.Relay != h.Settings.Relay || !validPin(h.PeerPin) {
+			return errors.New("invalid saved host pairing")
+		}
+		return nil
+	}}
+}
 func loadSavedHost(state, hostPin, peerPin string) (savedHost, error) {
 	var h savedHost
-	err := decodePrivateJSON(filepath.Join(state, "saved-host.json"), &h)
+	data, err := savedHostFile(state).Read()
+	defer clear(data)
+	if err == nil {
+		err = json.Unmarshal(data, &h)
+	}
 	if err != nil {
 		return h, err
 	}
@@ -104,7 +118,7 @@ func configureSavedHost(state, dest, hostPin, peerPin string, settings hostSetti
 		h = savedHost{Connection: connectionFile{Version: 1, Relay: settings.Relay, LookupToken: base64.RawURLEncoding.EncodeToString(raw), HostPin: hostPin}, Settings: settings, PeerPin: peerPin}
 		clear(raw)
 		data, _ := json.Marshal(h)
-		err = writeNewPrivate(path, data)
+		err = savedHostFile(state).Create(data)
 		clear(data)
 		if err != nil {
 			return savedHost{}, err
@@ -148,12 +162,10 @@ func revoke(state string) error {
 	}
 	// Remove peer trust first, so an active saved bridge refuses access even
 	// if a filesystem error interrupts deletion of the lookup credential.
-	for _, name := range []string{"trusted-peer", "saved-host.json"} {
-		if err := os.Remove(filepath.Join(state, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return errors.New("could not revoke saved device state")
-		}
+	if err := os.Remove(filepath.Join(state, "trusted-peer")); err != nil && !os.IsNotExist(err) {
+		return err
 	}
-	return nil
+	return savedHostFile(state).Save(nil)
 }
 
 var errRevoked = errors.New("saved device trust changed; host bridge closed")

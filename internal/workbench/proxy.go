@@ -72,7 +72,7 @@ func (s *Server) proxyStatus(w http.ResponseWriter, r *http.Request) {
 		requestError(w, err)
 		return
 	}
-	cfg, err := loadConfig(s.configPath)
+	cfg, err := cage.LoadForProxyRepair(s.configPath)
 	if err != nil {
 		requestError(w, err)
 		return
@@ -349,7 +349,7 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 	if err != nil {
 		return err
 	}
-	cfg, err := loadConfig(s.configPath)
+	cfg, err := cage.LoadForProxyRepair(s.configPath)
 	if err != nil {
 		return err
 	}
@@ -682,8 +682,11 @@ func (s *Server) applyProxy(p managedproxy.Store, old cage.Config, resumeVersion
 	committed := false
 	defer func() {
 		if returned != nil && !committed {
-			_ = previous.Save(s.profile)
-			_ = writePrivate(s.configPath, old)
+			if rollbackErr := previous.Save(s.profile); rollbackErr != nil {
+				returned = errors.Join(returned, rollbackErr)
+			} else {
+				returned = errors.Join(returned, writePrivate(s.configPath, old))
+			}
 		} else if returned != nil && !errors.Is(returned, context.Canceled) {
 			returned = fmt.Errorf("代理节点已保存，外网尚未恢复；请重新检查联网条件：%w", usererror.Display("恢复联网", returned, "请重新检测；仍失败时导出诊断包。"))
 		}
@@ -987,29 +990,20 @@ func (s *Server) refreshProxySubscriptions() {
 // nodes through the environment group or through per-account credentials.
 func (s *Server) retireLocalProxyCore() error {
 	path := filepath.Join(managedproxy.Dir(s.profile), "config.yaml")
-	file, statErr := os.Stat(path)
-	if statErr != nil {
+	file, statErr := managedproxy.ObserveRuntime(s.profile)
+	if os.IsNotExist(statErr) {
 		return nil
+	}
+	if statErr != nil {
+		return statErr
 	}
 	_, err := managedproxy.BoundInterface(path)
 	if !managedproxy.IsRetiredRoute(err) {
 		return nil
 	}
 	_ = s.closeProxyGate(err.Error())
-	// CLI operations can replace the generated file while the gate is closing.
-	current, err := os.Stat(path)
-	if err != nil || !os.SameFile(file, current) {
-		return nil
-	}
-	if err := managedproxy.Stop(s.profile); err != nil {
+	if err := managedproxy.StopObservedRuntime(s.profile, file); err != nil {
 		return err
-	}
-	// The source records used for migration remain in sources.json. Without
-	// the retired runtime the next core start must render the filtered store.
-	if current, err := os.Stat(path); err == nil && os.SameFile(file, current) {
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			return err
-		}
 	}
 	s.mu.Lock()
 	s.proxyNetworkLost = true

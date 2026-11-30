@@ -668,6 +668,9 @@ func (s *Server) checkExitPolicy(ctx context.Context, cfg cage.Config, ip string
 }
 
 func (s *Server) runSafetyCheck() (returned error) {
+	if err := s.checkPhoneStorage(); err != nil {
+		return errors.Join(err, s.closeProxyGate("手机配对记录无法验证，外网保持关闭"))
+	}
 	defer func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -1100,6 +1103,10 @@ func (s *Server) monitorSafetyWithProbe(probe func(context.Context, cage.Config)
 		return
 	case time.Since(last) < 30*time.Second:
 		timing.result = "not_due"
+		return
+	}
+	if err := s.checkPhoneStorage(); err != nil {
+		_ = s.closeProxyGate("手机配对记录无法验证，外网保持关闭")
 		return
 	}
 	client, err := s.gateClient()

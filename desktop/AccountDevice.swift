@@ -15,25 +15,27 @@ final class CageAccountDevice: NSObject, URLSessionTaskDelegate, @unchecked Send
     private lazy var session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.connectionProxyDictionary = [:]
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
         config.timeoutIntervalForRequest = 15
         return URLSession(configuration: config, delegate: self, delegateQueue: nil)
     }()
     private let base: URL
-    private let ticket: String
+    private let cookie: String
     private let connection: String
 
-    init(entry: URL, connection: String = "local") throws {
-        guard entry.scheme == "http", entry.host == "localhost", let ticket = entry.fragment, !ticket.isEmpty else { throw CageAccountError("本地账户连接无效") }
+    init(entry: URL, session: String, proof: String, connection: String = "local") throws {
+        guard entry.scheme == "http", entry.host == "localhost", let port = entry.port, entry.fragment == nil, entry.user == nil, entry.password == nil, [session,proof].allSatisfy({ $0.count == 64 && $0.allSatisfy { $0.isHexDigit } }) else { throw CageAccountError("本地账户连接无效") }
         var parts = URLComponents(url: entry, resolvingAgainstBaseURL: false)!
         parts.fragment = nil; parts.path = ""; parts.query = nil
-        base = parts.url!; self.ticket = ticket; self.connection = connection
+        base = parts.url!; self.cookie = "cage_session_\(port)=\(session); cage_session_\(port)-desktop=\(proof)"; self.connection = connection
         super.init()
     }
     deinit { session.invalidateAndCancel() }
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
     private func call(_ path: String, _ body: [String: Any]? = nil) async throws -> [String: Any] {
         var request = URLRequest(url: base.appendingPathComponent("api/account" + path))
-        if path == "@session" { request.url = base.appendingPathComponent("api/session") }
+        request.setValue(cookie, forHTTPHeaderField: "Cookie")
         if path == "@context" { request.url = base.appendingPathComponent("api/client/context") }
         request.httpMethod = body == nil ? "GET" : "POST"
         request.setValue(base.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")), forHTTPHeaderField: "Origin")
@@ -138,7 +140,6 @@ enum CageAccountKeychain {
 extension CageAccountDevice {
     func handle(operation: String, kind: String?) async throws -> [String: Any] {
         defer { session.invalidateAndCancel() }
-        _ = try await call("@session", ["token": ticket])
         let account = try await call("")
         guard let accountBinding = account["device_binding"] as? String, accountBinding.count == 64 else { throw CageAccountError("当前后台不支持快捷登录，请先完成更新") }
         var binding = accountBinding

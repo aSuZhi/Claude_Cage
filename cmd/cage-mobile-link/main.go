@@ -1,4 +1,4 @@
-// cage-mobile-link provides a host bridge and an on-device browser client for
+// cage-mobile-link provides the private host bridge for
 // testing pre-provisioned mobile links. CLI state is explicitly selected.
 package main
 
@@ -9,11 +9,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"html"
 	"io"
 	"log"
-	"net"
-	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -32,8 +29,6 @@ cage-mobile-link revoke --state DIRECTORY
 cage-mobile-link host --state DIRECTORY [--relay HTTPS_ORIGIN] [--admin-token-file FILE] --invitation-out NEW_FILE --cage-bin ABSOLUTE_BINARY --config ABSOLUTE_CONFIG
 cage-mobile-link host --state DIRECTORY [--relay HTTPS_ORIGIN] [--admin-token-file ABSOLUTE_FILE] --connection-out NEW_FILE --cage-bin ABSOLUTE_BINARY --config ABSOLUTE_CONFIG
 cage-mobile-link host --state DIRECTORY --serve-saved
-cage-mobile-link client --state DIRECTORY [--relay HTTPS_ORIGIN] --invitation-file FILE --web-dir BUILD_DIRECTORY --launch-file NEW_HTML_FILE [--listen 127.0.0.1:0]
-cage-mobile-link client --state DIRECTORY [--relay HTTPS_ORIGIN] --connection-file FILE --web-dir BUILD_DIRECTORY --launch-file NEW_HTML_FILE [--listen 127.0.0.1:0]
 `
 
 func main() {
@@ -84,7 +79,7 @@ func run(ctx context.Context, args []string, out, errs io.Writer) error {
 	cmd := args[0]
 	f := flag.NewFlagSet("cage-mobile-link "+cmd, flag.ContinueOnError)
 	f.SetOutput(errs)
-	var state, pin, base, adminFile, invitation, connectionFile, cageBinary, config, webDir, launchFile, address string
+	var state, pin, base, adminFile, invitation, connectionFile, cageBinary, config string
 	var serveSaved bool
 	f.StringVar(&state, "state", "", "private device state directory")
 	switch cmd {
@@ -100,12 +95,7 @@ func run(ctx context.Context, args []string, out, errs io.Writer) error {
 		f.StringVar(&cageBinary, "cage-bin", "", "absolute path to trusted cage binary")
 		f.StringVar(&config, "config", "", "absolute path to the running Cage profile configuration")
 	case "client":
-		f.StringVar(&base, "relay", "", "trusted relay HTTPS origin")
-		f.StringVar(&invitation, "invitation-file", "", "private invitation supplied by the host")
-		f.StringVar(&connectionFile, "connection-file", "", "private saved connection file verified on this device")
-		f.StringVar(&webDir, "web-dir", "", "trusted build directory containing mobile.html")
-		f.StringVar(&launchFile, "launch-file", "", "new private local HTML entry file")
-		f.StringVar(&address, "listen", "127.0.0.1:0", "local numeric loopback UI listener")
+		return errors.New("普通浏览器入口已关闭，请通过 Cage 桌面应用或原生手机应用打开工作台")
 	default:
 		return errors.New("unknown command; use --help")
 	}
@@ -216,66 +206,7 @@ func run(ctx context.Context, args []string, out, errs io.Writer) error {
 		}
 		return err
 	}
-	if !mobilelink.ValidRelayOrigin(base) {
-		return errors.New("client requires --relay HTTPS_ORIGIN")
-	}
-	if launchFile == "" || webDir == "" {
-		return errors.New("client requires --web-dir and a new --launch-file")
-	}
-	var room clientInvitation
-	if connectionFile != "" {
-		if invitation != "" {
-			return errors.New("choose --connection-file or --invitation-file")
-		}
-		room, err = resolveSaved(ctx, connectionFile, base, peer)
-		if err != nil {
-			return err
-		}
-	} else {
-		data, err := readPrivate(invitation, 4096)
-		if err != nil {
-			return err
-		}
-		err = json.Unmarshal(data, &room)
-		clear(data)
-		if err != nil || !room.ExpiresAt.After(time.Now()) {
-			return errors.New("invalid or expired client invitation")
-		}
-	}
-	host, _, err := net.SplitHostPort(address)
-	if err != nil || !net.ParseIP(host).IsLoopback() {
-		return errors.New("the local browser must use a numeric loopback address")
-	}
-	listener, err := net.Listen("tcp", address)
-	if err != nil {
-		return errors.New("cannot listen on the requested loopback address")
-	}
-	defer listener.Close()
-	client, err := mobilelink.ConnectClient(ctx, base, room.ID, room.Token, id, peer)
-	if err != nil {
-		return err
-	}
-	defer client.Close()
-	browser, entry, err := mobilelink.NewBrowser("http://"+listener.Addr().String(), webDir, client)
-	if err != nil {
-		return err
-	}
-	defer browser.Close()
-	page := []byte(`<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer"><meta http-equiv="refresh" content="0;url=` + html.EscapeString(entry) + `"><title>Cage</title>`)
-	err = writeNewPrivate(launchFile, page)
-	clear(page)
-	if err != nil {
-		return err
-	}
-	fmt.Fprintln(out, "Authenticated. Open the private HTML launch file on this device within two minutes.")
-	server := &http.Server{Handler: browser, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 45 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10, ErrorLog: log.New(io.Discard, "", 0)}
-	stop := context.AfterFunc(ctx, func() { _ = server.Close() })
-	defer stop()
-	err = server.Serve(listener)
-	if errors.Is(err, http.ErrServerClosed) {
-		return nil
-	}
-	return err
+	return errors.New("请通过 Cage 桌面应用或原生手机应用打开工作台")
 }
 
 type entryBuffer struct{ buf bytes.Buffer }
@@ -290,7 +221,7 @@ func (b *entryBuffer) Write(p []byte) (int, error) {
 func localWorkbench(ctx context.Context, cageBinary, config string) (*mobilelink.Workbench, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, cageBinary, "server-entry", "--json")
+	cmd := exec.CommandContext(ctx, cageBinary, "server-entry", "--json", "--phone")
 	cmd.Env = append(os.Environ(), "CLAUDE_CAGE_CONFIG="+config)
 	buf := &entryBuffer{}
 	cmd.Stdout, cmd.Stderr = buf, io.Discard
@@ -298,9 +229,12 @@ func localWorkbench(ctx context.Context, cageBinary, config string) (*mobilelink
 		return nil, errors.New("Cage could not issue a local entry; start the selected profile first")
 	}
 	defer clear(buf.buf.Bytes())
-	var entry struct{ Origin, Ticket string }
+	var entry struct {
+		Origin, Ticket string
+		ExchangeProof  string `json:"exchange_proof"`
+	}
 	if json.Unmarshal(buf.buf.Bytes(), &entry) != nil {
 		return nil, errors.New("Cage returned an invalid local entry")
 	}
-	return mobilelink.OpenWorkbench(ctx, entry.Origin, entry.Ticket)
+	return mobilelink.OpenWorkbench(ctx, entry.Origin, entry.Ticket, entry.ExchangeProof)
 }

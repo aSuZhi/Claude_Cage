@@ -1,7 +1,10 @@
 package workbench
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"github.com/Lee-xeo/Claude-Cage/internal/loopback"
 	"github.com/Lee-xeo/Claude-Cage/internal/testrelay"
 	"net/http/httptest"
 	"os"
@@ -61,7 +64,8 @@ func TestMobileTranscriptInBrowser(t *testing.T) {
 	s.origin = host.URL
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	backend, err := mobilelink.OpenWorkbench(ctx, host.URL, s.issueTicket())
+	ticket := s.tickets.issueFor(ticketPlain, loopback.Remote)
+	backend, err := mobilelink.OpenWorkbench(ctx, host.URL, ticket, loopback.Proof(s.token, loopback.Remote, ticket))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +110,8 @@ func TestMobileTranscriptInBrowser(t *testing.T) {
 	web.Config.Handler = handler
 	web.Start()
 	driver := exec.CommandContext(ctx, "node", "../../ui/scripts/mobile-transcript-smoke.mjs")
-	driver.Stdin = strings.NewReader(entry)
+	native, _ := json.Marshal(map[string]string{"url": entry, "session": handler.NativeSession()})
+	driver.Stdin = bytes.NewReader(native)
 	if output, err := driver.CombinedOutput(); err != nil {
 		t.Fatalf("browser: %v\n%s", err, output)
 	} else {

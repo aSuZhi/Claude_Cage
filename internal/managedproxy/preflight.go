@@ -85,7 +85,7 @@ func StartPreflight(ctx context.Context, profile string, s Store) (*PreflightPro
 
 	// The config holds node credentials: keep it in the private profile, where
 	// SweepPreflight finds it if this process dies before cleanup.
-	if err := host.EnsurePrivateDir(Dir(profile)); err != nil {
+	if err := host.EnsureSecretDir(Dir(profile)); err != nil {
 		return nil, err
 	}
 	workDir, err := os.MkdirTemp(Dir(profile), preflightDirPrefix+"*")
@@ -94,7 +94,7 @@ func StartPreflight(ctx context.Context, profile string, s Store) (*PreflightPro
 	}
 	// Protect the directory before the lock marks it as ours: on Windows this
 	// also hands an elevated launch's directory from Administrators to the user.
-	if err := host.EnsurePrivateDir(workDir); err != nil {
+	if err := host.EnsureSecretDir(workDir); err != nil {
 		_ = os.RemoveAll(workDir)
 		return nil, err
 	}
@@ -135,6 +135,7 @@ func StartPreflight(ctx context.Context, profile string, s Store) (*PreflightPro
 		return nil, err
 	}
 	configPath := filepath.Join(workDir, "config.yaml")
+	defer clear(raw)
 	if err := Write(configPath, raw); err != nil {
 		cleanupFiles()
 		return nil, err
@@ -169,7 +170,11 @@ func StartPreflight(ctx context.Context, profile string, s Store) (*PreflightPro
 		return nil, err
 	}
 	if err := recordPreflightCore(workDir, cmd.Process.Pid); err != nil {
-		diagnostics.Log("warn", "proxy", "preflight core record failed: "+err.Error())
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		_ = logStream.Close()
+		cleanupFiles()
+		return nil, fmt.Errorf("无法持久化候选代理的进程身份：%w", err)
 	}
 
 	done := make(chan struct{})
@@ -188,9 +193,11 @@ func StartPreflight(ctx context.Context, profile string, s Store) (*PreflightPro
 			}
 			select {
 			case <-done:
+				cleanupFiles()
 			case <-time.After(5 * time.Second):
+				// Keep the ownership lock and YAML until the candidate actually exits.
+				go func() { <-done; cleanupFiles() }()
 			}
-			cleanupFiles()
 		})
 	}
 
@@ -213,10 +220,11 @@ func StartPreflight(ctx context.Context, profile string, s Store) (*PreflightPro
 		case <-ticker.C:
 			lastErr = checkRunningSocket(ctx, sockPath, iface, candidate)
 			if lastErr == nil {
-				if err := host.ProtectFile(sockPath); err != nil {
+				if err := host.ProtectSecretFile(sockPath); err != nil {
 					cleanup()
 					return nil, &coreError{stage: "preflight.socket.protect", err: err}
 				}
+				go func() { <-done; cleanup() }()
 				return &PreflightProxy{Endpoint: candidate.Endpoint(), cleanup: cleanup}, nil
 			}
 		}

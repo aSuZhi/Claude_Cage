@@ -30,6 +30,7 @@ if (args is ["prepare-update", "--json", "--stop"])
     return;
 }
 
+if (args is ["--session-policy-tests"]) {SessionPolicyTests.Run();return;}
 await AppUpdaterTests.Run();
 await CliUpdateTests.Run();
 if (args is ["--updater-tests"]) return;
@@ -142,8 +143,11 @@ foreach (var origin in new[] { "https://localhost:4321/", "http://localhost:4322
     Check(!UpdatePolicy.IsWorkbench(origin, 4321), "foreign native bridge origin accepted: " + origin);
     Check(!UpdatePolicy.AllowMicrophonePermission(origin, 4321), "foreign microphone permission accepted: " + origin);
 }
-Check(UpdatePolicy.Entry("http://localhost:4321/#token").Port == 4321, "entry URL rejected");
-Reject(() => UpdatePolicy.Entry("http://localhost:4321/"), "entry without token accepted");
+Check(UpdatePolicy.IsWorkbenchResource("ws://localhost:4321/api/term",4321), "same-port WebSocket refused");
+foreach (string foreign in new[] {"http://localhost:4322/image","ws://localhost:4322/api/term","https://localhost:4321/","http://localhost.invalid:4321/","file:///x"})
+    Check(!UpdatePolicy.IsWorkbenchResource(foreign,4321),"foreign resource accepted");
+Check(UpdatePolicy.Entry("http://localhost:4321/").Port == 4321, "clean entry URL rejected");
+Reject(() => UpdatePolicy.Entry("http://localhost:4321/#token"), "URL ticket accepted");
 Check(UpdatePolicy.IsNewer("0.1.0-alpha.10", "0.1.0-alpha.9"), "numeric prerelease ordering");
 Check(UpdatePolicy.IsNewer("0.1.0", "0.1.0-alpha.10"), "stable release ordering");
 Check(UpdatePolicy.IsNewer("1.0.0-alpha.beta", "1.0.0-alpha.10"), "text prerelease ordering");

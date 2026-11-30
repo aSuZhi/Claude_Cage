@@ -3,37 +3,21 @@ package mobilelink
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
-	"sync"
-	"time"
 )
 
-const bootstrapJS = `(async()=>{try {
- const destination=new URLSearchParams(location.search).get("page")==="archived"?"/?page=archived":"/";
- const token=location.hash.slice(1); history.replaceState(null,"",location.pathname);
- const res=await fetch("/link-session",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({token})});
- if (!res.ok) throw Error(); location.replace(destination);
-}catch{document.body.textContent=document.documentElement.lang==="ru"
- ? "Срок действия ссылки истёк. Откройте Cage заново."
- : "连接入口已失效，请使用本机新生成的入口。";}})();`
-
 type Browser struct {
-	mu        sync.Mutex
-	origin    *url.URL
-	launch    [32]byte
-	launchTTL time.Time
-	cookie    string
-	root      *os.Root
-	api       http.Handler
+	origin *url.URL
+	cookie string
+	root   *os.Root
+	api    http.Handler
 }
 
 func randomToken() string {
@@ -46,12 +30,10 @@ type OperationClient interface {
 	Do(context.Context, string, string, []byte) (*Reply, error)
 }
 
-// NewBrowser serves trusted mobile build assets and the restricted client
-// bridge on an explicitly loopback-only listener. The caller places launchURL
-// into a private local launch file. It must never be printed or logged.
+// NewBrowser serves the private native WebView. The entry URL contains no credentials.
 func NewBrowser(origin, directory string, client OperationClient) (browser *Browser, launchURL string, err error) {
 	u, err := url.Parse(origin)
-	if err != nil || u.Scheme != "http" || !loopback(u.Hostname()) || !explicitPort(u) || u.User != nil ||
+	if err != nil || u.Scheme != "http" || !isLoopbackHost(u.Hostname()) || !explicitPort(u) || u.User != nil ||
 		u.Path != "" || u.Fragment != "" || u.RawQuery != "" || u.ForceQuery || client == nil {
 		return nil, "", errors.New("local UI requires a loopback origin and a connected peer")
 	}
@@ -63,10 +45,11 @@ func NewBrowser(origin, directory string, client OperationClient) (browser *Brow
 		root.Close()
 		return nil, "", errors.New("build directory must contain mobile.html")
 	}
-	token := randomToken()
-	b := &Browser{origin: u, root: root, api: operations(client.Do), launch: sha256.Sum256([]byte(token)), launchTTL: time.Now().Add(2 * time.Minute), cookie: randomToken()}
-	return b, origin + "/link-bootstrap#" + token, nil
+	b := &Browser{origin: u, root: root, api: operations(client.Do), cookie: randomToken()}
+	return b, origin + "/", nil
 }
+
+func (b *Browser) NativeSession() string { return b.cookie }
 
 func (b *Browser) Close() error { return b.root.Close() }
 
@@ -80,46 +63,12 @@ func (b *Browser) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "origin refused", http.StatusForbidden)
 		return
 	}
-	if r.Method == http.MethodGet && (r.URL.RawQuery == "" || (r.URL.Path == "/link-bootstrap" && r.URL.RawQuery == "page=archived")) {
-		switch r.URL.Path {
-		case "/link-bootstrap":
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			if strings.HasSuffix(r.UserAgent(), " CageMobile/1 CageLocale/ru") {
-				_, _ = w.Write([]byte(`<!doctype html><html lang="ru"><meta charset="utf-8"><title>Cage</title><body>Подключение к Cage…<script src="/link-bootstrap.js"></script></body></html>`))
-				return
-			}
-			_, _ = w.Write([]byte(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Cage</title><body>正在连接 Cage…<script src="/link-bootstrap.js"></script></body></html>`))
-			return
-		case "/link-bootstrap.js":
-			w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-			_, _ = w.Write([]byte(bootstrapJS))
-			return
-		}
-	}
-	name := "cage_mobile_link_" + b.origin.Port()
-	if r.Method == http.MethodPost && r.URL.Path == "/link-session" && r.URL.RawQuery == "" {
-		var in struct{ Token string }
-		data, err := limited(r.Body, 512)
-		if err != nil || json.Unmarshal(data, &in) != nil {
-			http.Error(w, "invalid entry", http.StatusBadRequest)
-			return
-		}
-		digest := sha256.Sum256([]byte(in.Token))
-		b.mu.Lock()
-		valid := time.Now().Before(b.launchTTL) && subtle.ConstantTimeCompare(digest[:], b.launch[:]) == 1
-		if valid {
-			b.launchTTL = time.Time{}
-			clear(b.launch[:])
-		}
-		b.mu.Unlock()
-		if !valid {
-			http.Error(w, "entry expired", http.StatusUnauthorized)
-			return
-		}
-		http.SetCookie(w, &http.Cookie{Name: name, Value: b.cookie, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
-		w.WriteHeader(http.StatusNoContent)
+	// Only the in-process mobile shell receives this credential, never HTTP.
+	if r.URL.Path == "/link-session" || strings.HasPrefix(r.URL.Path, "/link-bootstrap") {
+		http.Error(w, "请通过 Cage 原生应用打开", http.StatusForbidden)
 		return
 	}
+	name := "cage_mobile_link_" + b.origin.Port()
 	cookie, err := r.Cookie(name)
 	if err != nil || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(b.cookie)) != 1 {
 		http.Error(w, "open the private local launch file", http.StatusUnauthorized)

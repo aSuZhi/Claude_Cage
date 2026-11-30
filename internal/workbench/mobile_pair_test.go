@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"github.com/Lee-xeo/Claude-Cage/internal/testrelay"
 	"io"
 	"net/http"
@@ -171,7 +172,7 @@ func TestDesktopPhonePairingLifecycle(t *testing.T) {
 		t.Fatal("host shutdown left power request running")
 	}
 	// Restore an old enrollment whose Desktop and browser switches were off.
-	saved, err := os.ReadFile(s.phoneFile())
+	saved, err := s.readPhoneRecords()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -428,7 +429,7 @@ func TestDesktopMultiplePhonePairingLifecycle(t *testing.T) {
 	s.stopPhone()
 
 	restarted, _ := grantedToolUpdateServer(t)
-	if err := os.WriteFile(restarted.phoneFile(), savedBytes, 0o600); err != nil {
+	if err := host.ReplacePrivate(restarted.phoneFile(), savedBytes, nil); err != nil {
 		t.Fatal(err)
 	}
 	resumeRememberedPhoneHost(t, restarted)

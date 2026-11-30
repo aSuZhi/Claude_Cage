@@ -11,12 +11,20 @@ internal static partial class UpdatePolicy
         url.Scheme == "http" && url.Host == "localhost" && url.Port == port &&
         url.UserInfo.Length == 0;
 
+    public static bool IsWorkbenchResource(string? raw, int port)
+    {
+        if (!Uri.TryCreate(raw, UriKind.Absolute, out var u)) return false;
+        if (u.Scheme is "data" or "blob" || u.AbsoluteUri == "about:blank") return true;
+        return port >= 1024 && (u.Scheme is "http" or "ws") && u.Host == "localhost" &&
+            u.Port == port && u.UserInfo.Length == 0;
+    }
+
     public static bool AllowMicrophonePermission(string? raw, int port) => IsWorkbench(raw, port);
 
     public static Uri Entry(string raw)
     {
         if (!Uri.TryCreate(raw, UriKind.Absolute, out var url) ||
-            !IsWorkbench(raw, url.Port) || url.Port <= 0 || url.Fragment.Length < 2)
+            !IsWorkbench(raw, url.Port) || url.Port < 1024 || url.Fragment.Length != 0 || url.AbsolutePath != "/" || url.Query.Length != 0)
             throw new InvalidDataException("后台返回了无效的工作台地址");
         return url;
     }

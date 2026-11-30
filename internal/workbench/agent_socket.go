@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/Lee-xeo/Claude-Cage/internal/loopback"
 	"io"
 	"net/http"
 	"strings"
@@ -41,7 +42,7 @@ func AgentSocket(ctx context.Context, configPath string, target AgentTarget, pat
 	for _, cookie := range c.client.Jar.Cookies(req.URL) {
 		headers.Add("Cookie", cookie.String())
 	}
-	dialer := websocket.Dialer{Proxy: nil, HandshakeTimeout: 15 * time.Second}
+	dialer := websocket.Dialer{NetDialContext: loopback.Dial(c.origin), Proxy: nil, HandshakeTimeout: 15 * time.Second}
 	ws, response, err := dialer.DialContext(ctx, "ws"+strings.TrimPrefix(c.origin, "http")+path, headers)
 	if err != nil {
 		if response != nil {

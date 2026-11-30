@@ -1,9 +1,11 @@
 package managedproxy
 
 import (
+	"crypto/sha256"
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 // Applied is the single source of truth for the private endpoint used by Cage.
@@ -53,17 +55,42 @@ func (p Store) checkApplied(profile, endpoint, revision string) error {
 // store gets a fresh random credential. The returned Store is shared and
 // must not be modified. Safe for concurrent use.
 type StoreReader struct {
-	parsed parsedConfig[Store]
+	mu     sync.Mutex
+	path   string
+	digest [sha256.Size]byte
+	value  Store
 }
 
 func (r *StoreReader) Load(profile string) (Store, error) {
-	p, err := r.parsed.read(filepath.Join(Dir(profile), "sources.json"), maxStoreSize+1, func(data []byte) (Store, error) {
-		return parseStore(data, false)
-	})
-	if os.IsNotExist(err) {
-		return parseStore(nil, true)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	record := sourcesFile(profile)
+	wire, err := record.ReadEnvelope()
+	defer clear(wire)
+	if err != nil {
+		r.path = ""
+		r.value = Store{}
+		if os.IsNotExist(err) {
+			return parseStore(nil, true)
+		}
+		return Store{}, err
 	}
-	return p, err
+	digest := sha256.Sum256(wire)
+	if r.path == record.Path && r.digest == digest {
+		return r.value, nil
+	}
+	r.path = ""
+	r.value = Store{}
+	plain, err := record.Open(wire)
+	if err != nil {
+		return Store{}, err
+	}
+	defer clear(plain)
+	s, err := parseStore(plain, false)
+	if err == nil {
+		r.path, r.digest, r.value = record.Path, digest, s
+	}
+	return s, err
 }
 
 func (r *StoreReader) Applied(profile, endpoint, revision string) error {

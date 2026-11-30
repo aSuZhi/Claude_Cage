@@ -5,9 +5,9 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -27,8 +27,10 @@ func TestResumeRebindsReclaimedLoopbackListener(t *testing.T) {
 	}
 	defer c.Close()
 
-	base := strings.SplitN(launchURL, "/link-bootstrap", 2)[0]
-	resp, err := http.Get(base + "/link-bootstrap")
+	u, _ := url.Parse(launchURL)
+	req, _ := http.NewRequest("GET", launchURL, nil)
+	req.AddCookie(&http.Cookie{Name: "cage_mobile_link_" + u.Port(), Value: c.ViewSession()})
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +61,7 @@ func TestResumeRebindsReclaimedLoopbackListener(t *testing.T) {
 		t.Fatal("Resume failed to rebind reclaimed loopback listener")
 	}
 
-	resp, err = http.Get(base + "/link-bootstrap")
+	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("loopback request failed after Resume: %v", err)
 	}

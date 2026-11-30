@@ -261,7 +261,8 @@ final class ConnectionModel: ObservableObject {
             launch = parts.url!
             openArchivedAfterConnect = false
         }
-        web.load(URLRequest(url: launch))
+        guard let port = launch.port, let cookie = HTTPCookie.cookies(withResponseHeaderFields:["Set-Cookie":"cage_mobile_link_\(port)=\(connection.viewSession); Path=/; HttpOnly; SameSite=Strict"], for:launch).first(where: { $0.isHTTPOnly }) else { return }
+        config.websiteDataStore.httpCookieStore.setCookie(cookie) { web.load(URLRequest(url: launch)) }
     }
     private var navigationDelegates: [String: WKNavigationDelegate] = [:]
     private func deviceScript(_ current: String) -> String {

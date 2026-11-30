@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Lee-xeo/Claude-Cage/internal/loopback"
 	"io"
 	"net/http"
 	"net/url"
@@ -591,7 +592,7 @@ func cliExchange(ctx context.Context, controller *controllerClient, in hostCLIRe
 	for _, cookie := range controller.client.Jar.Cookies(u) {
 		header.Add("Cookie", cookie.String())
 	}
-	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
+	dialer := websocket.Dialer{NetDialContext: loopback.Dial(controller.origin), HandshakeTimeout: 10 * time.Second}
 	ws, resp, err := dialer.DialContext(ctx, "ws"+strings.TrimPrefix(controller.origin, "http")+"/api/host-cli", header)
 	if err != nil {
 		if resp != nil {

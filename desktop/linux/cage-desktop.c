@@ -164,7 +164,7 @@ static gboolean valid_workbench(const char *raw, int expected_port, gboolean ent
         g_strcmp0(g_uri_get_host(uri), "localhost") == 0 &&
         !g_uri_get_userinfo(uri) && port >= 1024 && port <= 65535 &&
         (!expected_port || expected_port == port) &&
-        (!entry || (fragment && strlen(fragment) >= 2));
+        (!entry || (!fragment && !g_uri_get_query(uri) && !g_strcmp0(g_uri_get_path(uri), "/")));
     g_uri_unref(uri);
     return valid;
 }
@@ -861,18 +861,103 @@ static void clipboard_files_received(JsonObject *object, const GError *error, gp
         clipboard_sync_reply(pending,FALSE);
     }
 }
-static void session_refreshed(JsonObject *object, const GError *error, gpointer data) {
-    PendingReply *pending = data;
-    const char *url = text_member(object, "url");
-    if (error || !valid_workbench(url, 0, TRUE))
-        reply_error(pending->reply, error ? error->message : "工作台会话恢复失败，请重新连接。");
-    else {
-        char *quoted = quote(url);
-        char *json = g_strdup_printf("{\"url\":%s}", quoted);
-        reply_json(pending->reply, pending->context, json);
-        g_free(json); g_free(quoted);
+/* Bind the WebKit resource policy before installing either application cookie.
+ * Both the bootstrap and refresh paths finish only after WebKit acknowledges
+ * the cookies. The script bridge receives the clean URL alone. */
+static void install_bridge(void);
+typedef struct {
+    char *url, *values[2];
+    guint index;
+    int port;
+    PendingReply *pending;
+    GList *old;
+    WebKitWebView *view;
+} NativeSession;
+static gboolean session_installing = FALSE;
+static void finish_session(NativeSession *n, gboolean ok) {
+    session_installing=FALSE;
+    if (n->pending) {
+        if (ok) {
+            char *quoted = quote(n->url), *json = g_strdup_printf("{\"url\":%s}", quoted);
+            reply_json(n->pending->reply,n->pending->context,json); g_free(quoted); g_free(json);
+        } else reply_error(n->pending->reply,"无法恢复隔离桌面会话");
+        pending_free(n->pending);
+    } else {
+        app.bootstrapping = FALSE;
+        if (ok) {
+            app.port=n->port; app.ready=FALSE; install_bridge();
+            gtk_window_set_title(GTK_WINDOW(app.window),"Cage");
+            webkit_web_view_load_uri(app.web,n->url);
+        } else show_error("无法建立隔离桌面会话");
     }
-    pending_free(pending);
+    g_list_free_full(n->old,(GDestroyNotify)soup_cookie_free);
+    g_object_unref(n->view); g_free(n->url); g_free(n->values[0]); g_free(n->values[1]); g_free(n);
+}
+static void next_cookie(NativeSession *n);
+static void cookie_added(GObject *source,GAsyncResult *result,gpointer data) {
+    NativeSession *n=data;
+    if (!webkit_cookie_manager_add_cookie_finish(WEBKIT_COOKIE_MANAGER(source),result,NULL)) {finish_session(n,FALSE);return;}
+    next_cookie(n);
+}
+static void cookie_deleted(GObject *source,GAsyncResult *result,gpointer data) {
+    NativeSession *n=data;
+    if (!webkit_cookie_manager_delete_cookie_finish(WEBKIT_COOKIE_MANAGER(source),result,NULL)) {finish_session(n,FALSE);return;}
+    next_cookie(n);
+}
+static void next_cookie(NativeSession *n) {
+    if (n->view!=app.web) {finish_session(n,FALSE);return;}
+    WebKitCookieManager *manager=webkit_web_context_get_cookie_manager(app.web_context);
+    while (n->old) {
+        SoupCookie *old=n->old->data; n->old=g_list_delete_link(n->old,n->old);
+        if (g_str_has_prefix(soup_cookie_get_name(old),"cage_session_")) {
+            webkit_cookie_manager_delete_cookie(manager,old,NULL,cookie_deleted,n); soup_cookie_free(old); return;
+        }
+        soup_cookie_free(old);
+    }
+    if (n->index==2) {finish_session(n,TRUE);return;}
+    guint i=n->index++;
+    char *name=g_strdup_printf("cage_session_%d%s",n->port,i ? "-desktop" : "");
+    SoupCookie *cookie=soup_cookie_new(name,n->values[i],"localhost","/",-1);
+    soup_cookie_set_http_only(cookie,TRUE); soup_cookie_set_same_site_policy(cookie,SOUP_SAME_SITE_POLICY_STRICT);
+    webkit_cookie_manager_add_cookie(manager,cookie,NULL,cookie_added,n);
+    soup_cookie_free(cookie);g_free(name);
+}
+static void cookies_listed(GObject *source,GAsyncResult *result,gpointer data) {
+    NativeSession *n=data; GError *error=NULL;
+    n->old=webkit_cookie_manager_get_cookies_finish(WEBKIT_COOKIE_MANAGER(source),result,&error);
+    if (error) {g_error_free(error);finish_session(n,FALSE);return;}
+    next_cookie(n);
+}
+static void filter_loaded(GObject *source,GAsyncResult *result,gpointer data) {
+    NativeSession *n=data;
+    WebKitUserContentFilter *filter=webkit_user_content_filter_store_save_finish(WEBKIT_USER_CONTENT_FILTER_STORE(source),result,NULL);
+    if (!filter || n->view!=app.web) {if(filter)webkit_user_content_filter_unref(filter);finish_session(n,FALSE);return;}
+    webkit_user_content_manager_remove_all_filters(app.content);
+    webkit_user_content_manager_add_filter(app.content,filter); webkit_user_content_filter_unref(filter);
+    webkit_cookie_manager_get_cookies(webkit_web_context_get_cookie_manager(app.web_context),n->url,NULL,cookies_listed,n);
+}
+static gboolean cookie_value(const char *s) {return s && strlen(s)==64 && strspn(s,"0123456789abcdef")==64;}
+static void install_session(JsonObject *object,PendingReply *pending) {
+    if(session_installing) {if(pending){reply_error(pending->reply,"桌面会话正在恢复");pending_free(pending);}else{app.bootstrapping=FALSE;show_error("桌面会话正在恢复，请重试");}return;}
+    session_installing=TRUE;
+    NativeSession *n=g_new0(NativeSession,1);
+    n->view=g_object_ref(app.web);n->pending=pending;n->url=g_strdup(text_member(object,"url"));
+    n->values[0]=g_strdup(text_member(object,"session"));n->values[1]=g_strdup(text_member(object,"desktop_proof"));
+    if (!valid_workbench(n->url,0,TRUE) || !cookie_value(n->values[0]) || !cookie_value(n->values[1])) {finish_session(n,FALSE);return;}
+    GUri *uri=g_uri_parse(n->url,G_URI_FLAGS_NONE,NULL);n->port=g_uri_get_port(uri);g_uri_unref(uri);
+    char *rules=g_strdup_printf("[{\"trigger\":{\"url-filter\":\"^https?://\"},\"action\":{\"type\":\"block\"}},{\"trigger\":{\"url-filter\":\"^wss?://\"},\"action\":{\"type\":\"block\"}},{\"trigger\":{\"url-filter\":\"^http://localhost:%d/\"},\"action\":{\"type\":\"ignore-previous-rules\"}},{\"trigger\":{\"url-filter\":\"^ws://localhost:%d/\"},\"action\":{\"type\":\"ignore-previous-rules\"}}]",n->port,n->port);
+    char *dir=g_build_filename(app.web_cache,"resource-filters",NULL);
+    WebKitUserContentFilterStore *store=webkit_user_content_filter_store_new(dir);
+    GBytes *bytes=g_bytes_new_take(rules,strlen(rules));
+    webkit_user_content_filter_store_save(store,"cage-origin",bytes,NULL,filter_loaded,n);
+    g_bytes_unref(bytes);g_object_unref(store);g_free(dir);
+}
+static void session_refreshed(JsonObject *object, const GError *error, gpointer data) {
+    PendingReply *pending=data;
+    if(error) {reply_error(pending->reply,"无法恢复隔离桌面会话");pending_free(pending);return;}
+    const char *url=text_member(object,"url");
+    if(valid_workbench(url,0,TRUE) && !valid_workbench(url,app.port,TRUE)) {char *q=quote(url), *json=g_strdup_printf("{\"url\":%s}",q);reply_json(pending->reply,pending->context,json);g_free(q);g_free(json);pending_free(pending);return;}
+    install_session(object,pending);
 }
 static void smoke_report(char *evidence) {
     GError *error = NULL;
@@ -1366,13 +1451,8 @@ static void bootstrapped(JsonObject *object, const GError *error, gpointer data)
     if ((strcmp(status, "ready") && strcmp(status, "existing")) || !valid_workbench(url, 0, TRUE)) {
         show_error("后台返回了无效的工作台入口。"); return;
     }
-    GUri *uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
-    app.port = g_uri_get_port(uri);
-    g_uri_unref(uri);
-    app.ready = FALSE;
-    install_bridge();
-    gtk_window_set_title(GTK_WINDOW(app.window), app.needs_update ? ui_text("Cage（更新待完成）") : "Cage");
-    webkit_web_view_load_uri(app.web, url);
+    app.bootstrapping=TRUE;
+    install_session(object,NULL);
 }
 static void bootstrap(const char *option) {
     if (app.bootstrapping) return;
@@ -1713,9 +1793,9 @@ static gboolean smoke_diagnostics(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 static int self_test(void) {
-    g_assert_true(valid_workbench("http://localhost:23456/#secret", 23456, TRUE));
+    g_assert_false(valid_workbench("http://localhost:23456/#secret", 23456, TRUE));
     g_assert_true(valid_workbench("http://localhost:23456/", 23456, FALSE));
-    g_assert_false(valid_workbench("http://localhost:23456/", 23456, TRUE));
+    g_assert_true(valid_workbench("http://localhost:23456/", 23456, TRUE));
     g_assert_false(valid_workbench("http://localhost:23457/#secret", 23456, TRUE));
     g_assert_false(valid_workbench("http://127.0.0.1:23456/#secret", 23456, TRUE));
     g_assert_false(valid_workbench("http://localhost.evil.test:23456/#secret", 23456, TRUE));

@@ -84,43 +84,48 @@ func missingCoreError(name, goos string) error {
 	return fmt.Errorf("Cage 随附代理核心缺失：%s 应与 cage 可执行文件位于同一目录，或位于其上级目录的 proxy-core 中；请重新安装完整应用，%s", name, build)
 }
 func Validate(ctx context.Context, profile string, s Store) error {
-	core, err := CorePath()
-	if err != nil {
-		return err
-	}
-	b, err := s.Runtime(profile)
-	if err != nil {
-		return err
-	}
-	dir := Dir(profile)
-	if err = host.EnsurePrivateDir(dir); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(dir, "validate-*.yaml")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if err = host.ProtectFile(f.Name()); err != nil {
-		f.Close()
-		return err
-	}
-	if _, err = f.Write(b); err != nil {
-		f.Close()
-		return err
-	}
-	f.Close()
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, core, "-t", "-d", dir, "-f", f.Name())
-	cmd.Env = coreEnvironment(dir)
-	output := diagnostics.New(profile).Stream("proxy-validation", "error")
-	defer output.Close()
-	cmd.Stdout, cmd.Stderr = output, output
-	if e := cmd.Run(); e != nil {
-		return errors.New("随附的 Mihomo 核心未通过配置校验，请核对节点协议和参数；可在设置的“日志与诊断”中导出诊断包查看校验记录；原配置已保留")
-	}
-	return nil
+	return host.WithPrivateLock(filepath.Join(Dir(profile), "validation.lock"), func() (returned error) {
+		core, err := CorePath()
+		if err != nil {
+			return err
+		}
+		b, err := s.Runtime(profile)
+		if err != nil {
+			return err
+		}
+		defer clear(b)
+		dir := Dir(profile)
+		if err = host.EnsureSecretDir(dir); err != nil {
+			return err
+		}
+		f, err := os.CreateTemp(dir, "validate-*.yaml")
+		if err != nil {
+			return err
+		}
+		defer func() { returned = errors.Join(returned, removeOwnedRuntime(f.Name())) }()
+		if err = host.ProtectSecretFile(f.Name()); err != nil {
+			f.Close()
+			return err
+		}
+		if _, err = f.Write(b); err != nil {
+			f.Close()
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, core, "-t", "-d", dir, "-f", f.Name())
+		cmd.Env = coreEnvironment(dir)
+		output := diagnostics.New(profile).Stream("proxy-validation", "error")
+		defer output.Close()
+		cmd.Stdout, cmd.Stderr = output, output
+		if e := cmd.Run(); e != nil {
+			return errors.New("随附的 Mihomo 核心未通过配置校验，请核对节点协议和参数；可在设置的“日志与诊断”中导出诊断包查看校验记录；原配置已保留")
+		}
+		return nil
+	})
 }
 func API(ctx context.Context, profile, method, path string, body any, reply any) error {
 	return apiOnSocket(ctx, Socket(profile), method, path, body, reply)
@@ -305,7 +310,7 @@ func launchdStartArgs(uid int, label, plist string) (bootstrap, kickstart []stri
 	return []string{"bootstrap", domain, plist}, []string{"kickstart", domain + "/" + label}
 }
 func servicePath(profile string) string { return filepath.Join(Dir(profile), "managed-service.plist") }
-func Stop(profile string) error {
+func stopCore(profile string) error {
 	if runtime.GOOS == "windows" {
 		return stopWindowsCore(profile)
 	}
@@ -327,7 +332,7 @@ func Stop(profile string) error {
 	}
 	return nil
 }
-func Start(ctx context.Context, profile string, s Store) error {
+func startCore(ctx context.Context, profile string, s Store) error {
 	if _, err := s.Route(); err != nil {
 		return err
 	}
@@ -351,7 +356,7 @@ func Start(ctx context.Context, profile string, s Store) error {
 	if err := Validate(ctx, profile, s); err != nil {
 		return err
 	}
-	if err := Stop(profile); err != nil {
+	if err := stopCore(profile); err != nil {
 		return err
 	}
 	// Never attach to or kill an unknown listener, even if it uses our port.
@@ -413,15 +418,15 @@ func Start(ctx context.Context, profile string, s Store) error {
 	for {
 		select {
 		case <-ctx.Done():
-			_ = Stop(profile)
+			_ = stopCore(profile)
 			return ctx.Err()
 		case <-deadline.C:
-			_ = Stop(profile)
+			_ = stopCore(profile)
 			return errors.New("代理核心启动超时，请查看私有代理日志")
 		case <-ticker.C:
 			if Running(ctx, profile, s) {
 				if err = os.Chmod(Socket(profile), 0600); err != nil {
-					_ = Stop(profile)
+					_ = stopCore(profile)
 					return err
 				}
 				return nil

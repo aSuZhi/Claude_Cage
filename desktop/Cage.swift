@@ -52,6 +52,8 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         let status: String
         let url: URL?
         let message: String
+        var session: String = ""
+        var proof: String = ""
     }
 
     static func main() {
@@ -340,6 +342,37 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         }
     }
     private func action(_ name: String) { webView.evaluateJavaScript("window.cageNativeAction?.('\(name)')", completionHandler: nil) }
+    private var sessionInstalling = false
+    private func installSession(_ entry: DesktopEntry, completion: @escaping (Bool) -> Void) {
+        guard !sessionInstalling, let url = entry.url, let port = url.port, let web = webView else { completion(false); return }
+        sessionInstalling = true
+        let finish: (Bool) -> Void = { ok in self.sessionInstalling = false; completion(ok) }
+        // Block HTTP(S)/WebSocket resources globally, then allow this exact origin.
+        let rules = #"[{"trigger":{"url-filter":"^https?://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^wss?://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^http://localhost:\#(port)/"},"action":{"type":"ignore-previous-rules"}},{"trigger":{"url-filter":"^ws://localhost:\#(port)/"},"action":{"type":"ignore-previous-rules"}}]"#
+        WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "cage-local-\(port)", encodedContentRuleList: rules) { list, _ in
+            guard let list = list, web === self.webView else { finish(false); return }
+            let manager = web.configuration.userContentController
+            manager.removeAllContentRuleLists(); manager.add(list)
+            let store = web.configuration.websiteDataStore.httpCookieStore
+            let name = "cage_session_\(port)"
+            store.getAllCookies { old in
+                let removed = DispatchGroup()
+                for cookie in old where cookie.name.hasPrefix("cage_session_") {
+                    removed.enter(); store.delete(cookie) { removed.leave() }
+                }
+                removed.notify(queue: .main) {
+                    let cookies = [(name, entry.session), (name + "-desktop", entry.proof)].compactMap { key, value in
+                        HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie":"\(key)=\(value); Path=/; HttpOnly; SameSite=Strict"], for:url).first(where: { $0.isHTTPOnly })
+                    }
+                    guard cookies.count == 2 else { finish(false); return }
+                    let added = DispatchGroup()
+                    for cookie in cookies { added.enter(); store.setCookie(cookie) { added.leave() } }
+                    added.notify(queue: .main) { finish(web === self.webView) }
+                }
+            }
+        }
+    }
+
     private func requestEntry(options: [String] = [], _ completion: @escaping (Result<DesktopEntry, Error>) -> Void) {
         guard let executable = Bundle.main.url(forResource: "cage", withExtension: nil) else {
             completion(.failure(NSError(domain: "Cage", code: 1))); return
@@ -361,8 +394,8 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
                     DispatchQueue.main.async { completion(.success(DesktopEntry(status:status, url:nil, message:message))) }
                     return
                 }
-                guard let raw = result?["url"] as? String, let url = URL(string: raw), url.scheme == "http", url.host == "localhost", url.port != nil, url.fragment?.isEmpty == false else { throw NSError(domain:"Cage", code:1, userInfo:[NSLocalizedDescriptionKey:message]) }
-                DispatchQueue.main.async { completion(.success(DesktopEntry(status:status, url:url, message:""))) }
+                guard let raw = result?["url"] as? String, let url = URL(string: raw), url.scheme == "http", url.host == "localhost", url.port != nil, url.fragment == nil, url.user == nil, url.password == nil, url.path == "/", url.query == nil, let session = result?["session"] as? String, let proof = result?["desktop_proof"] as? String, [session,proof].allSatisfy({ $0.count == 64 && $0.allSatisfy { $0.isHexDigit } }) else { throw NSError(domain:"Cage", code:1, userInfo:[NSLocalizedDescriptionKey:message]) }
+                DispatchQueue.main.async { completion(.success(DesktopEntry(status:status, url:url, message:"", session:session, proof:proof))) }
             } catch { DispatchQueue.main.async { completion(.failure(error)) } }
         }
     }
@@ -380,7 +413,10 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
                 self.completeUpdateMenu.isHidden = !self.controllerNeedsUpdate
                 let appTitle = "Cage"
                 self.window.title = self.controllerNeedsUpdate ? CageLanguage.text("Cage（更新待完成）") : appTitle
-                if let url = entry.url { self.expectedPort = url.port!; self.webView.load(URLRequest(url: url)) }
+                if let url = entry.url { self.installSession(entry) { ok in
+                    guard ok else { self.showError("无法建立隔离桌面会话"); return }
+                    self.expectedPort = url.port!; self.webView.load(URLRequest(url: url))
+                } }
                 else { self.showError(entry.message); self.completeUpdateButton.isHidden = false; self.existingEnvironmentButton.isHidden = false }
             case .failure(let error):
                 CageDiagnostics.record("Workbench startup failed: \(error)")
@@ -547,7 +583,7 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         bootstrap(options: controllerNeedsUpdate ? ["--existing"] : [])
     }
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        guard webView === self.webView, let url = navigationAction.request.url, url.scheme == "http", url.host == "localhost", url.port == expectedPort else { decisionHandler(.cancel); return }
+        guard webView === self.webView, let url = navigationAction.request.url, url.scheme == "http", url.host == "localhost", url.port == expectedPort, url.user == nil, url.password == nil else { decisionHandler(.cancel); return }
         decisionHandler(.allow)
     }
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage, replyHandler: @escaping (Any?, String?) -> Void) {
@@ -568,7 +604,7 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
                 }
                 Task.detached {
                     do {
-                        let client = try CageAccountDevice(entry: url, connection: connection)
+                        let client = try CageAccountDevice(entry: url, session:entry.session, proof:entry.proof, connection: connection)
                         let value = try await client.handle(operation: operation, kind: kind)
                         await MainActor.run { self.accountDeviceBusy = false; replyHandler(value,nil) }
                     } catch {
@@ -812,7 +848,10 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
             requestEntry(options: controllerNeedsUpdate ? ["--existing"] : []) { result in
                 switch result {
                 case .success(let entry):
-                    if let url = entry.url { replyHandler(["url":url.absoluteString],nil) }
+                    if let url = entry.url, url.port != self.expectedPort { replyHandler(["url":url.absoluteString],nil) }
+                    else if let url = entry.url { self.installSession(entry) { ok in
+                        if ok { replyHandler(["url":url.absoluteString],nil) } else { replyHandler(nil,"无法恢复隔离桌面会话") }
+                    } }
                     else { replyHandler(nil,entry.message) }
                 case .failure: replyHandler(nil,"工作台会话恢复失败，请重新连接后重试。")
                 }

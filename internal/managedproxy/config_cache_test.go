@@ -91,7 +91,7 @@ func TestAppliedAndRuntimeRecheckAssignedAddresses(t *testing.T) {
 	// A source-only change must reach the gate even when the core file and
 	// the source file's size, inode and timestamp all remain unchanged.
 	source := filepath.Join(Dir(profile), "sources.json")
-	saved, err := os.ReadFile(source)
+	saved, err := sourcesFile(profile).Read()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func TestAppliedAndRuntimeRecheckAssignedAddresses(t *testing.T) {
 		t.Fatal(err)
 	}
 	revoked := bytes.ReplaceAll(saved, []byte("192.0.2.1"), []byte("127.0.0.1"))
-	if err := os.WriteFile(source, revoked, 0600); err != nil {
+	if err := sourcesFile(profile).Save(revoked); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chtimes(source, info.ModTime(), info.ModTime()); err != nil {

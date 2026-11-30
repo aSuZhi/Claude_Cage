@@ -5,9 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/Lee-xeo/Claude-Cage/internal/loopback"
 	"net"
 	"net/http"
-	"net/http/cookiejar"
 	"net/url"
 	"strconv"
 	"strings"
@@ -21,7 +21,7 @@ type Workbench struct {
 	transport *http.Transport
 }
 
-func loopback(host string) bool {
+func isLoopbackHost(host string) bool {
 	ip := net.ParseIP(host)
 	return host == "localhost" || ip != nil && ip.IsLoopback()
 }
@@ -33,10 +33,9 @@ func explicitPort(u *url.URL) bool {
 
 // OpenWorkbench consumes a ticket issued by the trusted local cage server-entry
 // command. Only the host process ever sees the ticket and the resulting cookie.
-func OpenWorkbench(ctx context.Context, origin, ticket string) (*Workbench, error) {
+func OpenWorkbench(ctx context.Context, origin, ticket string, proof string) (*Workbench, error) {
 	u, err := url.Parse(origin)
-	if err != nil || u.Scheme != "http" || !loopback(u.Hostname()) || !explicitPort(u) ||
-		u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || len(ticket) < 32 || len(ticket) > 512 {
+	if err != nil || !loopback.ValidOrigin(origin) || len(ticket) < 32 || len(ticket) > 512 || len(proof) != 64 {
 		return nil, errors.New("invalid local Cage entry")
 	}
 	hostname := u.Hostname()
@@ -53,7 +52,7 @@ func OpenWorkbench(ctx context.Context, origin, ticket string) (*Workbench, erro
 			return dialer.DialContext(ctx, "tcp", target)
 		},
 	}
-	jar, _ := cookiejar.New(nil)
+	jar := loopback.NewJar(origin)
 	b := &Workbench{origin: origin, transport: transport, jar: jar}
 	payload, err := json.Marshal(map[string]string{"token": ticket})
 	if err != nil {
@@ -67,6 +66,8 @@ func OpenWorkbench(ctx context.Context, origin, ticket string) (*Workbench, erro
 		return nil, errors.New("invalid local Cage origin")
 	}
 	req.GetBody = nil
+	req.Header.Set(loopback.AudienceHeader, loopback.Remote)
+	req.Header.Set(loopback.ProofHeader, proof)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Origin", origin)
 	response, err := transport.RoundTrip(req)
@@ -102,6 +103,9 @@ func (b *Workbench) Close() { b.transport.CloseIdleConnections() }
 type localTransport struct{ b *Workbench }
 
 func (t localTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.User != nil || req.URL.Scheme+"://"+req.URL.Host != t.b.origin {
+		return nil, errors.New("nonlocal upstream refused")
+	}
 	if t.b.phoneRoom != "" && strings.HasPrefix(req.URL.Path, "/api/mobile/") {
 		req.Header.Set(PhoneRoomHeader, t.b.phoneRoom)
 	}

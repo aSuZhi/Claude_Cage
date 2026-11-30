@@ -2,9 +2,11 @@
 package cage
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 	"io"
 	"net"
 	"net/url"
@@ -12,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 	_ "time/tzdata"
 
@@ -40,21 +43,161 @@ func DefaultConfig() Config {
 	return Config{ProxyURL: "socks5://127.0.0.1:17896", DNSURL: "https://1.1.1.1/dns-query", Timezone: "Etc/UTC", Locale: "en_US.UTF-8", BrowserLanguage: "en-US"}
 }
 
-func Load(path string) (Config, error) {
-	var c Config
-	f, err := os.Open(path)
-	if err != nil {
-		return c, fmt.Errorf("cannot read cage configuration: %w", err)
+var proxySecrets managedproxy.StoreReader
+
+const proxyReference = "cage-managed://"
+
+func managedReference(port int) string { return proxyReference + "127.0.0.1:" + strconv.Itoa(port) }
+
+func (c Config) ForStorage() (Config, error) {
+	if strings.HasPrefix(c.ProxyURL, proxyReference) {
+		suffix := strings.TrimPrefix(c.ProxyURL, proxyReference+"127.0.0.1:")
+		port, err := strconv.Atoi(suffix)
+		if err != nil || port < 1024 || port > 65535 || c.ProxyURL != managedReference(port) {
+			return Config{}, errors.New("代理引用格式无效")
+		}
+		return c, nil
 	}
-	defer f.Close()
-	d := json.NewDecoder(io.LimitReader(f, 64<<10))
+	u, err := url.Parse(c.ProxyURL)
+	if err != nil {
+		return Config{}, errors.New("invalid proxy endpoint")
+	}
+	if u.User != nil {
+		if u.Scheme != "socks5" || u.Hostname() != "127.0.0.1" || u.User.Username() != "cage" || u.Port() == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+			return Config{}, errors.New("主配置不接受未经代理来源库管理的凭据")
+		}
+		c.ProxyURL = proxyReference + u.Host
+	}
+	return c, nil
+}
+
+func decodeConfig(b []byte) (Config, error) {
+	var c Config
+	d := json.NewDecoder(bytes.NewReader(b))
 	d.DisallowUnknownFields()
-	if err = d.Decode(&c); err != nil {
+	if err := d.Decode(&c); err != nil {
 		return c, errors.New("invalid cage JSON configuration")
 	}
 	var extra any
 	if d.Decode(&extra) != io.EOF {
 		return c, errors.New("cage configuration must contain one JSON object")
+	}
+	return c, nil
+}
+
+func SaveConfig(path string, c Config) error {
+	disk, err := c.ForStorage()
+	if err != nil {
+		return err
+	}
+	return host.WithPrivateLock(path+".lock", func() error {
+		if strings.HasPrefix(disk.ProxyURL, proxyReference) {
+			p, err := proxySecrets.Load(filepath.Dir(path))
+			if err != nil {
+				return err
+			}
+			if disk.ProxyURL != managedReference(p.Port) || (c.ProxyURL != disk.ProxyURL && c.ProxyURL != p.Endpoint()) || c.ProxyRevision == "" || c.ProxyRevision != p.Revision {
+				return errors.New("代理引用未匹配受保护来源库，请重新应用")
+			}
+		}
+		return writeConfigReference(path, disk)
+	})
+}
+func writeConfigReference(path string, c Config) error {
+	b, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return err
+	}
+	return host.ReplacePrivate(path, append(b, '\n'), func(check []byte) error {
+		copy, err := decodeConfig(check)
+		if err != nil || copy.ProxyURL != c.ProxyURL || copy.ProxyRevision != c.ProxyRevision {
+			return errors.New("主配置写入核验失败")
+		}
+		return nil
+	})
+}
+func Load(path string) (Config, error) { return loadConfigFile(path, false) }
+
+// Only the node manager may repair a split commit. It already revoked the
+// old route before updating its source store. Never resolve a stale revision.
+func LoadForProxyRepair(path string) (Config, error) { return loadConfigFile(path, true) }
+
+func loadConfigFile(path string, repair bool) (Config, error) {
+	read := func() (Config, error) {
+		f, err := host.OpenSharedRead(path)
+		if err != nil {
+			return Config{}, err
+		}
+		defer f.Close()
+		raw, err := io.ReadAll(io.LimitReader(f, (64<<10)+1))
+		if err != nil {
+			return Config{}, err
+		}
+		defer clear(raw)
+		if len(raw) > 64<<10 {
+			return Config{}, errors.New("cage configuration too large")
+		}
+		return decodeConfig(raw)
+	}
+	c, err := read()
+	if err != nil {
+		return Config{}, err
+	}
+	disk, err := c.ForStorage()
+	if err != nil {
+		return Config{}, err
+	}
+	if disk.ProxyURL != c.ProxyURL {
+		err = host.WithPrivateLock(path+".lock", func() error {
+			var err error
+			c, err = read()
+			if err != nil {
+				return err
+			}
+			disk, err = c.ForStorage()
+			if err != nil || disk.ProxyURL == c.ProxyURL {
+				return err
+			}
+			if err := c.Validate(); err != nil {
+				return err
+			}
+			// Publish the source migration first. A crash here leaves the old
+			// main config usable for a verified retry and creates no backup.
+			p, err := proxySecrets.Load(filepath.Dir(path))
+			if err != nil {
+				return err
+			}
+			if p.Endpoint() != c.ProxyURL || p.Revision == "" || p.Revision != c.ProxyRevision {
+				if repair {
+					c.ProxyURL = DefaultConfig().ProxyURL
+					return nil
+				}
+				return errors.New("旧代理凭据或版本与受保护来源库不一致，原配置已保留")
+			}
+			if err = writeConfigReference(path, disk); err != nil {
+				return err
+			}
+			c = disk
+			return nil
+		})
+		if err != nil {
+			return Config{}, err
+		}
+	}
+	if strings.HasPrefix(c.ProxyURL, proxyReference) {
+		p, err := proxySecrets.Load(filepath.Dir(path))
+		if err != nil {
+			return Config{}, err
+		}
+		expected := managedReference(p.Port)
+		if c.ProxyURL != expected || c.ProxyRevision == "" || c.ProxyRevision != p.Revision {
+			if !repair {
+				return Config{}, errors.New("代理引用或版本未匹配，外网保持关闭，请重新应用节点")
+			}
+			c.ProxyURL = DefaultConfig().ProxyURL
+		} else {
+			c.ProxyURL = p.Endpoint()
+		}
 	}
 	c.ExitPolicy = c.ExitPolicy.Normalized()
 	if err = c.Validate(); err != nil {

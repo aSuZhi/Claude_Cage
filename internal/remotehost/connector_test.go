@@ -60,7 +60,7 @@ func newFixture(t *testing.T, handler http.Handler, extraHostKeys ...ssh.Signer)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &sshFixture{listener: listener, commands: make(chan string, 8), manifest: ServerManifest{APIProtocol: 1, InstanceID: strings.Repeat("a", 64), Version: "test", Platform: "linux", Runtime: "container", Origin: httpServer.URL, Ticket: strings.Repeat("t", 64), Capabilities: map[string]bool{"terminal": true}}}
+	f := &sshFixture{listener: listener, commands: make(chan string, 8), manifest: ServerManifest{APIProtocol: 1, InstanceID: strings.Repeat("a", 64), Version: "test", Platform: "linux", Runtime: "container", Origin: httpServer.URL, ExchangeProof: strings.Repeat("e", 64), Ticket: strings.Repeat("t", 64), Capabilities: map[string]bool{"terminal": true}}}
 	f.profile = HostProfile{ID: newID(), Name: "fixture", Host: "127.0.0.1", Port: listener.Addr().(*net.TCPAddr).Port, User: "cage", Auth: AuthConfig{Kind: "key_file", IdentityFile: keyPath}, HostKey: &HostKey{Algorithm: hostSigner.PublicKey().Type(), Fingerprint: ssh.FingerprintSHA256(hostSigner.PublicKey())}}
 	config := &ssh.ServerConfig{PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
 		if string(key.Marshal()) != string(clientSigner.PublicKey().Marshal()) {
@@ -385,7 +385,7 @@ func TestServerEntryCommandQuotesPaths(t *testing.T) {
 }
 
 func TestManifestRejectsRemoteTargets(t *testing.T) {
-	manifest := ServerManifest{APIProtocol: 1, InstanceID: strings.Repeat("a", 64), Platform: "linux", Runtime: "container", Origin: "http://localhost:17800", Ticket: strings.Repeat("t", 64)}
+	manifest := ServerManifest{APIProtocol: 1, InstanceID: strings.Repeat("a", 64), Platform: "linux", Runtime: "container", Origin: "http://localhost:17800", ExchangeProof: strings.Repeat("e", 64), Ticket: strings.Repeat("t", 64)}
 	for _, origin := range []string{"https://localhost:17800", "http://example.com:80", "http://127.0.0.1:17800/path", "http://user@localhost:17800", "http://localhost:17800?x=1", "http://localhost:17800#x", "http://localhost"} {
 		manifest.Origin = origin
 		if ValidateManifest(manifest) == nil {

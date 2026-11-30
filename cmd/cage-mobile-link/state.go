@@ -53,6 +53,15 @@ func readPrivate(path string, limit int64) ([]byte, error) {
 	return data, nil
 }
 
+func identityFile(dir string) host.SecretFile {
+	return host.SecretFile{Path: filepath.Join(dir, "device.seed"), Purpose: "mobilelink.cli.seed.v1", Limit: ed25519.SeedSize, LegacyBinary: true, Validate: func(b []byte) error {
+		if len(b) != ed25519.SeedSize {
+			return errors.New("invalid device identity")
+		}
+		return nil
+	}}
+}
+
 func createIdentity(dir string) (*remotelink.Identity, error) {
 	// Require a new directory: do not change permissions on an existing home
 	// or other user-supplied directory.
@@ -65,14 +74,14 @@ func createIdentity(dir string) (*remotelink.Identity, error) {
 	seed := make([]byte, ed25519.SeedSize)
 	_, _ = rand.Read(seed)
 	defer clear(seed)
-	if err := writeNewPrivate(filepath.Join(dir, "device.seed"), seed); err != nil {
+	if err := identityFile(dir).Create(seed); err != nil {
 		return nil, err
 	}
 	return remotelink.IdentityFromKey(ed25519.NewKeyFromSeed(seed))
 }
 
 func loadIdentity(dir string) (*remotelink.Identity, error) {
-	seed, err := readPrivate(filepath.Join(dir, "device.seed"), ed25519.SeedSize)
+	seed, err := identityFile(dir).Read()
 	if err != nil {
 		return nil, err
 	}

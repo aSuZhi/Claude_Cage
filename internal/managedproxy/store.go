@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"net/netip"
 	"os"
@@ -155,26 +154,23 @@ func legacyWindowsSocket(profile string) string {
 	h := sha256.Sum256([]byte(filepath.Clean(profile)))
 	return filepath.Join(os.TempDir(), fmt.Sprintf("cage-proxy-%x", h[:8]), "control.sock")
 }
+
+const sourcesPurpose = "managedproxy.sources.v1"
+
+func sourcesFile(profile string) host.SecretFile {
+	return host.SecretFile{Path: filepath.Join(Dir(profile), "sources.json"), Purpose: sourcesPurpose, Limit: maxStoreSize,
+		Validate: func(b []byte) error { _, err := parseStore(b, false); return err }}
+}
 func Load(profile string) (Store, error) {
-	b, missing, err := readStore(profile)
+	b, err := sourcesFile(profile).Read()
+	if os.IsNotExist(err) {
+		return parseStore(nil, true)
+	}
 	if err != nil {
 		return Store{}, err
 	}
-	return parseStore(b, missing)
-}
-
-// readStore returns the stored bytes; missing reports a store not yet created.
-func readStore(profile string) (b []byte, missing bool, err error) {
-	f, err := os.Open(filepath.Join(Dir(profile), "sources.json"))
-	if os.IsNotExist(err) {
-		return nil, true, nil
-	}
-	if err != nil {
-		return nil, false, err
-	}
-	defer f.Close()
-	b, err = io.ReadAll(io.LimitReader(f, maxStoreSize+1))
-	return b, false, err
+	defer clear(b)
+	return parseStore(b, false)
 }
 
 func parseStore(b []byte, missing bool) (Store, error) {
@@ -202,37 +198,38 @@ func parseStore(b []byte, missing bool) (Store, error) {
 func NewRuntimeRevision() string { return "tls1-" + Token() }
 
 func Write(path string, data []byte) error {
-	if err := host.EnsurePrivateDir(filepath.Dir(path)); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".proxy-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if err = host.ProtectFile(f.Name()); err == nil {
-		_, err = f.Write(data)
-	}
-	if err == nil {
-		err = f.Sync()
-	}
-	if e := f.Close(); err == nil {
-		err = e
-	}
-	if err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), path)
+	return host.WithPrivateLock(filepath.Join(filepath.Dir(path), ".proxy-write.lock"), func() error {
+
+		f, err := os.CreateTemp(filepath.Dir(path), ".proxy-*")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(f.Name())
+		if err = host.ProtectSecretFile(f.Name()); err == nil {
+			_, err = f.Write(data)
+		}
+		if err == nil {
+			err = f.Sync()
+		}
+		if e := f.Close(); err == nil {
+			err = e
+		}
+		if err != nil {
+			return err
+		}
+		return os.Rename(f.Name(), path)
+	})
 }
 func (s Store) Save(profile string) error {
 	b, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
 	}
+	defer clear(b)
 	if len(b) > maxStoreSize {
 		return errors.New("代理来源配置总大小超过 32 MiB，请减少来源或节点；原配置已保留")
 	}
-	return Write(filepath.Join(Dir(profile), "sources.json"), b)
+	return sourcesFile(profile).Save(b)
 }
 func (s Store) Endpoint() string { return fmt.Sprintf("socks5://cage:%s@127.0.0.1:%d", s.Auth, s.Port) }
 func (s Store) Find(id string) (Node, bool) {

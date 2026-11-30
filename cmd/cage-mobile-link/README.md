@@ -2,7 +2,7 @@
 
 `cage-mobile-link` 把一个已信任设备连接到一台正在运行的 Cage 主机。客户端可以浏览主机授权的项目、创建 Claude Code 会话、发送消息、查看进度、回答工具审批和停止本轮执行。主机账户锁定时，这些操作返回 HTTP 423，需要在电脑上解锁。服务端继续负责项目授权、消息去重和执行结果。
 
-使用官方中继时，按[手机使用说明](../../mobile/README.md)直接创建配对；主机助手默认读取桌面的中继设置。以下示例演示使用管理令牌的[自建中继](../../deploy/relay/README.md)。在电脑上启动包含移动 CLI 接口的 Cage，并构建主机连接助手。Android 和 iPhone 通过 [Cage 手机客户端](../../mobile/README.md)连接。若用另一台电脑的浏览器代替手机进行调试，该电脑也需构建本工具，并准备包含 `mobile.html` 和 `assets/` 的移动页面目录。
+使用已批准的自建 HTTPS 中继时，按[手机使用说明](../../mobile/README.md)直接创建配对；主机助手默认读取桌面的中继设置。以下示例演示使用管理令牌的[自建中继](../../deploy/relay/README.md)。在电脑上启动包含移动 CLI 接口的 Cage，并构建主机连接助手。Android 和 iPhone 通过 [Cage 手机客户端](../../mobile/README.md)连接。
 
 ```sh
 go build -o /tmp/cage-mobile-link ./cmd/cage-mobile-link
@@ -73,28 +73,15 @@ go build -o /tmp/cage-mobile-link ./cmd/cage-mobile-link
 
 将新生成的邀请文件通过私有渠道传给客户端，保留仅本人可读的权限。文件包含短期房间编号、客户端的一次性接入令牌和到期时间。中继域名与主机公钥指纹分别来自设备本地配置。主机通过本机 `server-entry --json` 取得票据并就地换取会话 Cookie，这两项凭据只在主机侧使用。
 
-## 在客户端打开页面
+## 打开手机工作台
 
-在客户端设备启动本机桥接服务。将 `--web-dir` 指向可信的移动页面构建目录，为 `--launch-file` 选择一个新的私有 HTML 文件名。
-
-```sh
-/tmp/cage-mobile-link client \
-  --state /path/to/client-device-state \
-  --relay https://relay.example.com \
-  --invitation-file /private/path/client-invitation.json \
-  --web-dir /absolute/path/to/mobile-build \
-  --launch-file /private/path/new-cage-entry.html
-```
-
-在同一设备的浏览器中打开启动文件。入口在两分钟内可用一次，随即换成本机 HttpOnly 会话 Cookie。页面从本机回环地址加载，设备私钥、房间令牌和主机 Cookie 均由桥接进程管理。CLI 输出只提示下一步操作，避免将敏感入口打印到终端。
-
-使用单次邀请时，断开后重新运行 `host` 创建新的短期邀请，再运行 `client`。使用已保存主机时，将 `--invitation-file` 换为 `--connection-file` 并传入保存的连接文件；中继地址和已核对的主机指纹必须与文件一致。两条命令的私有输出文件都拒绝覆盖，请使用新文件名。
+请通过 Cage 原生手机应用连接。在桌面上使用 Cage 桌面应用。CLI 的 `client` 子命令拒绝普通浏览器入口，主机侧 `host` 和 `--serve-saved` 继续通过私有控制通道工作。Windows 登录用户的设备种子和主机配对库使用 DPAPI 保存。主动导出的邀请或连接文件用于传给另一台设备。
 
 ## 原生 App 接入
 
 [nativeclient](../../internal/mobilelink/nativeclient/client.go) 提供可绑定到 Swift 与 Android 的接口。平台保存 P-256 密钥，并向 Go 层提供公钥及 SHA-256 摘要签名能力。签名结果采用 X9.62 DER 编码。原生层可展示 `Fingerprint` 供主机核对，把经独立核对的主机指纹保存在设备信任记录中。
 
-取得短期邀请后调用 `Open`，传入独立配置的中继地址、房间编号、客户端令牌、已信任的主机指纹和设备签名器。连接成功后，`StartUI` 接受应用自带资源的绝对目录，返回本机一次性启动 URL。原生 WebView 应只允许这次入口的精确源，并直接加载该 URL。原生界面也可调用 `Request`，接收 HTTP 状态、内容类型和响应体。退出该主机时调用 `Close`，释放本机页面服务、连接及运行中的读取。
+取得短期邀请后调用 `Open`，传入独立配置的中继地址、房间编号、客户端令牌、已信任的主机指纹和设备签名器。连接成功后，`StartUI` 接受应用自带资源的绝对目录，返回无凭据的本机入口。原生壳通过进程内的 `ViewSession()` 将 HttpOnly 会话写入独立 WebView，再加载该入口并限制导航与子资源到同一源。原生界面也可调用 `Request`，接收 HTTP 状态、内容类型和响应体。退出该主机时调用 `Close`，释放本机页面服务、连接及运行中的读取。
 
 保存主机时，原生层将查找令牌存入系统安全存储，同时单独保存已经核对的主机身份和中继地址。后续调用 `OpenSaved` 即可查找新房间并建立连接，参数依次为中继地址、查找令牌、已核对的主机指纹和设备签名器。该接口仅在读取目录时对短暂的房间交接等待进行有限重试。首次授权仍需独立核对指纹。手机操作见[移动客户端使用说明](../../mobile/README.md)。
 

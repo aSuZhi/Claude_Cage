@@ -3,6 +3,7 @@ package workbench
 import (
 	"context"
 	"encoding/json"
+	"github.com/Lee-xeo/Claude-Cage/internal/loopback"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -17,7 +18,19 @@ import (
 // desktop shell does and returns the cookies the window receives.
 func launchWindowSession(t *testing.T, s *Server, launchBody string) []*http.Cookie {
 	t.Helper()
-	w := request(s, http.MethodPost, "/api/launch", s.origin, launchBody, false)
+	var fields map[string]any
+	if err := json.Unmarshal([]byte(launchBody), &fields); err != nil {
+		t.Fatal(err)
+	}
+	audience := loopback.Controller
+	if fields["trusted_view"] == true {
+		audience = loopback.Native
+	} else if fields["remote_desktop"] == true {
+		audience = loopback.Remote
+	}
+	fields["audience"] = audience
+	raw, _ := json.Marshal(fields)
+	w := request(s, http.MethodPost, "/api/launch", s.origin, string(raw), false)
 	if w.Code != http.StatusOK {
 		t.Fatalf("launch %s = %d: %s", launchBody, w.Code, w.Body.String())
 	}
@@ -29,7 +42,10 @@ func launchWindowSession(t *testing.T, s *Server, launchBody string) []*http.Coo
 	if err != nil || u.Fragment == "" {
 		t.Fatalf("launch URL = %q, %v", launched.URL, err)
 	}
-	w = request(s, http.MethodPost, "/api/session", s.origin, `{"token":"`+u.Fragment+`"}`, false)
+	if external := request(s, http.MethodPost, "/api/session", s.origin, `{"token":"`+u.Fragment+`"}`, false); external.Code != 401 || len(external.Result().Cookies()) != 0 {
+		t.Fatal("fragment-only exchange accepted")
+	}
+	w = privateTestExchange(s, u.Fragment, audience)
 	if w.Code != http.StatusOK {
 		t.Fatalf("session = %d: %s", w.Code, w.Body.String())
 	}

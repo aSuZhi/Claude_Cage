@@ -397,7 +397,7 @@ func (c *Client) Resume() bool {
 }
 
 // StartUI serves the app's shipped mobile.html and assets on an ephemeral
-// IPv4 loopback port. Pass the one-use URL directly to a private WebView.
+// IPv4 loopback port. Install ViewSession in the private WebView before loading the clean URL.
 // The native shell must allow navigation only to this exact loopback origin
 // and avoid logging the URL. Call Close when discarding this connection.
 func (c *Client) StartUI(assetsDirectory string) (string, error) {
@@ -420,6 +420,16 @@ func (c *Client) StartUI(assetsDirectory string) (string, error) {
 	c.server, c.listener, c.listenAddr, c.browser = server, listener, addr, browser
 	go c.serveLoopback(server, listener)
 	return launchURL, nil
+}
+
+// ViewSession is passed only to the native WebView cookie manager over the language binding.
+func (c *Client) ViewSession() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.browser == nil {
+		return ""
+	}
+	return c.browser.NativeSession()
 }
 
 func (c *Client) Close() error {

@@ -37,7 +37,9 @@ runuser -u "$test_user" -- /usr/lib/claude-cage/cage-desktop --self-test
 runuser -u "$test_user" -- xvfb-run -a dbus-run-session -- node "$PWD/desktop/linux/test-smoke.mjs" /usr/lib/claude-cage/cage-desktop "$report_dir/first-install.json"
 wait_for_package_exit
 # Keep a real control service alive and confirm that preinst refuses replacement.
-runuser -u "$test_user" -- env CLAUDE_CAGE_CONFIG="$profile" /usr/bin/claude-cage desktop --json > /dev/null
+runuser -u "$test_user" -- env CLAUDE_CAGE_CONFIG="$profile" /usr/bin/claude-cage serve >/dev/null 2>&1 &
+for ((attempt=0;attempt<150;attempt++)); do [[ -s "${profile%/*}/control.json" ]] && break; sleep 0.1; done
+[[ -s "${profile%/*}/control.json" ]]
 if dpkg -i "$package" > "$report_dir/running-upgrade.log" 2>&1; then
   echo 'FAIL: installer replaced a running Cage backend.' >&2
   exit 1

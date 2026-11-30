@@ -1,0 +1,167 @@
+package managedproxy
+
+import (
+	"context"
+	"errors"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+func runtimeLock(profile string, fn func() error) error {
+	return host.WithPrivateLock(filepath.Join(Dir(profile), "lifecycle.lock"), fn)
+}
+func removeOwnedRuntime(path string) error {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || !ownedByCurrentUser(path, info) {
+		return errors.New("代理临时配置的所有者或文件类型不符，已保留原文件")
+	}
+	return os.Remove(path)
+}
+func cleanInactiveRuntime(ctx context.Context, profile string) error {
+	path := filepath.Join(Dir(profile), "config.yaml")
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || !ownedByCurrentUser(path, info) {
+		return errors.New("无法核验代理运行配置的所有者")
+	}
+	if err := host.ProtectSecretFile(path); err != nil {
+		return err
+	}
+	inactive, err := inactiveCore(ctx, profile)
+	if err != nil {
+		return err
+	}
+	if !inactive {
+		return nil
+	}
+	// An older, interrupted launcher might have lost its PID record while its
+	// control socket is still serving. Do not retire that process's configuration.
+	socket := Socket(profile)
+	if _, err := os.Lstat(socket); err == nil {
+		conn, err := net.DialTimeout("unix", socket, 150*time.Millisecond)
+		if err == nil {
+			conn.Close()
+			return nil
+		}
+		if !errors.Is(err, syscall.ECONNREFUSED) && !os.IsNotExist(err) {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return removeOwnedRuntime(path)
+}
+func Start(ctx context.Context, profile string, s Store) error {
+	return runtimeLock(profile, func() error {
+		err := startCore(ctx, profile, s)
+		if err != nil {
+			return errors.Join(err, cleanInactiveRuntime(context.Background(), profile))
+		}
+		return nil
+	})
+}
+func Stop(profile string) error { return retireRuntime(profile, nil) }
+
+type RuntimeObservation struct{ file os.FileInfo }
+
+// Stat the handle, not the path. Windows path-based FileInfo can defer opening
+// the file until SameFile is called, at which point a replacement may own it.
+func ObserveRuntime(profile string) (RuntimeObservation, error) {
+	path := filepath.Join(Dir(profile), "config.yaml")
+	info, err := os.Lstat(path)
+	if err != nil {
+		return RuntimeObservation{}, err
+	}
+	if !info.Mode().IsRegular() || !ownedByCurrentUser(path, info) {
+		return RuntimeObservation{}, errors.New("无法核验代理运行配置的所有者")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return RuntimeObservation{}, err
+	}
+	defer f.Close()
+	captured, err := f.Stat()
+	if err != nil {
+		return RuntimeObservation{}, err
+	}
+	if !os.SameFile(captured, info) {
+		return RuntimeObservation{}, errors.New("代理配置已变更，请重试")
+	}
+	return RuntimeObservation{file: captured}, nil
+}
+func StopObservedRuntime(profile string, seen RuntimeObservation) error {
+	if seen.file == nil {
+		return errors.New("缺少代理运行配置标识")
+	}
+	return retireRuntime(profile, seen.file)
+}
+func retireRuntime(profile string, seen os.FileInfo) error {
+	return runtimeLock(profile, func() error {
+		if seen != nil {
+			current, err := os.Lstat(filepath.Join(Dir(profile), "config.yaml"))
+			if os.IsNotExist(err) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if !os.SameFile(seen, current) {
+				return nil
+			}
+		}
+		if err := stopCore(profile); err != nil {
+			return err
+		}
+		return cleanInactiveRuntime(context.Background(), profile)
+	})
+}
+func sweepExitedRuntime(profile string) {
+	_ = runtimeLock(profile, func() error { return cleanInactiveRuntime(context.Background(), profile) })
+}
+
+// Sweep only the owned filenames. Validation and lifecycle locks cover another
+// controller's concurrent start/stop and temporary command-line validation.
+func SweepRuntime(profile string) error {
+	dir := Dir(profile)
+	if _, err := os.Stat(dir); os.IsNotExist(err) {
+		return nil
+	}
+	stopped := runtimeLock(profile, func() error { return cleanInactiveRuntime(context.Background(), profile) })
+	cleanTemps := func(prefix, suffix string) error {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		var result error
+		for _, entry := range entries {
+			name := entry.Name()
+			if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, suffix) {
+				continue
+			}
+			digits := strings.TrimSuffix(strings.TrimPrefix(name, prefix), suffix)
+			if _, err := strconv.ParseUint(digits, 10, 32); err == nil {
+				result = errors.Join(result, removeOwnedRuntime(filepath.Join(dir, name)))
+			}
+		}
+		return result
+	}
+	validate := host.WithPrivateLock(filepath.Join(dir, "validation.lock"), func() error { return cleanTemps("validate-", ".yaml") })
+	staged := host.WithPrivateLock(filepath.Join(dir, ".proxy-write.lock"), func() error { return cleanTemps(".proxy-", "") })
+	return errors.Join(stopped, validate, staged, SweepPreflight(profile))
+}

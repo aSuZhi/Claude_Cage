@@ -1,10 +1,10 @@
-// Reads the one-time URL from stdin. Run by TestMobileTranscriptInBrowser.
+// Receives the native test session on a private pipe. Run by TestMobileTranscriptInBrowser.
 import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 const parts = [];
 for await (const chunk of process.stdin) parts.push(chunk);
-const entry = Buffer.concat(parts).toString().trim();
+const { url: entry, session } = JSON.parse(Buffer.concat(parts).toString());
 const engine = process.env.CAGE_TEST_MOBILE_BROWSER;
 const playwright = await import(
   process.env.CAGE_PLAYWRIGHT_MODULE || "playwright"
@@ -19,6 +19,7 @@ try {
   });
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
+  await page.context().addCookies([{url:entry,name:"cage_mobile_link_"+new URL(entry).port,value:session,httpOnly:true,sameSite:"Strict"}]);
   await page.goto(entry);
   await page.getByRole("button", { name: "宣传片制作", exact: true }).click();
   await page.getByRole("heading", { name: "交付文件" }).waitFor();

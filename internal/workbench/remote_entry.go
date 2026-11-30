@@ -11,6 +11,7 @@ import (
 	"runtime"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/loopback"
 	"github.com/Lee-xeo/Claude-Cage/internal/version"
 )
 
@@ -44,15 +45,16 @@ func ensureRemoteInstance(profile string) (string, error) {
 }
 
 type RemoteEntry struct {
-	APIProtocol  int             `json:"api_protocol"`
-	InstanceID   string          `json:"instance_id"`
-	Version      string          `json:"version"`
-	Platform     string          `json:"platform"`
-	Runtime      string          `json:"runtime"`
-	Origin       string          `json:"origin"`
-	Ticket       string          `json:"ticket,omitempty"`
-	RemoteView   string          `json:"remote_view,omitempty"`
-	Capabilities map[string]bool `json:"capabilities"`
+	APIProtocol   int             `json:"api_protocol"`
+	InstanceID    string          `json:"instance_id"`
+	Version       string          `json:"version"`
+	Platform      string          `json:"platform"`
+	Runtime       string          `json:"runtime"`
+	Origin        string          `json:"origin"`
+	Ticket        string          `json:"ticket,omitempty"`
+	ExchangeProof string          `json:"exchange_proof,omitempty"`
+	RemoteView    string          `json:"remote_view,omitempty"`
+	Capabilities  map[string]bool `json:"capabilities"`
 }
 
 func (s *Server) remoteManifest(w http.ResponseWriter, r *http.Request) {
@@ -79,7 +81,9 @@ func (s *Server) remoteManifest(w http.ResponseWriter, r *http.Request) {
 // ServerEntry is used only over an authenticated SSH command channel. It
 // attaches to the existing server without triggering desktop build takeover.
 // The returned ticket must travel on that private pipe, never a shared log.
-func ServerEntry(configPath string) (RemoteEntry, error) {
+func ServerEntry(configPath string) (RemoteEntry, error)       { return serverEntry(configPath, true) }
+func MobileServerEntry(configPath string) (RemoteEntry, error) { return serverEntry(configPath, false) }
+func serverEntry(configPath string, remoteDesktop bool) (RemoteEntry, error) {
 	var result RemoteEntry
 	c, err := connectController(filepath.Dir(configPath))
 	if err != nil {
@@ -101,7 +105,7 @@ func ServerEntry(configPath string) (RemoteEntry, error) {
 	// The manifest lookup consumed the first ticket; issue another for the
 	// connecting client's private transport with remote-desktop scope.
 	var launch launchResponse
-	status, err = c.call("POST", "/api/launch", map[string]any{"token": c.record.Token, "remote_desktop": true}, &launch)
+	status, err = c.call("POST", "/api/launch", map[string]any{"token": c.record.Token, "remote_desktop": remoteDesktop, "audience": loopback.Remote}, &launch)
 	if err != nil || status != http.StatusOK {
 		return RemoteEntry{}, errors.New("无法取得云端一次性入口")
 	}
@@ -110,5 +114,6 @@ func ServerEntry(configPath string) (RemoteEntry, error) {
 		return RemoteEntry{}, errors.New("云端入口无效")
 	}
 	result.Ticket = u.Fragment
+	result.ExchangeProof = loopback.Proof(c.record.Token, loopback.Remote, u.Fragment)
 	return result, nil
 }

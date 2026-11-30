@@ -71,17 +71,16 @@ func TestStoreLimitCoversSerializedBytesAndAllowsExactLimit(t *testing.T) {
 	if err := s.Save(profile); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(Dir(profile), "sources.json")
-	base, err := os.Stat(path)
+	base, err := sourcesFile(profile).Read()
 	if err != nil {
 		t.Fatal(err)
 	}
-	padding := strings.Repeat("x", maxStoreSize-int(base.Size()))
+	padding := strings.Repeat("x", maxStoreSize-len(base))
 	s.Sources[0].Nodes[0].Config["password"] = padding
 	if err := s.Save(profile); err != nil {
 		t.Fatal("exact limit was rejected", err)
 	}
-	if info, err := os.Stat(path); err != nil || info.Size() != maxStoreSize {
+	if data, err := sourcesFile(profile).Read(); err != nil || len(data) != maxStoreSize {
 		t.Fatal("fixture did not reach the exact serialized limit", err)
 	}
 	if _, err := Load(profile); err != nil {

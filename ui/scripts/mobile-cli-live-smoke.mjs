@@ -6,13 +6,14 @@ import path from "node:path";
 import assert from "node:assert/strict";
 const chunks = [];
 for await (const chunk of process.stdin) chunks.push(chunk);
-const entry = Buffer.concat(chunks).toString("utf8").trim();
+const { url: entry, session } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
 const engine = process.env.CAGE_TEST_MOBILE_BROWSER;
 if (!["chromium", "webkit"].includes(engine)) throw Error("Choose chromium or webkit");
 const playwright = await import(process.env.CAGE_PLAYWRIGHT_MODULE || "playwright");
 const browser = await playwright[engine].launch({headless:true});
 try {
   const page = await browser.newPage({viewport:{width:390,height:844},deviceScaleFactor:1,isMobile:true,hasTouch:true});
+  await page.context().addCookies([{url:entry,name:"cage_mobile_link_"+new URL(entry).port,value:session,httpOnly:true,sameSite:"Strict"}]);
   page.setDefaultTimeout(18000);
   // Exercise compatibility with the original independent-session capability.
   // The shared-terminal user flow has its own real CLI/browser integration test.

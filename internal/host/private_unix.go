@@ -21,3 +21,5 @@ func checkPrivate(_ string, info os.FileInfo) error {
 	}
 	return nil
 }
+
+func protectSecret(path string, dir bool) error { return protectPrivate(path, dir) }

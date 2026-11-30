@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Lee-xeo/Claude-Cage/internal/loopback"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -298,6 +299,14 @@ func TestStorageRecoveryProductionStartupKeepsLoginAndDiagnostics(t *testing.T) 
 		request, err := http.NewRequestWithContext(ctx, method, origin+path, strings.NewReader(body))
 		if err != nil {
 			t.Fatal(err)
+		}
+		if path == "/api/session" {
+			var v struct{ Token string }
+			if json.Unmarshal([]byte(body), &v) != nil {
+				t.Fatal("ticket")
+			}
+			request.Header.Set(loopback.AudienceHeader, loopback.Controller)
+			request.Header.Set(loopback.ProofHeader, loopback.Proof(control.Token, loopback.Controller, v.Token))
 		}
 		request.Header.Set("Origin", origin)
 		request.Header.Set("Content-Type", "application/json")

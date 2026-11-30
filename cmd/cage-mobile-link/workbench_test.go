@@ -8,13 +8,13 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"net/http/cookiejar"
+
+	"github.com/Lee-xeo/Claude-Cage/internal/loopback"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -67,8 +67,11 @@ func TestIsolatedWorkbench(t *testing.T) {
 		t.Fatal("invalid isolated controller record")
 	}
 	desktopOrigin := "http://localhost:" + control.Port.String()
-	jar, _ := cookiejar.New(nil)
-	browser := &http.Client{Jar: jar, Transport: &http.Transport{Proxy: nil}, Timeout: 8 * time.Second}
+	browser, err := loopback.Client(desktopOrigin, 8*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clients := map[string]*http.Client{desktopOrigin: browser}
 	defer browser.CloseIdleConnections()
 	call := func(origin, method, route string, body any, want int) []byte {
 		t.Helper()
@@ -86,7 +89,12 @@ func TestIsolatedWorkbench(t *testing.T) {
 		}
 		req.Header.Set("Origin", origin)
 		req.Header.Set("Content-Type", "application/json")
-		res, err := browser.Do(req)
+		if route == "/api/session" && origin == desktopOrigin {
+			payload := body.(map[string]string)
+			req.Header.Set(loopback.AudienceHeader, loopback.Controller)
+			req.Header.Set(loopback.ProofHeader, loopback.Proof(control.Token, loopback.Controller, payload["token"]))
+		}
+		res, err := clients[origin].Do(req)
 		if err != nil {
 			t.Fatalf("request to %s failed", route)
 		}
@@ -174,18 +182,36 @@ func TestIsolatedWorkbench(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(webDir, "mobile.html"), []byte("isolated mobile page"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	launchFile := filepath.Join(dir, "launch.html")
-	start("client", "--state", stateClient, "--relay", rs.URL, "--invitation-file", inviteFile, "--web-dir", webDir, "--launch-file", launchFile)
-	match := regexp.MustCompile(`url=(http://[^"]+)`).FindSubmatch(awaitFile(launchFile))
-	if len(match) != 2 {
-		t.Fatal("invalid private launch page")
+	if err := run(ctx, []string{"client", "--state", stateClient}, io.Discard, io.Discard); err == nil {
+		t.Fatal("shared browser client enabled")
 	}
-	mobileEntry, err := url.Parse(string(match[1]))
+	var invited clientInvitation
+	if err := decodePrivateJSON(inviteFile, &invited); err != nil {
+		t.Fatal(err)
+	}
+	peerClient, err := mobilelink.ConnectClient(ctx, rs.URL, invited.ID, invited.Token, clientKey, hostKey.Pin)
 	if err != nil {
-		t.Fatal("invalid local mobile origin")
+		t.Fatal(err)
 	}
-	mobileOrigin := mobileEntry.Scheme + "://" + mobileEntry.Host
-	call(mobileOrigin, "POST", "/link-session", map[string]string{"token": mobileEntry.Fragment}, 204)
+	defer peerClient.Close()
+	local := httptest.NewUnstartedServer(nil)
+	mobileOrigin := "http://" + local.Listener.Addr().String()
+	view, entryURL, err := mobilelink.NewBrowser(mobileOrigin, webDir, peerClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer view.Close()
+	local.Config.Handler = view
+	local.Start()
+	defer local.Close()
+	mobileClient, err := loopback.Client(mobileOrigin, 8*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mobileClient.CloseIdleConnections()
+	mobileEntry, _ := url.Parse(entryURL)
+	mobileClient.Jar.SetCookies(mobileEntry, []*http.Cookie{{Name: "cage_mobile_link_" + mobileEntry.Port(), Value: view.NativeSession()}})
+	clients[mobileOrigin] = mobileClient
 	call(mobileOrigin, "GET", "/api/mobile/cli/projects", nil, 423)
 	pass := hex.EncodeToString(adminBytes[:16])
 	call(desktopOrigin, "POST", "/api/account/create", map[string]string{"username": "isolated-mobile", "password": pass, "confirm_password": pass}, 200)

@@ -1,7 +1,9 @@
 package workbench
 
 import (
+	"context"
 	"errors"
+	"github.com/Lee-xeo/Claude-Cage/internal/loopback"
 	"net/http"
 	"net/url"
 	"os"
@@ -35,22 +37,9 @@ func DesktopHelperConfig(fullConfig, connection string) string {
 }
 
 func DesktopEntry(fullConfig string, opts DesktopOptions) (DesktopResult, error) {
-	// Explicit legacy recovery opens its own already-authenticated UI so the
-	// user can save active work before switching backend versions.
-	if opts.UseExisting {
-		c, err := connectController(filepath.Dir(fullConfig))
-		if err == nil {
-			defer c.close()
-			want, err := currentController()
-			if err != nil {
-				return DesktopResult{}, err
-			}
-			if !want.matches(c.launch.Controller) {
-				return DesktopResult{Status: "existing", URL: c.launch.URL, Controller: c.launch.Controller, Legacy: c.launch.Controller.Protocol == 0}, nil
-			}
-		} else if !errors.Is(err, errControllerUnavailable) {
-			return DesktopResult{}, err
-		}
+	owner, err := nativeOwner()
+	if err != nil {
+		return DesktopResult{}, err
 	}
 	if opts.CompleteUpdate {
 		if _, err := PrepareDesktopUpdate(fullConfig, true); err != nil {
@@ -59,13 +48,6 @@ func DesktopEntry(fullConfig string, opts DesktopOptions) (DesktopResult, error)
 		opts.CompleteUpdate = false
 	}
 	profile := filepath.Dir(desktopConfigPath(fullConfig))
-	owner := 0
-	if value := os.Getenv("CAGE_DESKTOP_OWNER_PID"); value != "" {
-		var err error
-		if owner, err = strconv.Atoi(value); err != nil || owner < 2 {
-			return DesktopResult{}, errors.New("桌面窗口进程标识无效")
-		}
-	}
 	result, err := desktopLaunch(profile, true, opts, func() error {
 		if err := host.EnsurePrivateDir(profile); err != nil {
 			return err
@@ -81,36 +63,81 @@ func DesktopEntry(fullConfig string, opts DesktopOptions) (DesktopResult, error)
 			return cmd
 		})
 	})
-	if err != nil || owner == 0 || result.URL == "" {
+	if err != nil || result.URL == "" {
 		return result, err
+	}
+	return nativeResult(profile, result, owner, true)
+}
+
+func nativeOwner() (int, error) {
+	pid, err := strconv.Atoi(os.Getenv("CAGE_DESKTOP_OWNER_PID"))
+	output, e := os.Stdout.Stat()
+	if err != nil || pid < 2 || pid != os.Getppid() || e != nil || output.Mode()&os.ModeNamedPipe == 0 || !nativeParent(pid) {
+		return 0, errors.New("请通过 Cage 桌面应用打开工作台")
+	}
+	return pid, nil
+}
+
+func NativeClientEntry(config string, opts DesktopOptions) (DesktopResult, error) {
+	owner, err := nativeOwner()
+	if err != nil {
+		return DesktopResult{}, err
+	}
+	result, err := Desktop(config, opts)
+	if err != nil || result.URL == "" {
+		return result, err
+	}
+	return nativeResult(filepath.Dir(config), result, owner, false)
+}
+
+// The one-use exchange is completed on the private launcher connection. Only
+// the native owner receives the two HttpOnly cookie values over its stdout pipe.
+func nativeResult(profile string, result DesktopResult, owner int, gateway bool) (DesktopResult, error) {
+	if result.Status != "ready" {
+		return DesktopResult{}, errors.New("旧版后台不支持私有会话，请先用原版本停止后台，再打开 Cage 桌面应用")
 	}
 	c, err := connectController(profile)
 	if err != nil {
 		return DesktopResult{}, err
 	}
 	defer c.close()
-	if !c.launch.DesktopGateway || c.launch.Controller.PID != result.Controller.PID {
+	want, err := currentController()
+	if err != nil || !want.matches(c.launch.Controller) || c.launch.DesktopGateway != gateway || (!gateway && !c.launch.ClientOnly) || c.launch.Controller.PID != result.Controller.PID {
 		return DesktopResult{}, errors.New("桌面连接服务身份不匹配")
 	}
-	code, err := c.call("POST", "/api/desktop-owner", map[string]any{"token": c.record.Token, "pid": owner}, nil)
-	if err != nil || code != http.StatusOK {
-		return DesktopResult{}, errors.New("无法关联桌面窗口和连接服务")
+	if gateway {
+		code, err := c.call("POST", "/api/desktop-owner", map[string]any{"token": c.record.Token, "pid": owner}, nil)
+		if err != nil || code != http.StatusOK {
+			return DesktopResult{}, errors.New("无法关联桌面窗口和连接服务")
+		}
 	}
-	if result.Status != "ready" {
-		// Older entries reject the unknown trusted_view field.
-		return result, nil
-	}
-	// Only the native window that owns this entry receives the trusted-view
-	// proof. `cage desktop` without a window opens a browser and stays untrusted.
+	return c.nativeSession(result)
+}
+
+func (c *controllerClient) nativeSession(result DesktopResult) (DesktopResult, error) {
 	var launch launchResponse
-	code, err = c.call("POST", "/api/launch", map[string]any{"token": c.record.Token, "trusted_view": true}, &launch)
-	if err != nil || code != http.StatusOK || launch.Controller.PID != result.Controller.PID {
+	code, err := c.call("POST", "/api/launch", map[string]any{"token": c.record.Token, "trusted_view": true, "audience": loopback.Native}, &launch)
+	u, e := url.Parse(launch.URL)
+	if err != nil || code != 200 || e != nil || u.User != nil || u.Scheme+"://"+u.Host != c.origin || u.Fragment == "" || launch.Controller != c.launch.Controller {
 		return DesktopResult{}, errors.New("无法为桌面窗口建立本机会话")
 	}
-	if u, err := url.Parse(launch.URL); err != nil || u.Scheme+"://"+u.Host != c.origin || u.User != nil || u.Fragment == "" {
-		return DesktopResult{}, errors.New("桌面连接服务返回了无效入口")
+	code, err = c.exchange(context.Background(), u.Fragment, loopback.Native)
+	if err != nil || code != 200 {
+		return DesktopResult{}, errors.New("原生桌面会话兑换失败")
 	}
-	result.URL = launch.URL
+	name := cookieName + "_" + u.Port()
+	for _, cookie := range c.client.Jar.Cookies(u) {
+		switch cookie.Name {
+		case name:
+			result.Session = cookie.Value
+		case name + "-desktop":
+			result.DesktopProof = cookie.Value
+		}
+	}
+	if len(result.Session) != 64 || len(result.DesktopProof) != 64 {
+		return DesktopResult{}, errors.New("原生桌面会话凭据不完整")
+	}
+	result.URL = c.origin + "/"
 	return result, nil
 }
 

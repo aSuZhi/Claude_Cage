@@ -17,6 +17,12 @@ func privateSID() (*windows.SID, error) {
 }
 
 func protectPrivate(path string, dir bool) error {
+	return setPrivateACL(path, dir, false)
+}
+
+func protectSecret(path string, dir bool) error { return setPrivateACL(path, dir, true) }
+
+func setPrivateACL(path string, dir, userOnly bool) error {
 	sid, err := privateSID()
 	if err != nil {
 		return err
@@ -25,7 +31,11 @@ func protectPrivate(path string, dir bool) error {
 	if dir {
 		flags = "OICI"
 	}
-	sd, err := windows.SecurityDescriptorFromString("D:P(A;" + flags + ";FA;;;" + sid.String() + ")(A;" + flags + ";FA;;;SY)")
+	dacl := "D:P(A;" + flags + ";FA;;;" + sid.String() + ")"
+	if !userOnly {
+		dacl += "(A;" + flags + ";FA;;;SY)"
+	}
+	sd, err := windows.SecurityDescriptorFromString(dacl)
 	if err != nil {
 		return err
 	}

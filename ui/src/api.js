@@ -29,12 +29,7 @@ async function renewSession() {
         await native("reconnect");
         throw new Error(translate("工作台地址已更新，连接恢复后请重试刚才的操作。"));
       }
-      const response = await fetch("/api/session", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token: entry.hash.slice(1) }),
-      });
-      if (!response.ok) throw await responseError(response, "/session");
+      if (entry.hash) throw new Error(translate("请从 Cage 应用重新打开工作台"));
     })().finally(() => {
       sessionRenewal = null;
     });

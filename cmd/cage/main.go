@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -58,7 +57,7 @@ cage update [--check] [--yes]   Update the installed Cage application
                    Save your work and run cage stop yourself if the environment is in use.
 cage update-tools  Update the tools installed inside the environment
 cage install-cli   Install the terminal command for this user
-cage desktop       Open the unified Cage workbench (desktop launcher)
+cage desktop       Private launcher for the Cage desktop application
 cage agent         Discover and use the versioned, JSON-only external Agent interface
 cage serve         Run the private localhost control service in the foreground
 cage server-entry --json  Issue a private SSH remote connection entry
@@ -361,10 +360,14 @@ func run() int {
 		return 0
 	}
 	if args[0] == "server-entry" {
-		if len(args) != 2 || args[1] != "--json" {
-			return fail(fmt.Errorf("server-entry --json"))
+		if (len(args) != 2 && len(args) != 3) || args[1] != "--json" || (len(args) == 3 && args[2] != "--phone") {
+			return fail(errors.New("server-entry --json [--phone]"))
 		}
-		entry, err := workbench.ServerEntry(path)
+		issue := workbench.ServerEntry
+		if len(args) == 3 {
+			issue = workbench.MobileServerEntry
+		}
+		entry, err := issue(path)
 		if err != nil {
 			return fail(err)
 		}
@@ -516,27 +519,16 @@ func run() int {
 				return fail(fmt.Errorf("unknown desktop option: %s", argument))
 			}
 		}
+		if !returnJSON {
+			return fail(errors.New("请通过 Cage 桌面应用打开工作台"))
+		}
 		entry, err := workbench.DesktopEntry(path, options)
 		if err != nil {
-			if returnJSON {
-				diagnostics.Log("error", "command", err.Error())
-				_ = json.NewEncoder(os.Stdout).Encode(map[string]string{"status": "error", "message": err.Error()})
-				return 1
-			}
-			return fail(err)
+			diagnostics.Log("error", "command", err.Error())
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]string{"status": "error", "message": err.Error()})
+			return 1
 		}
-		// Native launchers consume this on a pipe, never in a shared log.
-		if returnJSON {
-			_ = json.NewEncoder(os.Stdout).Encode(entry)
-		} else {
-			if entry.URL == "" {
-				return fail(fmt.Errorf("%s", entry.Message))
-			}
-			if err := openWorkbench(entry.URL); err != nil {
-				return fail(err)
-			}
-			fmt.Println("Cage workbench opened.")
-		}
+		_ = json.NewEncoder(os.Stdout).Encode(entry)
 		return 0
 	}
 	if args[0] == "prepare-update" {
@@ -586,6 +578,12 @@ func run() int {
 	keepProxy := len(args) > 1 && args[0] == "stop" && args[1] == "--keep-proxy"
 	if keepProxy {
 		args = append([]string{"stop"}, args[2:]...)
+	}
+	if args[0] == "proxy-stop" {
+		if err := proxyCommand("proxy-stop", filepath.Dir(path), cage.Config{}); err != nil {
+			return fail(err)
+		}
+		return 0
 	}
 	cfg, err := cage.Load(path)
 	management := args[0] == "stop" || args[0] == "list" || args[0] == "info"
@@ -871,17 +869,6 @@ func fail(err error) int {
 	diagnostics.Log("error", "command", err.Error())
 	fmt.Fprintln(os.Stderr, strings.TrimSpace(err.Error()))
 	return 1
-}
-
-func openWorkbench(address string) error {
-	if runtime.GOOS == "windows" {
-		return exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", address).Start()
-	}
-	command := "xdg-open"
-	if runtime.GOOS == "darwin" {
-		command = "open"
-	}
-	return exec.Command(command, address).Run()
 }
 
 // Relay owns stdout/stderr capture outside the child so a Go runtime panic or

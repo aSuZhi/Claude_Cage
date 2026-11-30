@@ -3,8 +3,8 @@ package managedproxy
 import (
 	"bytes"
 	"crypto/sha256"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"io"
-	"os"
 	"sync"
 )
 
@@ -23,7 +23,7 @@ type parsedConfig[T any] struct {
 
 func (c *parsedConfig[T]) read(path string, limit int64, decode func([]byte) (T, error)) (T, error) {
 	var zero T
-	f, err := os.Open(path)
+	f, err := host.OpenSharedRead(path)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err != nil {

@@ -90,7 +90,7 @@ func run(args []string) error {
 				return errors.New("unsupported desktop option")
 			}
 		}
-		return printJSON(workbench.Desktop(config, options))
+		return printJSON(workbench.NativeClientEntry(config, options))
 	case "prepare-update":
 		stop := false
 		for _, argument := range args[1:] {

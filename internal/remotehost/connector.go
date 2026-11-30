@@ -7,10 +7,10 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"github.com/Lee-xeo/Claude-Cage/internal/loopback"
 	"io"
 	"net"
 	"net/http"
-	"net/http/cookiejar"
 	"net/url"
 	"os"
 	"strconv"
@@ -76,7 +76,7 @@ func ValidateManifest(m ServerManifest) error {
 	if err != nil || port < 1 || port > 65535 {
 		return failure("origin_refused", "云端服务端口无效")
 	}
-	if len(m.Ticket) < 32 || len(m.Ticket) > 512 || hasControl(m.Ticket) || len(m.Capabilities) > 64 {
+	if !instancePattern.MatchString(m.ExchangeProof) || len(m.Ticket) < 32 || len(m.Ticket) > 512 || hasControl(m.Ticket) || len(m.Capabilities) > 64 {
 		return failure("manifest_invalid", "云端 Cage 连接票据无效")
 	}
 	if m.Runtime == "windows-remote" && !instancePattern.MatchString(m.RemoteView) || m.Runtime != "windows-remote" && m.RemoteView != "" {
@@ -272,7 +272,7 @@ func connect(lifetime context.Context, p HostProfile, secrets ConnectSecrets, ph
 		}
 		return client.DialContext(ctx, "tcp", target)
 	}}
-	jar, _ := cookiejar.New(nil)
+	jar := loopback.NewJar(manifest.Origin)
 	bound := &sessionTransport{base: transport, jar: jar, origin: manifest.Origin, ctx: life}
 	var once sync.Once
 	s := &Session{Manifest: manifest.Public(), Transport: bound, Context: life, Origin: manifest.Origin}
@@ -288,6 +288,9 @@ func connect(lifetime context.Context, p HostProfile, secrets ConnectSecrets, ph
 	manifest.Ticket = ""
 	req, _ := http.NewRequestWithContext(ready, "POST", s.Origin+"/api/session", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(loopback.AudienceHeader, loopback.Remote)
+	req.Header.Set(loopback.ProofHeader, manifest.ExchangeProof)
+	manifest.ExchangeProof = ""
 	response, err := s.Client.Do(req)
 	clear(body)
 	if err != nil {

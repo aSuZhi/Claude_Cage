@@ -8,10 +8,10 @@ import (
 	"fmt"
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/loopback"
 	"github.com/Lee-xeo/Claude-Cage/internal/vm"
 	"io"
 	"net/http"
-	"net/http/cookiejar"
 	"net/url"
 	"os"
 	"os/exec"
@@ -22,11 +22,13 @@ import (
 
 type DesktopOptions struct{ CompleteUpdate, UseExisting bool }
 type DesktopResult struct {
-	Status     string             `json:"status"`
-	URL        string             `json:"url,omitempty"`
-	Message    string             `json:"message,omitempty"`
-	Legacy     bool               `json:"legacy,omitempty"`
-	Controller ControllerIdentity `json:"controller"`
+	Session      string             `json:"session,omitempty"`
+	DesktopProof string             `json:"desktop_proof,omitempty"`
+	Status       string             `json:"status"`
+	URL          string             `json:"url,omitempty"`
+	Message      string             `json:"message,omitempty"`
+	Legacy       bool               `json:"legacy,omitempty"`
+	Controller   ControllerIdentity `json:"controller"`
 }
 type controllerClient struct {
 	profile, origin string
@@ -84,8 +86,12 @@ func openController(profile string) (*controllerClient, error) {
 	if json.Unmarshal(b, &record) != nil || record.Port < 1024 || record.Port > 65535 || len(record.Token) != 64 || record.PID < 1 {
 		return nil, errors.New("后台记录无效，请保留现有环境并检查私有配置。")
 	}
-	jar, _ := cookiejar.New(nil)
-	c := &controllerClient{profile: profile, record: record, origin: fmt.Sprintf("http://localhost:%d", record.Port), client: &http.Client{Timeout: controllerRequestTimeout, Jar: jar, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect refused") }}}
+	origin := fmt.Sprintf("http://localhost:%d", record.Port)
+	client, err := loopback.Client(origin, controllerRequestTimeout)
+	if err != nil {
+		return nil, err
+	}
+	c := &controllerClient{profile: profile, record: record, origin: origin, client: client}
 	return c, nil
 }
 
@@ -168,6 +174,15 @@ func waitControllerReady(ctx context.Context, profile string) (*controllerClient
 		}
 	}
 }
+
+// Only the holder of the private control record can authorize ticket exchange.
+func (c *controllerClient) exchange(ctx context.Context, ticket, audience string) (int, error) {
+	ctx = context.WithValue(ctx, sessionAudienceKey{}, audience)
+	return c.callContext(ctx, "POST", "/api/session", map[string]string{"token": ticket}, nil)
+}
+
+type sessionAudienceKey struct{}
+
 func (c *controllerClient) call(method, path string, input, output any) (int, error) {
 	return c.callContext(context.Background(), method, path, input, output)
 }
@@ -188,9 +203,20 @@ func (c *controllerClient) callReason(ctx context.Context, method, path string, 
 			return 0, "", err
 		}
 	}
+	defer clear(body)
 	req, err := http.NewRequestWithContext(ctx, method, c.origin+path, bytes.NewReader(body))
 	if err != nil {
 		return 0, "", err
+	}
+	if method == "POST" && path == "/api/session" {
+		if payload, ok := input.(map[string]string); ok {
+			audience, _ := ctx.Value(sessionAudienceKey{}).(string)
+			if audience == "" {
+				audience = loopback.Controller
+			}
+			req.Header.Set(loopback.AudienceHeader, audience)
+			req.Header.Set(loopback.ProofHeader, loopback.Proof(c.record.Token, audience, payload["token"]))
+		}
 	}
 	req.Header.Set("Origin", c.origin)
 	req.Header.Set("Content-Type", "application/json")
@@ -397,7 +423,7 @@ func (c *controllerClient) stopAndHandoff() error {
 		if err != nil {
 			return err
 		}
-	} else if c.launch.Controller.Protocol != controlProtocol {
+	} else if c.launch.Controller.Protocol != 1 && c.launch.Controller.Protocol != controlProtocol {
 		return errors.New("当前后台协议不受此版本支持，已保留运行环境。请使用匹配的 Cage 版本停止环境。")
 	}
 	u, _ := url.Parse(c.launch.URL)

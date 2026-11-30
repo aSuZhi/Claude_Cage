@@ -17,7 +17,7 @@ import (
 	"github.com/Lee-xeo/Claude-Cage/internal/version"
 )
 
-const controlProtocol = 1
+const controlProtocol = 2
 
 type ControllerIdentity struct {
 	Version  string `json:"version"`

@@ -1,5 +1,6 @@
 // Real lightweight client entry point and controller; no remote host connection.
 import assert from "node:assert/strict";
+import { startFixtureController } from "./private-workbench-fixture.mjs";
 import { spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -29,8 +30,7 @@ try {
   assert.ok(
     capabilities.data.operations.some((x) => x.name === "client.hosts"),
   );
-  invoke(["desktop", "--json"]);
-  pid = JSON.parse(await readFile(join(root, "control.json"), "utf8")).pid;
+  ({ pid } = await startFixtureController(binary, { ...process.env, CLAUDE_CAGE_CONFIG:config }, "serve"));
   const context = invoke(["agent", "call", "client.context"]);
   assert.equal(context.data.client_only, true);
   const doctor = invoke(["agent", "doctor"]);

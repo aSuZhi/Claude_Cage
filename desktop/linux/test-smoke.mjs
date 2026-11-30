@@ -3,6 +3,7 @@
 import { mkdtemp, mkdir, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { startFixtureController } from "../../scripts/private-workbench-fixture.mjs";
 import { randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 
@@ -67,28 +68,14 @@ try {
   await rm(output + '.png', { force: true });
   const policy = await execute(native, ['--self-test'], 30000);
   if (policy.code !== 0) throw new Error('Native origin policy tests failed.');
-  const entry = parseBackend(await execute(backend, ['desktop', '--json']));
-  if (entry.status !== 'ready') throw new Error('Isolated backend was not ready.');
-  const url = new URL(entry.url);
-  if (url.protocol !== 'http:' || url.hostname !== 'localhost' || !url.hash || url.username || url.password)
-    throw new Error('Backend returned an invalid loopback entry.');
-  const authenticate = await fetch(url.origin + '/api/session', {
-    method: 'POST', redirect: 'error',
-    headers: { 'Origin': url.origin, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ token: url.hash.slice(1) }),
-  });
-  if (!authenticate.ok) throw new Error('Session authentication failed.');
-  const cookie = authenticate.headers.get('set-cookie')?.split(';')[0];
-  if (!cookie) throw new Error('Authenticated response did not create a session cookie.');
+  const { origin, cookie, request } = await startFixtureController(backend, env);
+  const url = new URL(origin);
   async function api(path, body, generation) {
     const headers = { Origin: url.origin, Cookie: cookie };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (generation) headers['X-Cage-Connection'] = generation;
-    const response = await fetch(url.origin + '/api/' + path, {
-      method: body === undefined ? 'GET' : 'POST', redirect: 'error', headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    if (!response.ok) throw new Error(`Isolated smoke API ${path} failed with ${response.status}.`);
+    const response = await request('/api/' + path, body, headers);
+    if (response.status !== 200) throw new Error(`Isolated smoke API ${path} failed with ${response.status}.`);
     return response.json();
   }
   let current = await api('client/context');

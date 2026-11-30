@@ -49,15 +49,16 @@ type PublicManifest struct {
 // ServerManifest is the private SSH command response. Never return it from a
 // browser API: Ticket is consumed only inside the connector.
 type ServerManifest struct {
-	APIProtocol  int             `json:"api_protocol"`
-	InstanceID   string          `json:"instance_id"`
-	Version      string          `json:"version"`
-	Platform     string          `json:"platform"`
-	Runtime      string          `json:"runtime"`
-	Capabilities map[string]bool `json:"capabilities"`
-	Origin       string          `json:"origin"`
-	Ticket       string          `json:"ticket"`
-	RemoteView   string          `json:"remote_view,omitempty"`
+	APIProtocol   int             `json:"api_protocol"`
+	InstanceID    string          `json:"instance_id"`
+	Version       string          `json:"version"`
+	Platform      string          `json:"platform"`
+	Runtime       string          `json:"runtime"`
+	Capabilities  map[string]bool `json:"capabilities"`
+	Origin        string          `json:"origin"`
+	ExchangeProof string          `json:"exchange_proof,omitempty"`
+	Ticket        string          `json:"ticket"`
+	RemoteView    string          `json:"remote_view,omitempty"`
 }
 
 func (m ServerManifest) Public() PublicManifest {

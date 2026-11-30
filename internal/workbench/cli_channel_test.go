@@ -3,9 +3,11 @@
 package workbench
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/Lee-xeo/Claude-Cage/internal/loopback"
 	"github.com/Lee-xeo/Claude-Cage/internal/testrelay"
 	"net/http"
 	"net/http/httptest"
@@ -1116,7 +1118,8 @@ func runSharedConversationBrowser(t *testing.T, s *Server, project string) {
 	server := httptest.NewServer(s.handler())
 	defer server.Close()
 	s.origin = server.URL
-	workbench, err := mobilelink.OpenWorkbench(ctx, s.origin, s.issueTicket())
+	ticket := s.tickets.issueFor(ticketPlain, loopback.Remote)
+	workbench, err := mobilelink.OpenWorkbench(ctx, s.origin, ticket, loopback.Proof(s.token, loopback.Remote, ticket))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1183,7 +1186,8 @@ func runSharedConversationBrowser(t *testing.T, s *Server, project string) {
 	}()
 	defer func() { stopDesktop(); <-done }()
 	driver := exec.CommandContext(ctx, "node", "../../ui/scripts/shared-cli-live-smoke.mjs")
-	driver.Stdin = strings.NewReader(entry)
+	native, _ := json.Marshal(map[string]string{"url": entry, "session": handler.NativeSession()})
+	driver.Stdin = bytes.NewReader(native)
 	driver.Env = append(os.Environ(), "CAGE_TEST_MOBILE_MARKER="+filepath.Join(project, "mobile-approved.txt"))
 	if output, err := driver.CombinedOutput(); err != nil {
 		for _, row := range s.terminals.snapshot() {
