@@ -1,3 +1,69 @@
+# Claude Cage 最终签字复审 · ae569a74 · 2026-12-02
+
+**[BLOCK] 暂缓源码与锁版本联编放行。** 完整身份记录的同级改名、旧卷离线时的普通删除、容器回滚时的并发占位，以及深度一检出的历史用例已有修复证据。仍有 **3 项 BLOCKER、3 项 MAJOR**。其中，仍存在的旧备份失去解密能力，同一原生删除请求重放后删除了下一代备份，以及不可逆重建在容器身份已经变化时仍删除数据并报告成功。
+
+## 提交链与归档完整性
+
+审查开始时 `git status --short --untracked-files=all` 为空，当前分支为 `security-hardening`。提交链为 `40551f00d7b476e7d4ed33354e22968a83659952` → `5cd0ce3cb25fd2284d79077f7bcc54d4ce4a75c5` → `ae569a74e1fc0898766e50505c74bdb5a525f72e`。中间提交仅在本报告增加 64 行。将上轮实际交付的 18,087 字节章节与此前 197,986 字节历史拼接，结果与归档、候选提交中的报告和审查前工作树逐字节一致。归档共 **216,073 字节**，SHA-256 为 `65850901926b17152681c9953c8ac40584331545b5e15fafab4b05b5bdd95fe9`。其 197,986 字节后缀的 SHA-256 为 `b02beef2c5139640334fda7909df8efdb145efa05bdddf379f54b0a0ee02703d`。
+
+候选修改 32 个已有文件，增加 1,213 行、删除 306 行，新增文件数为 0。复审覆盖存储清单、锁与结算、容器引擎读写和工作台调用、UI、测试及 14 份语言目录。每份语言目录增加相同的 3 个键，原有键值保留。以下文件在 `40551f00`、候选提交与工作树之间逐字节一致。
+
+| 受保护文件 | SHA-256 |
+| --- | --- |
+| `go.mod` | `c1f0f8719024911bb83e0c2014e7aedfc31bbfbf5ec6318484b04ae8de2b93b1` |
+| `go.sum` | `3e96e10d51aa59154b9ed59fe415df39a0aef9b025c8d56df70a156d34673a0f` |
+| `internal/cage/tool-versions.env` | `4e4c4701190f9f42f2ca7873d56a8a8d385268ca3bc88a429a4e9cce57b24174` |
+
+## V1–V6 闭合核对
+
+| 项目 | 判定与证据 |
+| --- | --- |
+| **V1 · 登记冷备份在同一父目录改名** | **完整记录通过，旧记录仍有 W1。** 对完整身份记录，改名后实际活动 Desktop 取钥、历史扫描和重新加载账户均保留登记与退役信封。显式注销被拒并提示改名后的目录名，改回原名后可正常列出与处理。删去旧版本原本没有的父目录身份字段后，同级扫描失效。 `internal/cage/storage_history.go:193`、`internal/cage/storage_history.go:216`、`internal/cage/storage_history.go:398`、`internal/workbench/storage_keyrings_test.go:125`。 |
+| **V2 · 普通删除与仅注销** | **上轮原问题已闭合。** 对仅有目录 ID 的旧记录，原卷离线露出空父目录时，原生普通删除作业失败，重新读盘仍有退役信封，原密文未改。卷接回、目录重新出现时，`missing_only=true` 也拒绝注销。真正手动删除后再从本机原生窗口确认，登记与旧钥均正常结算。不同代际重用相同路径时，删除请求仍有 W2。 `internal/cage/storage_history.go:467`、`internal/cage/storage_history.go:579`、`internal/workbench/storage.go:219`、`internal/workbench/storage_keyrings_test.go:160`。 |
+| **V3 · 重建回滚的不可变 ID** | **原回滚缺陷闭合，成功提交分支仍有 W3。** 独立引擎对照中，A 已归档但改名回执丢失、活动名被 C 占用时，C 和 A 均保留，原生意图目录仍在。没有停止或删除 C。得到 N 的完整创建回执后再发生错误，补偿只清理 N，A 和原配置恢复。直接调用 `createStopped` 也核对了完整、短、空回执，以及检查或 `storage.json` 失败时返回的 ID。 `internal/containerenv/prepare.go:109`、`internal/containerenv/access.go:251`、`internal/containerenv/reset.go:149`、`internal/workbench/device_reset.go:1133`、`internal/workbench/device_reset.go:1140`。 |
+| **V4 · 单提交离线检出** | **历史对象依赖已闭合。** 从本机仓库以仅限 file 的传输新建深度一检出，逐项确认相同 HEAD、浅仓标记、可见和物理提交对象均为 1、没有 alternates，且无法解析 `1e0339c5`。只补齐本机已有的忽略资产。浅仓直接运行正式 `TestDeviceResetPythonScript` 退出 0。内置用例保留两处中断、两种日志状态、载荷与权限、只读枚举及持锁处理断言。另在库外运行 `1e0339c5` 实际写入器，两处中断后五项批次操作均可继续，恢复的 GNOME 字节一致。两次浅检出全包测试的结果分别记录于下。 `internal/workbench/device_reset_test.py:223`、`internal/workbench/device_reset_test.py:249`、`internal/workbench/device_reset_test.py:255`、`internal/workbench/device_reset_test.py:280`、`internal/workbench/device_reset_test.go:43`。 |
+| **V5 · 脱离活动存储的恢复副本** | **不同路径的原场景通过，逐份结算仍有 W2、W5、W6。** 实际迁移产生的脱离清单能进入存储状态与原生界面。两份不同路径副本的对照中，删除第一份后仍有未决副本，手动删除第二份并明确注销后历史清空。账本保留 `delete` 和 `unregister` 两类回执。仓内工作台测试验证未全部结算时继续保留旧钥，最后一份结算后退役。 `internal/cage/storage_history.go:282`、`internal/cage/storage_history.go:411`、`internal/cage/storage_history.go:557`、`internal/workbench/storage_keyrings_test.go:281`、`ui/src/environment-storage.jsx:109`。 |
+| **V6 · 挂载实例变化** | **原判定问题在源码及元数据对照中闭合。** 比较卷内目录身份、父目录身份、原始标记及挂载拓扑关系。同一身份及标记、仅历史数字挂载 ID 改变且拓扑相同，原生删除和手动删除后的明确注销均成功并允许退役。拓扑不同或父目录身份不同则拒绝，直接移除独立挂载根也有明确拦截。测试使用真实 Windows 目录和可控挂载元数据。真实 Linux 卸载、重挂验收列在清单中。 `internal/cage/storage_history.go:81`、`internal/cage/storage_history.go:90`、`internal/cage/storage_history.go:190`、`internal/cage/storage_history.go:633`、`internal/cage/storage_history_test.go:222`。 |
+
+## 阻止签字的发现与最小修复
+
+**W1 · BLOCKER　有目录 ID 的旧备份在同级改名后仍可被错误注销。** 代码把“枚举同级并比对 `DirectoryID`”放在 `ParentDirectoryID != ""` 条件之内。`e77f48af` 合法登记有前者而无后者。独立样本只对同一外部冷备份改名，普通取钥仍保留旧钥，但界面随后允许注销且没有改名提示。正式原生 `missing_only=true` 作业成功，重新加载账户时退役信封已经消失。同级目录内原 GNOME 密文完整，只有旧口令可以解开。相同操作在完整登记上能提示实际新名字并拒绝注销。应将已知目录 ID 的同级查找独立于父目录字段是否存在，并对不可核实的结果保留登记。 `internal/cage/storage_history.go:193`、`internal/cage/storage_history.go:198`、`internal/cage/storage_history.go:215`、`internal/cage/storage_history.go:435`、`internal/cage/storage_history.go:529`。
+
+**W2 · BLOCKER　上一代的原生删除请求可重放并实际删除同路径的新备份。** 界面只传路径和动作。旧回执只在当前没有未结算匹配项时生效。使用正式迁移创建并删除路径 X 的旧备份，验证回执落盘，再经正式迁移复用 X 生成标记及载荷均不同的新备份。重放相同删除请求后，作业再次成功，新一代独有的文件被删除。宿主目录身份检查所依据的是操作时的最新登记，无法证明它就是用户确认的那一份。应在列表和原生确认中携带不可变登记代际，提交时在锁内核对，重试只返回对应旧操作的结果。 `ui/src/environment-storage.jsx:86`、`internal/workbench/storage.go:224`、`internal/cage/storage_history.go:499`、`internal/cage/storage_history.go:503`、`internal/cage/storage_history.go:513`、`internal/cage/storage_history.go:543`。
+
+**W3 · BLOCKER　不可逆容器重建的成功分支没有把启动和最终删除绑定到本次事务的 ID。** `PrepareFresh` 返回 N 后，通用启动按当时的运行态处理。清理 A 时只传归档名，删除函数重新查询该名并删除当时查到的 ID。使用实际重建函数和候选删除逻辑的引擎模型，正常对照只删除 A。模拟另一引擎操作在成功窗口调换名字，在活动名指向 C 的样本中仍报告成功并删除 A，在归档名指向 C 的样本中实际删除 C。两例宿主意图都被清除。此对照的前提是另一个同配置的容器能在该窗口占据相应名称，未在真实 Linux 引擎上注入故障。应让启动及成功提交核对 N，让不可逆清理在生命周期锁内仅接受预检的 A，最终按 A 的不可变 ID 删除。任一身份不符时保留现场。 `internal/workbench/device_reset.go:1182`、`internal/workbench/device_reset.go:1187`、`internal/workbench/device_reset.go:1195`、`internal/containerenv/reset.go:227`、`internal/containerenv/reset.go:237`。
+
+**W4 · MAJOR　改名后的登记冷备份未进入项目共享的私有目录排除清单。** 完整身份记录已能发现并提示改名后的实际位置，私有目录 API 仍只返回登记旧名。独立调用正式 `validateWorkspace`，对外部冷备份实际新位置的准入检查返回成功。验证止于本地准入结果，没有创建共享或传输备份。应让身份核实得到的实际位置也参与项目目录重叠校验，并保留对原登记路径的保护。 `internal/cage/storage_history.go:216`、`internal/cage/storage.go:185`、`internal/cage/storage.go:201`、`internal/workbench/storage_paths.go:38`、`internal/workbench/settings.go:348`。
+
+**W5 · MAJOR　不同介质的恢复副本共用一个逻辑路径时，不能逐份结算。** 两份实际生成的脱离清单具有不同来源和目录身份。复原历史上可能存在的同路径异卷布局后，后台枚举能区分这两个来源，界面却按路径合并为一行并禁用操作。接入任一原盘时，普通删除因两个身份不同而遭拒。两份数据实际删除后，分别接回各自父目录也无法逐份明确注销。应按不可变登记来源展示、授权和写入回执，只在证明多个登记指向同一个物理副本时合并物理删除。 `internal/cage/storage_history.go:441`、`internal/cage/storage_history.go:446`、`internal/cage/storage_history.go:503`、`internal/cage/storage_history.go:530`、`internal/cage/storage_history.go:534`、`ui/src/environment-storage.jsx:114`。
+
+**W6 · MAJOR　Windows 最后一次删除目录失败后，重试失去核验标记。** 在真实临时冷备份上，用一个不共享删除权限的目录句柄制造短暂占用。首次普通删除已清空载荷并移除 `.cage-storage-id`，在最后移除目录时失败。释放句柄后重复请求仍因标记缺失而失败。状态显示目录存在，无诊断，删除和注销均不可用。此时人工移除空目录再明确注销仍有恢复机会，但正常重试无法完成原操作。应先持久记录与原目录身份及代际绑定的删除意图，以便核实仅剩原空目录时安全收尾。 `internal/cage/storage_history.go:94`、`internal/cage/storage_history.go:425`、`internal/cage/storage_history.go:648`、`internal/cage/storage_history.go:655`、`internal/cage/storage_history.go:663`。
+
+## 锁版本离线验收
+
+| 验收项目 | 本轮结果 |
+| --- | --- |
+| Windows Go 与控制器 | Go 1.27.4。Windows/amd64 完整检出的 `go build -mod=readonly . ./cmd/... ./internal/...` 退出 0。标准控制器与采用正式 Windows 标签、版本、trimpath 及链接参数的控制器均带完整候选 SHA 和 `vcs.modified=false`。两者分别执行 `verify-vm-assets`、`verify-web-assets` 均退出 0。Windows/arm64 的同一全包范围亦已离线交叉编译，退出 0。 |
+| 三份内嵌 Linux 程序及模板 | 按正式脚本的架构、CGO、trimpath、链接参数离线重编，与控制器内实际 gzip 解压结果逐字节一致。Lima guestagent/amd64 SHA-256 为 `3432b29b173cbb81507ff15a0681ed5ededc540c6c42b438b64acb60b2a80992`，tailnet/amd64 为 `9e8a19efb90942ae06f29eafd51122d01835766020934d6e69ceb3c304765b45`，tailnet/arm64 为 `7a8e302d6503ca09e2aa48f5500d95673b842a40f46398dd9dbf2b10e53cbf41`。两个 tailnet 均核对了候选 SHA 和干净标志。完整及浅检出的 127 份模板均与 Git 内容匹配，包含解析到目标内容的 24 个链接。 `scripts/build-windows.ps1:87`、`scripts/build-windows.ps1:107`。 |
+| Darwin/arm64 | `internal/cage`、`internal/containerenv` 两个完整包及本轮关注的存储平台文件交叉编译成功。完整 `cmd/cage` 另按项目要求启用 CGO 并实测，退出 1，`runtime/cgo` 报告找不到 C 编译器 `clang`。本机未完成完整 macOS 控制器的链接验收。 `Makefile:42`、`scripts/build-app.sh:52`。 |
+| UI 与 Web 资源 | Node 24.13.0，`npm --prefix ui test` **320/320 通过，0 跳过**。库外副本按锁 `npm ci --offline`，因 PATH 缺少 uv，使用本机 Python 执行仓内同一 noVNC 补丁。36 个重建资源与嵌入资源逐项一致，两份清单字节相同，SHA-256 为 `f675298b40b147cd9b18c17212e2d33386a1653221be69d1bce80bb0e5786025`。缓存 Chromium 的归档界面、独立副本结算、取消、普通删除及明确注销冒烟通过，外部页面请求为 0。 |
+| Python 专项 | `device_reset_test.py` 的 21 项中 20 通过，1 项因 Windows 符号链接权限跳过。`desktop-keyring.test.py` 的 10 项中 7 通过，3 项需要真实 Linux procfs、多 UID 或 flock。两套均退出 0。 |
+| 完整检出 Go 全包回归 | `go test -mod=readonly -count=1 . ./cmd/... ./internal/... ./www/support`，另加 `-json` 统计。**49 个包通过，8 个无测试文件，0 失败**。顶层 1,633 项通过、122 项跳过。 |
+| 浅检出 Go 专项与全包回归 | 在浅仓本身编译和运行。指定的 Python 包装用例首轮退出 0。全包首轮退出 1，48 个包通过、8 个无测试文件、1 个包失败。唯一失败的顶层用例是 `TestBootstrapDNSReplacementPreflightsCandidateCoreAndPreservesIsolation`，其中不可达候选分支在 `internal/workbench/dns_settings_test.go:325` 观察到活动门控为关闭。该用例随后单独连续运行三次均通过。在首轮结束后单独重跑同一浅仓全包，退出 0，49 个包通过、8 个无测试文件、0 失败，顶层 1,633 项通过、122 项跳过。复跑后仍只有一个提交对象，浅仓工作树干净。 首次失败的原因未确定，历史对象缺失错误未再出现。 |
+| Windows 原生壳 | .NET SDK 10.0.404。Release、win-x64、`--no-restore`、`EnableWindowsTargeting=true`、`-t:Rebuild` 实测 **0 警告、0 错误**。实际还原图中的 WebView2 1.0.4314.35、ILLink 10.0.15 版本及记录的内容摘要均与锁文件相符。 |
+
+验证使用本机对象和锁版本缓存，设置 `GOTOOLCHAIN=local`、`GOPROXY=off`、`GOSUMDB=off`、`GOVCS=*:off`。Git Bash 优先于 System32，三个临时目录变量均指向 AppData 之外的无空格短路径。创建浅仓只允许本机文件传输，运行浅仓测试时禁用 Git 传输。独立容器结果使用内存引擎和临时宿主文件，卷切换使用临时目录或挂载元数据对照。源码增量中的测试专用环境输入仅出现在测试文件。已清理本轮临时目录与验证进程，工作区仅更新本报告，未创建 Git 提交。
+
+## 外部打包与部署前检查清单
+
+- [ ] Windows 打包副本核验仓库链接，准备 MSYS2 UCRT64、7-Zip、QEMU 源码及依赖、NSIS 和 WebView2 Runtime，完成 QEMU 编译、`build-windows.ps1`、`Assert-WindowsWorkbench`、`package-windows.ps1` 与安装、启动、卸载验收。
+- [ ] 使用具备 Apple SDK 和 Darwin C 工具链的环境完成 macOS/arm64 全控制器链接。真实 Debian 13 Lima 与 rootless 容器分别冷启动，验证实际 UID、挂载拓扑、GNOME 密钥环和持久卷重挂。
+- [ ] 在真实引擎上记录原容器、新建容器与并发占位者的不可变 ID，覆盖创建、启动、回滚和不可逆清理。外部卷演练覆盖同级改名、同路径异代、同路径异卷和被占用目录的删除收尾。
+
+本次源码裁决由 W1–W6 决定，外部打包和真实部署单独验收。以下完整保留 5cd0ce3c 归档的 216,073 字节历史原文。
+
+---
+
 # Claude Cage 最终签字复审 · 40551f00 · 2026-12-02
 
 **[BLOCK] 暂缓源码与锁版本联编放行。** 当前完整 Git 检出的指定构建与回归全部通过。U1、U3、U5、U6 的原始故障场景已闭合。U2 在原挂载父目录被替换时能保住旧钥，U4 在活动名空闲时能安全补偿丢失的回执。仍有 **4 项 BLOCKER、2 项 MAJOR**。两条备份路径可在旧密文仍存在时退役密钥，容器重建回滚可删除并发出现的另一容器，同一提交的深度一检出还有确定的发布测试失败。
