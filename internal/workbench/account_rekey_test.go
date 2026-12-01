@@ -351,8 +351,8 @@ func TestLegacyQuickUnlockCannotActivateOldKey(t *testing.T) {
 	assertHostRotation(t, b, retired)
 }
 
-func emptyKeyringHistory(context.Context, string, string) ([]string, error) {
-	return []string{}, nil
+func emptyKeyringHistory(context.Context, string, string) (keyringInventory, error) {
+	return keyringInventory{Scopes: []string{}, ActiveScopes: []string{}}, nil
 }
 
 func fixtureKeyringReceipt(scope string, data []byte) []byte {

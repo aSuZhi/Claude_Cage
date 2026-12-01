@@ -13,7 +13,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
-	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -22,6 +21,8 @@ import (
 
 	"al.essio.dev/pkg/shellescape"
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"golang.org/x/crypto/cryptobyte"
 )
 
@@ -200,7 +201,7 @@ func (s *Server) transferDesktopKeyring(ctx context.Context, scope, expected str
 	return out, nil
 }
 
-type keyringHistory func(context.Context, string, string) ([]string, error)
+type keyringHistory func(context.Context, string, string) (keyringInventory, error)
 
 func (a *localAccount) desktopKey(ctx context.Context, scope string, transfer keyringTransfer, history keyringHistory) ([]byte, error) {
 	var key []byte
@@ -224,8 +225,21 @@ func (a *localAccount) migrateActiveDesktop(ctx context.Context, scope string, t
 		}
 		epoch = a.epoch
 		if m := a.record.DesktopMigration; m != nil {
-			checkHistory = len(m.Pending) == 0
-			if slices.Contains(m.Pending, scope) {
+			checkHistory = len(m.Pending) == 0 || m.InventoryPending
+			needsMigration := slices.Contains(m.Pending, scope)
+			if m.InventoryPending && !needsMigration && !slices.Contains(m.Settled, scope) {
+				if scope != "default" && !slices.Contains(m.Known, scope) {
+					scopes, err := legacyDesktopScopes(filepath.Dir(a.path))
+					if err != nil {
+						return err
+					}
+					if !slices.Contains(scopes, scope) {
+						return errors.New("Desktop 身份尚未在宿主登记，已保留迁移凭据")
+					}
+				}
+				needsMigration = true
+			}
+			if needsMigration {
 				retired, err = openAccountData(a.key, retiredDomain, m.Retired)
 			}
 		}
@@ -248,7 +262,13 @@ func (a *localAccount) migrateActiveDesktop(ctx context.Context, scope string, t
 		err = migrateDesktopKeyring(ctx, scope, retired, key, transfer)
 	}
 	if err == nil {
-		err = a.settleDesktopScope(ctx, epoch, scope, history)
+		// A history-only probe cannot attest that this particular collection
+		// was converted or durably absent.
+		settled := ""
+		if retired != nil {
+			settled = scope
+		}
+		err = a.settleDesktopScope(ctx, epoch, settled, history)
 	}
 	if err != nil {
 		clear(key)
@@ -343,28 +363,46 @@ func (a *localAccount) settleDesktopScope(ctx, epoch context.Context, scope stri
 		return errors.New("账户已锁定或迁移代际已更新")
 	}
 	m := *a.record.DesktopMigration
-	pending := slices.DeleteFunc(slices.Clone(m.Pending), func(v string) bool { return v == scope })
+	m.Pending = slices.DeleteFunc(slices.Clone(m.Pending), func(v string) bool { return v == scope })
+	if scope != "" {
+		m.Settled = mergeKeyringScopes(m.Settled, scope)
+		m.Known = mergeKeyringScopes(m.Known, scope)
+	}
 	generation := a.batchGenerationLocked()
 	a.mu.Unlock()
-	var catalogErr error
+
 	retire := false
-	if len(pending) == 0 {
+	if len(m.Pending) == 0 || m.InventoryPending {
 		activeClean := m.ActiveCleanGeneration == generation
 		if history != nil {
-			archived, err := history(ctx, generation, "")
+			inventory, err := history(ctx, generation, "")
 			if err != nil {
 				return err
 			}
-			activeClean = len(archived) == 0
-		} else if !activeClean {
+			activeClean = len(inventory.Scopes) == 0
+			if m.InventoryPending && inventory.ActiveScopes != nil {
+				registered, err := legacyDesktopScopes(filepath.Dir(a.path))
+				if err != nil {
+					return err
+				}
+				if m.reconcileActiveScopes(inventory.ActiveScopes, registered) && len(m.Pending) == 0 && activeClean {
+					m.InventoryPending = false
+				}
+			}
+		} else if !activeClean && !m.InventoryPending {
 			return errors.New("未确认历史恢复批次，已保留迁移凭据")
 		}
 		m.ActiveCleanGeneration = ""
-		if activeClean {
-			// This proof concerns the active guest only. Preserve it even
-			// when a damaged host catalog prevents retirement and delivery.
+		if activeClean && !m.InventoryPending && len(m.Pending) == 0 {
 			m.ActiveCleanGeneration = generation
+			var catalogErr error
 			retire, catalogErr = hostArchivesClean(filepath.Dir(a.path), generation)
+			if catalogErr != nil {
+				retire = false
+				diagnostics.Log("warn", "desktop-keyring", "无法核实整机归档，已保留迁移凭据："+catalogErr.Error())
+			} else if !retire && scope != "" {
+				diagnostics.Log("info", "desktop-keyring", "历史环境仍有待核验的密钥环，已保留迁移凭据")
+			}
 		}
 	}
 	a.mu.Lock()
@@ -373,15 +411,44 @@ func (a *localAccount) settleDesktopScope(ctx, epoch context.Context, scope stri
 		return errors.New("账户已锁定，请重新登录")
 	}
 	r := *a.record
-	m.Known = append(slices.Clone(m.Known), m.Pending...)
-	slices.Sort(m.Known)
-	m.Known = slices.Compact(m.Known)
-	m.Pending = pending
 	r.DesktopMigration = &m
 	if retire {
 		r.DesktopMigration = nil
-	} else if a.record.DesktopMigration.ActiveCleanGeneration == m.ActiveCleanGeneration && slices.Equal(a.record.DesktopMigration.Pending, pending) {
-		return catalogErr
+	} else {
+		prev := a.record.DesktopMigration
+		if prev.ActiveCleanGeneration == m.ActiveCleanGeneration && prev.InventoryPending == m.InventoryPending &&
+			slices.Equal(prev.Pending, m.Pending) && slices.Equal(prev.Settled, m.Settled) && slices.Equal(prev.Known, m.Known) {
+			return a.withDiskRecord(func() error { return nil })
+		}
 	}
-	return errors.Join(a.saveRecord(&r), catalogErr)
+	return a.saveRecord(&r)
+}
+
+// Return whether the host has durably settled every guest-reported collection.
+func (m *desktopMigration) reconcileActiveScopes(active, registered []string) bool {
+	allowed := mergeKeyringScopes(registered, m.Known...)
+	settled := mergeKeyringScopes(m.Settled)
+	var discovered []string
+	allSettled := true
+	for _, scope := range active {
+		_, known := slices.BinarySearch(allowed, scope)
+		_, done := slices.BinarySearch(settled, scope)
+		if !known && scope != "default" {
+			// Preserve the envelope for later re-registration. An unknown
+			// guest identity never becomes a host-authorized one here.
+			allSettled = false
+		} else if !done {
+			allSettled = false
+			discovered = append(discovered, scope)
+		}
+	}
+	m.Pending = mergeKeyringScopes(m.Pending, discovered...)
+	m.Known = mergeKeyringScopes(m.Known, discovered...)
+	return allSettled
+}
+
+func mergeKeyringScopes(scopes []string, add ...string) []string {
+	merged := append(slices.Clone(scopes), add...)
+	slices.Sort(merged)
+	return slices.Compact(merged)
 }

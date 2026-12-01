@@ -70,6 +70,11 @@ for (const runtimeKind of ["vz", "qemu", "container"]) {
       previous_username: "alex42",
       bytes: 2.35 * 1024 * 1024 * 1024,
     },
+    {
+      id: "eeeeeeeeeeeeeeee",
+      state: "incomplete",
+      diagnostic_error: "归档载荷缺失",
+    },
   ];
   let batches = [
     {
@@ -201,7 +206,8 @@ for (const runtimeKind of ["vz", "qemu", "container"]) {
 
   const { page, browser, errors } = fixture;
   try {
-    await page.getByRole("button", { name: "设置", exact: true }).click();
+    await page.getByRole("button", { name: /^账户菜单，/ }).click();
+    await page.getByRole("menuitem", { name: "设置", exact: true }).click();
     await page
       .getByRole("navigation", { name: "设置分组" })
       .getByRole("button", { name: "环境与恢复", exact: true })
@@ -280,7 +286,11 @@ for (const runtimeKind of ["vz", "qemu", "container"]) {
     assert.equal(rebuildExec.input.custom_profile.hostname, "B860MSL-K7R2M9");
 
     // 5. Test archive deletion & batch restore
-    await panel.getByRole("button", { name: "删除归档", exact: true }).click();
+    const incomplete = panel.locator(".setting-summary-row").filter({ hasText: "归档载荷缺失" });
+    await incomplete.waitFor();
+    assert.equal(await incomplete.getByRole("button", { name: "回滚到此旧机" }).isDisabled(), true);
+    assert.equal(await incomplete.getByRole("button", { name: "删除归档" }).isDisabled(), true);
+    await panel.locator(".setting-summary-row").filter({ hasText: "LAT5450-K9M2Q4" }).getByRole("button", { name: "删除归档" }).click();
     dialog = page.getByRole("dialog", { name: "永久删除这份旧环境归档？", exact: true });
     await dialog.getByRole("button", { name: "确认永久删除", exact: true }).click();
     await panel.getByText("已删除旧归档并释放空间。").waitFor();

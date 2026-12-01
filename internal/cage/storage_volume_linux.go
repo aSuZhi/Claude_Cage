@@ -2,9 +2,22 @@ package cage
 
 import (
 	"errors"
+	"fmt"
+	"os"
 
 	"golang.org/x/sys/unix"
 )
+
+func backupMountID(f *os.File) (string, error) {
+	var st unix.Statx_t
+	if err := unix.Statx(int(f.Fd()), "", unix.AT_EMPTY_PATH, unix.STATX_MNT_ID, &st); err != nil {
+		return "", err
+	}
+	if st.Mask&unix.STATX_MNT_ID == 0 {
+		return "", errors.New("无法核验存储备份的挂载身份")
+	}
+	return fmt.Sprint(st.Mnt_id), nil
+}
 
 func localStorageVolume(path string) error {
 	var info unix.Statfs_t

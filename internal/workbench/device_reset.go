@@ -82,6 +82,8 @@ type deviceResetBatch struct {
 }
 
 type deviceResetArchive struct {
+	DiagnosticError    string                `json:"diagnostic_error,omitempty"`
+	InventoryVersion   int                   `json:"inventory_version,omitempty"`
 	KeyGeneration      string                `json:"key_generation,omitempty"`
 	CleanKeyrings      bool                  `json:"clean_keyrings,omitempty"`
 	LegacyScopes       []string              `json:"legacy_scopes,omitempty"`
@@ -426,14 +428,18 @@ func (s *Server) listDeviceResetArchives() []deviceResetArchive {
 		}
 		for _, entry := range entries {
 			m, err := readHostArchive(root, entry.Name())
-			if err == nil && m.State == "ready" {
-				archives = append(archives, m)
+			if err != nil || m.State != "ready" {
+				m = deviceResetArchive{ID: entry.Name(), State: "incomplete", DiagnosticError: "环境归档未完成，已保留目录，请手动核查"}
+				if err != nil {
+					m.DiagnosticError += "：" + err.Error()
+				}
 			}
+			archives = append(archives, m)
 		}
 		return nil
 	})
 	if err != nil {
-		return []deviceResetArchive{}
+		return []deviceResetArchive{{State: "incomplete", DiagnosticError: "无法核验归档目录，请手动核查：" + err.Error()}}
 	}
 	sort.Slice(archives, func(i, j int) bool {
 		return archives[i].CreatedAt > archives[j].CreatedAt
@@ -865,7 +871,10 @@ func (s *Server) rebuildWithHistory(customOpts guestprofile.Options, irreversibl
 	if err != nil {
 		return err
 	}
-	runtimeKind, oldIdentity, _ := s.detectRuntimeAndIdentity(ctx)
+	runtimeKind, oldIdentity, err := s.detectRuntimeAndIdentity(ctx)
+	if err != nil {
+		return err
+	}
 	beforeSummary := buildDeviceSummary(oldProfile, oldIdentity, runtimeKind, "", "")
 
 	nextProfile, err := guestprofile.New(customOpts)
@@ -902,20 +911,11 @@ func (s *Server) rebuildWithHistory(customOpts guestprofile.Options, irreversibl
 		diagnostics.Log("info", "storage", "detached broken storage configuration for explicit rebuild")
 	}
 
-	archivesRoot := s.deviceResetArchivesRoot()
-	if err := withHostArchiveRoot(s.profile, func(*os.Root) error { return nil }); err != nil {
+	if err := s.cleanArchiveInitializations(ctx, ""); err != nil {
 		return err
 	}
-	if err := host.EnsurePrivateDir(archivesRoot); err != nil {
-		return err
-	}
-	archiveDir := filepath.Join(archivesRoot, archiveID)
-	if err := os.Mkdir(archiveDir, 0700); err != nil {
-		return err
-	}
-
 	manifest := deviceResetArchive{
-		KeyGeneration: stamp.KeyGeneration, CleanKeyrings: stamp.CleanKeyrings, LegacyScopes: stamp.LegacyScopes,
+		InventoryVersion: stamp.InventoryVersion, KeyGeneration: stamp.KeyGeneration, CleanKeyrings: stamp.CleanKeyrings, LegacyScopes: stamp.LegacyScopes,
 		ID:               archiveID,
 		State:            "staging",
 		CreatedAt:        time.Now().Unix(),
@@ -925,22 +925,13 @@ func (s *Server) rebuildWithHistory(customOpts guestprofile.Options, irreversibl
 		PreviousProfile:  oldProfile,
 	}
 
-	if err := saveArchiveManifest(archiveDir, manifest); err != nil {
-		return err
-	}
-	if err := durable.SyncDir(filepath.Dir(archivesRoot)); err != nil {
-		return err
-	}
-	if err := durable.SyncDir(archivesRoot); err != nil {
-		return err
-	}
 	if runtimeKind == "container" {
-		return s.executeContainerRebuild(ctx, nextProfile, beforeSummary, archiveDir, manifest, irreversible)
+		return s.executeContainerRebuild(ctx, nextProfile, beforeSummary, manifest, irreversible)
 	}
-	return s.executeLimaRebuild(ctx, nextProfile, beforeSummary, archiveDir, manifest, irreversible)
+	return s.executeLimaRebuild(ctx, nextProfile, beforeSummary, manifest, irreversible)
 }
 
-func (s *Server) executeLimaRebuild(ctx context.Context, nextProfile *guestprofile.Profile, beforeSummary deviceResetSummary, archiveDir string, manifest deviceResetArchive, irreversible bool) error {
+func (s *Server) executeLimaRebuild(ctx context.Context, nextProfile *guestprofile.Profile, beforeSummary deviceResetSummary, manifest deviceResetArchive, irreversible bool) error {
 	limaHome := s.deviceResetLimaHome()
 	instName := cage.InstanceName(s.profile, s.environmentDir())
 	manifest.InstanceName = instName
@@ -952,6 +943,16 @@ func (s *Server) executeLimaRebuild(ctx context.Context, nextProfile *guestprofi
 	baseBuiltSrc := filepath.Join(stateDir, ".agent-vm-base-built-by")
 	profileSrc := filepath.Join(s.profile, guestprofile.Filename)
 
+	// Record presence only after every source has been successfully checked.
+	// A failed stat must never make rollback treat an original as disposable.
+	present, err := checkArchiveSources([]string{instSrc, baseSrc}, []string{baseVerSrc, baseBuiltSrc, profileSrc})
+	if err != nil {
+		return err
+	}
+	archiveDir, err := s.publishArchiveIntent(manifest)
+	if err != nil {
+		return err
+	}
 	instDst := filepath.Join(archiveDir, "lima-instance")
 	baseDst := filepath.Join(archiveDir, "lima-base")
 	baseVerDst := filepath.Join(archiveDir, "base-version")
@@ -961,11 +962,6 @@ func (s *Server) executeLimaRebuild(ctx context.Context, nextProfile *guestprofi
 	// existed records what was really present before any change. Rollback only
 	// deletes a source path it replaced or that did not exist before; a path
 	// whose archive move failed is still the user's original and must stay.
-	exists := func(path string) bool {
-		_, err := os.Lstat(path)
-		return err == nil
-	}
-	hadInst, hadBase, hadVer, hadBuilt, hadProf := exists(instSrc), exists(baseSrc), exists(baseVerSrc), exists(baseBuiltSrc), exists(profileSrc)
 	restoreOne := func(moved bool, dst, src string) bool {
 		if !moved {
 			return true
@@ -980,12 +976,12 @@ func (s *Server) executeLimaRebuild(ctx context.Context, nextProfile *guestprofi
 				_ = remove(path)
 			}
 		}
-		removeNew(hadInst, manifest.HasInstance, instSrc, host.RemoveAllWritable)
-		removeNew(hadBase, manifest.HasBaseTemplate, baseSrc, host.RemoveAllWritable)
+		removeNew(present[instSrc], manifest.HasInstance, instSrc, host.RemoveAllWritable)
+		removeNew(present[baseSrc], manifest.HasBaseTemplate, baseSrc, host.RemoveAllWritable)
 		_ = host.RemoveAllWritable(filepath.Join(limaHome, "base-building"))
-		removeNew(hadVer, manifest.HasBaseVersion, baseVerSrc, os.Remove)
-		removeNew(hadBuilt, manifest.HasBaseBuiltBy, baseBuiltSrc, os.Remove)
-		removeNew(hadProf, manifest.HasGuestProfile, profileSrc, os.Remove)
+		removeNew(present[baseVerSrc], manifest.HasBaseVersion, baseVerSrc, os.Remove)
+		removeNew(present[baseBuiltSrc], manifest.HasBaseBuiltBy, baseBuiltSrc, os.Remove)
+		removeNew(present[profileSrc], manifest.HasGuestProfile, profileSrc, os.Remove)
 		ok := restoreOne(manifest.HasInstance, instDst, instSrc)
 		ok = restoreOne(manifest.HasBaseTemplate, baseDst, baseSrc) && ok
 		ok = restoreOne(manifest.HasBaseVersion, baseVerDst, baseVerSrc) && ok
@@ -999,7 +995,6 @@ func (s *Server) executeLimaRebuild(ctx context.Context, nextProfile *guestprofi
 		}
 	}
 
-	var err error
 	if manifest.HasInstance, err = moveIfExists(instSrc, instDst); err != nil {
 		rollback()
 		return fmt.Errorf("归档旧工作实例失败：%w", err)
@@ -1081,17 +1076,37 @@ func (s *Server) executeLimaRebuild(ctx context.Context, nextProfile *guestprofi
 	return nil
 }
 
-func (s *Server) executeContainerRebuild(ctx context.Context, nextProfile *guestprofile.Profile, beforeSummary deviceResetSummary, archiveDir string, manifest deviceResetArchive, irreversible bool) error {
+func (s *Server) executeContainerRebuild(ctx context.Context, nextProfile *guestprofile.Profile, beforeSummary deviceResetSummary, manifest deviceResetArchive, irreversible bool) error {
 	env, err := containerenv.Load(s.profile)
 	if err != nil {
-		_ = os.RemoveAll(archiveDir)
 		return err
 	}
+	current, err := env.State(ctx)
+	if err != nil {
+		return err
+	}
+	if !current.Exists || current.Running || current.ContainerID == "" {
+		return errors.New("没有可归档的已停止容器")
+	}
+	if err = checkVacantArchive(ctx, env, manifest.ID); err != nil {
+		return err
+	}
+	nextIdentity, err := guestidentity.New()
+	if err != nil {
+		return err
+	}
+	nextIdentity.Hostname = nextProfile.Hostname
 	profileSrc := filepath.Join(s.profile, guestprofile.Filename)
+	present, err := checkArchiveSources(nil, []string{profileSrc})
+	if err != nil {
+		return err
+	}
+	archiveDir, err := s.publishArchiveIntent(manifest)
+	if err != nil {
+		return err
+	}
 	profileDst := filepath.Join(archiveDir, "guest-profile.json")
 	archivedContainer := false
-	_, statErr := os.Lstat(profileSrc)
-	hadProfile := statErr == nil
 
 	rollback := func() {
 		s.setMessage("新容器重建未完成，正在自动回滚原容器…")
@@ -1102,7 +1117,7 @@ func (s *Server) executeContainerRebuild(ctx context.Context, nextProfile *guest
 		}
 		if manifest.HasGuestProfile {
 			ok = movePath(profileDst, profileSrc) == nil && ok
-		} else if !hadProfile {
+		} else if !present[profileSrc] {
 			_ = os.Remove(profileSrc)
 		}
 		if ok {
@@ -1117,7 +1132,7 @@ func (s *Server) executeContainerRebuild(ctx context.Context, nextProfile *guest
 		rollback()
 		return err
 	}
-	if _, err := env.ArchiveCurrent(ctx, manifest.ID); err != nil {
+	if _, err := env.ArchiveCurrentIf(ctx, manifest.ID, current.ContainerID); err != nil {
 		rollback()
 		return err
 	}
@@ -1128,12 +1143,6 @@ func (s *Server) executeContainerRebuild(ctx context.Context, nextProfile *guest
 		return err
 	}
 
-	nextIdentity, err := guestidentity.New()
-	if err != nil {
-		rollback()
-		return err
-	}
-	nextIdentity.Hostname = nextProfile.Hostname
 	s.setMessage("正在基于固定基础镜像创建全新容器环境…")
 	if err := env.PrepareFresh(ctx, nextProfile, nextIdentity, nil); err != nil {
 		rollback()
@@ -1241,6 +1250,9 @@ func (s *Server) deviceResetRestoreHandler(w http.ResponseWriter, r *http.Reques
 func (s *Server) restoreDeviceArchive(archiveID string) error {
 	ctx := s.operationContext()
 	return s.withArchiveHistory(func() error {
+		if err := s.cleanArchiveInitializations(ctx, ""); err != nil {
+			return err
+		}
 		if _, err := s.archiveKeyringState(ctx, true); err != nil {
 			return err
 		}
@@ -1267,9 +1279,6 @@ func (s *Server) restoreDeviceArchive(archiveID string) error {
 		if manifest.State != "ready" {
 			return errors.New("归档状态已变化")
 		}
-		if err = s.armArchiveKeyrings(manifest); err != nil {
-			return err
-		}
 		if err := s.swapDeviceArchive(ctx, manifest, stamp); err != nil {
 			return err
 		}
@@ -1294,81 +1303,7 @@ func (s *Server) swapDeviceArchive(ctx context.Context, manifest, stamp deviceRe
 		if err != nil {
 			return err
 		}
-		if err := os.Mkdir(swapDir, 0700); err != nil {
-			return err
-		}
-		swap := deviceResetArchive{KeyGeneration: stamp.KeyGeneration, CleanKeyrings: stamp.CleanKeyrings, LegacyScopes: stamp.LegacyScopes, ID: swapID, State: "staging", CreatedAt: time.Now().Unix(), RuntimeKind: "container", ContainerArchiveID: swapID}
-		current, err := env.State(ctx)
-		if err != nil {
-			return err
-		}
-		cur, err := env.CurrentIdentity(ctx)
-		if err != nil {
-			return err
-		}
-		if err = saveArchiveManifest(swapDir, swap); err != nil {
-			return err
-		}
-		if err = durable.SyncDir(s.deviceResetArchivesRoot()); err != nil {
-			return err
-		}
-		if cur != nil {
-			swap.PreviousHostname = cur.Hostname
-		}
-		profileSrc := filepath.Join(s.profile, guestprofile.Filename)
-		var movedProfile bool
-		if movedProfile, err = moveIfExists(profileSrc, filepath.Join(swapDir, "guest-profile.json")); err != nil {
-			_ = os.Remove(filepath.Join(swapDir, "manifest.json"))
-			_ = os.Remove(swapDir)
-			return err
-		}
-		swap.HasGuestProfile = movedProfile
-		undoSwap := func(archivedCurrent bool) {
-			if archivedCurrent {
-				if env.RestoreArchive(ctx, swapID) != nil {
-					return
-				}
-			}
-			if movedProfile && movePath(filepath.Join(swapDir, "guest-profile.json"), profileSrc) != nil {
-				return
-			}
-			_ = os.Remove(filepath.Join(swapDir, "manifest.json"))
-			_ = os.Remove(swapDir)
-		}
-		archivedCurrent := false
-		if current.Exists {
-			if _, err := env.ArchiveCurrent(ctx, swapID); err != nil {
-				undoSwap(false)
-				return err
-			}
-			archivedCurrent = true
-		}
-		if err := env.RestoreArchive(ctx, manifest.ContainerArchiveID); err != nil {
-			undoSwap(archivedCurrent)
-			return err
-		}
-		if manifest.HasGuestProfile {
-			if err := movePath(filepath.Join(archiveDir, "guest-profile.json"), profileSrc); err != nil {
-				if _, revert := env.ArchiveCurrent(ctx, manifest.ID); revert == nil {
-					undoSwap(archivedCurrent)
-				}
-				return err
-			}
-		}
-		if archivedCurrent {
-			swap.State = "ready"
-			if err := saveArchiveManifest(swapDir, swap); err != nil {
-				return err
-			}
-		} else {
-			if err := os.RemoveAll(swapDir); err != nil {
-				return err
-			}
-		}
-		if err := os.RemoveAll(archiveDir); err != nil {
-			return err
-		}
-		return durable.SyncDir(s.deviceResetArchivesRoot())
+		return s.swapContainerArchive(ctx, env, manifest, stamp, swapID)
 	}
 
 	limaHome := s.deviceResetLimaHome()
@@ -1384,17 +1319,19 @@ func (s *Server) swapDeviceArchive(ctx context.Context, manifest, stamp deviceRe
 			return errors.New("待恢复实例名已被占用，已保留两个环境")
 		}
 	}
-	if err := os.Mkdir(swapDir, 0700); err != nil {
-		return err
-	}
 	instSrc := filepath.Join(limaHome, currentName)
 	baseSrc := filepath.Join(limaHome, vmname.Template)
 	baseVerSrc := filepath.Join(stateDir, ".agent-vm-base-version")
 	baseBuiltSrc := filepath.Join(stateDir, ".agent-vm-base-built-by")
 	profileSrc := filepath.Join(s.profile, guestprofile.Filename)
 
-	swap := deviceResetArchive{KeyGeneration: stamp.KeyGeneration, CleanKeyrings: stamp.CleanKeyrings, LegacyScopes: stamp.LegacyScopes, ID: swapID, State: "staging", CreatedAt: time.Now().Unix(), RuntimeKind: manifest.RuntimeKind, InstanceName: currentName}
-	if cur, _ := guestprofile.Load(s.profile); cur != nil {
+	if _, err := checkArchiveSources([]string{instSrc, baseSrc}, []string{baseVerSrc, baseBuiltSrc, profileSrc}); err != nil {
+		return err
+	}
+	swap := deviceResetArchive{InventoryVersion: stamp.InventoryVersion, KeyGeneration: stamp.KeyGeneration, CleanKeyrings: stamp.CleanKeyrings, LegacyScopes: stamp.LegacyScopes, ID: swapID, State: "staging", CreatedAt: time.Now().Unix(), RuntimeKind: manifest.RuntimeKind, InstanceName: currentName}
+	if cur, err := guestprofile.Load(s.profile); err != nil {
+		return err
+	} else if cur != nil {
 		swap.PreviousProfile = cur
 		swap.PreviousHostname = cur.Hostname
 		swap.PreviousUsername = cur.Username
@@ -1419,10 +1356,10 @@ func (s *Server) swapDeviceArchive(ctx context.Context, manifest, stamp deviceRe
 	}
 	// Persist the intent first so an interrupted swap leaves a self-describing
 	// staging directory instead of unexplained files.
-	if err := saveArchiveManifest(swapDir, swap); err != nil {
+	if err := s.armArchiveKeyrings(manifest); err != nil {
 		return err
 	}
-	if err := durable.SyncDir(s.deviceResetArchivesRoot()); err != nil {
+	if _, err := s.publishArchiveIntent(swap); err != nil {
 		return err
 	}
 
@@ -1552,11 +1489,20 @@ func (s *Server) deleteDeviceArchive(ctx context.Context, id string) error {
 		if err != nil {
 			return err
 		}
+		if !deviceResetIDPattern.MatchString(id) {
+			return errors.New("归档标识无效")
+		}
+		if err := s.cleanArchiveInitializations(ctx, id); err != nil {
+			return err
+		}
 		manifest, err := s.hostArchive(id)
 		if err != nil && !errors.Is(err, errHostArchiveAbsent) {
 			return err
 		}
 		if err == nil {
+			if manifest.State != "ready" {
+				return errors.New("归档未完成，请手动核查保留目录")
+			}
 			if manifest.RuntimeKind == "container" {
 				env, err := containerenv.Load(s.profile)
 				if err != nil {

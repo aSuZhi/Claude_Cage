@@ -42,10 +42,12 @@ elif args[:2] == ["container","inspect"]:
     print(json.dumps(entries))
 elif args[:1] == ["rename"]:
     assert args[2] not in state
-    state[args[2]] = state.pop(args[1])
+    origin = next(k for k,v in state.items() if args[1] in (k,v))
+    state[args[2]] = state.pop(origin)
     names.write_text(json.dumps(state))
 elif args[:2] == ["rm","--"]:
-    state.pop(args[2])
+    origin = next(k for k,v in state.items() if args[2] in (k,v))
+    state.pop(origin)
     names.write_text(json.dumps(state))
 elif args[:1] == ["info"] and "Rootless" in args[-1]:
     profile = Path((here/"profile").read_text())

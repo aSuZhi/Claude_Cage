@@ -114,6 +114,28 @@ func TestRemovedPluginReinstallsWithOriginalCollection(t *testing.T) {
 	assertRecoveredItem(t, path, key, old)
 }
 
+func fixtureGuestResetRPC(t *testing.T, root string) func(context.Context, map[string]any) ([]byte, error) {
+	t.Helper()
+	py := testutil.Python3(t)
+	return func(ctx context.Context, req map[string]any) ([]byte, error) {
+		const driver = `import json, sys
+from pathlib import Path
+from device_reset_test import MOD, fixture_anchor
+root=Path(sys.argv[1])
+MOD.anchored=fixture_anchor(root)
+r=MOD.DeviceResetter(root/"home/work",root/"home/browser",etc_dir=root/"etc",dbus_dir=root/"var/lib/dbus",live_system=False)
+print(json.dumps(MOD.dispatch(r,json.load(sys.stdin))))`
+		data, _ := json.Marshal(req)
+		cmd := exec.CommandContext(ctx, py, "-B", "-c", driver, root)
+		cmd.Stdin = bytes.NewReader(data)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("guest %s: %v %s", req["action"], err, out)
+		}
+		return out, nil
+	}
+}
+
 func TestRecoverableBatchOutlivesActiveKeyringMigration(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
@@ -138,24 +160,7 @@ func TestRecoverableBatchOutlivesActiveKeyringMigration(t *testing.T) {
 				}
 			}
 			path := filepath.Join(root, directory, "login.keyring")
-			py := testutil.Python3(t)
-			s.deviceReset.runGuestReset = func(ctx context.Context, req map[string]any) ([]byte, error) {
-				const driver = `import json, sys
-from pathlib import Path
-from device_reset_test import MOD, fixture_anchor
-root=Path(sys.argv[1])
-MOD.anchored=fixture_anchor(root)
-r=MOD.DeviceResetter(root/"home/work",root/"home/browser",etc_dir=root/"etc",dbus_dir=root/"var/lib/dbus",live_system=False)
-print(json.dumps(MOD.dispatch(r,json.load(sys.stdin))))`
-				data, _ := json.Marshal(req)
-				cmd := exec.CommandContext(ctx, py, "-B", "-c", driver, root)
-				cmd.Stdin = bytes.NewReader(data)
-				out, err := cmd.CombinedOutput()
-				if err != nil {
-					t.Fatalf("guest %s: %v %s", req["action"], err, out)
-				}
-				return out, nil
-			}
+			s.deviceReset.runGuestReset = fixtureGuestResetRPC(t, root)
 			reset := func() string {
 				raw, err := s.runGuestDeviceReset(t.Context(), map[string]any{"action": "reset", "items": []string{"claude_desktop"}})
 				var reply guestResetActionResponse
@@ -396,7 +401,7 @@ func TestHostArchiveInventoryFailsClosed(t *testing.T) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	m := deviceResetArchive{ID: id, RuntimeKind: "container", ContainerArchiveID: id, State: "ready", CleanKeyrings: true, KeyGeneration: generation}
+	m := deviceResetArchive{ID: id, RuntimeKind: "container", ContainerArchiveID: id, State: "ready", InventoryVersion: 1, CleanKeyrings: true, KeyGeneration: generation}
 	check := func(want bool) {
 		t.Helper()
 		clean, err := hostArchivesClean(profile, generation)
@@ -404,7 +409,7 @@ func TestHostArchiveInventoryFailsClosed(t *testing.T) {
 			t.Fatal("inventory", clean, err)
 		}
 	}
-	for _, change := range []func(*deviceResetArchive){func(m *deviceResetArchive) { m.State = "staging" }, func(m *deviceResetArchive) { m.CleanKeyrings = false }, func(m *deviceResetArchive) { m.KeyGeneration = strings.Repeat("b", 64) }, func(m *deviceResetArchive) { m.ID = "bad" }, func(m *deviceResetArchive) { m.LegacyScopes = []string{"app:bad"} }} {
+	for _, change := range []func(*deviceResetArchive){func(m *deviceResetArchive) { m.State = "staging" }, func(m *deviceResetArchive) { m.InventoryVersion = 0 }, func(m *deviceResetArchive) { m.InventoryVersion = 2 }, func(m *deviceResetArchive) { m.CleanKeyrings = false }, func(m *deviceResetArchive) { m.KeyGeneration = strings.Repeat("b", 64) }, func(m *deviceResetArchive) { m.ID = "bad" }, func(m *deviceResetArchive) { m.LegacyScopes = []string{"app:bad"} }} {
 		c := m
 		change(&c)
 		if err := saveArchiveManifest(dir, c); err != nil {
@@ -516,8 +521,8 @@ func TestLinkedArchiveCatalogCannotRetireKeys(t *testing.T) {
 	defer os.Remove(alias)
 	before := a.record.DesktopMigration.Retired
 	var writes int
-	if _, err := a.desktopKey(t.Context(), "default", fixtureCollection(filepath.Join(other, "absent"), &writes), emptyKeyringHistory); err == nil {
-		t.Fatal("accepted a linked archive catalog")
+	if key, err := a.desktopKey(t.Context(), "default", fixtureCollection(filepath.Join(other, "absent"), &writes), emptyKeyringHistory); err != nil || len(key) == 0 {
+		t.Fatal("catalog diagnostic blocked a verified active collection", err)
 	}
 	reopened, err := loadLocalAccount(profile)
 	if err != nil {

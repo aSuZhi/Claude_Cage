@@ -188,6 +188,8 @@ type accountRekeyFile struct {
 
 type desktopMigration struct {
 	ActiveCleanGeneration string        `json:"active_clean_generation,omitempty"`
+	InventoryPending      bool          `json:"inventory_pending,omitempty"`
+	Settled               []string      `json:"settled,omitempty"`
 	InventoryVersion      int           `json:"inventory_version,omitempty"`
 	Retired               vaultEnvelope `json:"retired"`
 	Pending               []string      `json:"pending"`
@@ -206,7 +208,7 @@ func validateAccountMigration(r *accountRecord) error {
 		seen[file.Name] = true
 	}
 	if m := r.DesktopMigration; m != nil {
-		if m.ActiveCleanGeneration != "" && (!validClaudeSubject(m.ActiveCleanGeneration) || len(m.Pending) != 0) {
+		if m.ActiveCleanGeneration != "" && (!validClaudeSubject(m.ActiveCleanGeneration) || len(m.Pending) != 0 || m.InventoryPending) {
 			return errors.New("Desktop 活动代际记录无效")
 		}
 		if m.InventoryVersion < 0 || m.InventoryVersion > 1 || m.Retired.Version != 1 || len(m.Retired.Nonce) != 12 || len(m.Retired.Data) != base64.RawStdEncoding.EncodedLen(32)+16 {
@@ -216,6 +218,12 @@ func validateAccountMigration(r *accountRecord) error {
 			if !validKeyringScope(scope) {
 				return errors.New("Desktop 历史作用域无效")
 			}
+		}
+		for _, scope := range m.Settled {
+			if !validKeyringScope(scope) || seen[scope] {
+				return errors.New("Desktop 已核验作用域无效")
+			}
+			seen[scope] = true
 		}
 		for _, scope := range m.Pending {
 			if !validKeyringScope(scope) || seen[scope] {

@@ -6,9 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"github.com/Lee-xeo/Claude-Cage/internal/cage"
-	"github.com/Lee-xeo/Claude-Cage/internal/durable"
-	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
 	"io"
 	"io/fs"
 	"os"
@@ -16,7 +13,10 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/durable"
 	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
 )
 
 func (a *localAccount) batchGenerationLocked() string {
@@ -27,25 +27,35 @@ func (a *localAccount) batchGenerationLocked() string {
 
 // The guest can veto retirement by reporting a legacy copy. An entry in its
 // inventory never authorizes migration of a scope the host has not approved.
-func (s *Server) keyringHistory(ctx context.Context, generation, batch string) ([]string, error) {
+type keyringInventory struct {
+	Scopes       []string `json:"scopes"`
+	ActiveScopes []string `json:"active_scopes"`
+}
+
+func (s *Server) keyringHistory(ctx context.Context, generation, batch string) (keyringInventory, error) {
 	raw, err := s.guestResetRPC(ctx, map[string]any{"action": "keyring_history", "generation": generation, "batch": batch})
 	if err != nil {
-		return nil, err
+		return keyringInventory{}, err
 	}
 	var receipt struct {
 		Version           int
 		Generation, Batch string
-		Scopes            []string
+		keyringInventory
 	}
-	if len(raw) > accountRecordLimit || json.Unmarshal(raw, &receipt) != nil || receipt.Version != 1 || receipt.Generation != generation || receipt.Batch != batch || receipt.Scopes == nil {
-		return nil, errors.New("缺少可恢复批次密钥代际的持久化回执")
+	if len(raw) > accountRecordLimit || !decodeArchiveReceipt(raw, &receipt) || receipt.Version != 1 || receipt.Generation != generation || receipt.Batch != batch || receipt.Scopes == nil {
+		return keyringInventory{}, errors.New("缺少可恢复批次密钥代际的持久化回执")
 	}
 	for _, scope := range receipt.Scopes {
 		if !validKeyringScope(scope) || strings.HasPrefix(scope, "app:") {
-			return nil, errors.New("设备重置批次报告了无效的密钥环作用域")
+			return keyringInventory{}, errors.New("设备重置批次报告了无效的密钥环作用域")
 		}
 	}
-	return receipt.Scopes, nil
+	for _, scope := range receipt.ActiveScopes {
+		if !validKeyringScope(scope) {
+			return keyringInventory{}, errors.New("活动 Desktop 盘点含无效的密钥环作用域")
+		}
+	}
+	return receipt.keyringInventory, nil
 }
 
 func (s *Server) runGuestDeviceReset(ctx context.Context, request map[string]any) ([]byte, error) {
@@ -67,7 +77,7 @@ func (s *Server) runGuestDeviceReset(ctx context.Context, request map[string]any
 			known = append(known, migration.Known...)
 			clean := make([]string, 0)
 			for _, scope := range known {
-				if !strings.HasPrefix(scope, "app:") && !slices.Contains(migration.Pending, scope) {
+				if !strings.HasPrefix(scope, "app:") && !slices.Contains(migration.Pending, scope) && (!migration.InventoryPending || slices.Contains(migration.Settled, scope)) {
 					clean = append(clean, scope)
 				}
 			}
@@ -92,10 +102,11 @@ func (s *Server) runGuestDeviceReset(ctx context.Context, request map[string]any
 		}
 		if request["action"] == "restore" && migration != nil {
 			batch, _ := request["batch"].(string)
-			scopes, err := s.keyringHistory(ctx, generation, batch)
+			inventory, err := s.keyringHistory(ctx, generation, batch)
 			if err != nil {
 				return err
 			}
+			scopes := inventory.Scopes
 			if err = a.armRestoredScopes(epoch, scopes); err != nil {
 				return err
 			}
@@ -143,8 +154,9 @@ func (a *localAccount) armRestoredScopes(epoch context.Context, scopes []string)
 	m.Pending = slices.Compact(pending)
 	if len(scopes) != 0 {
 		m.ActiveCleanGeneration = ""
+		m.Settled = slices.DeleteFunc(slices.Clone(m.Settled), func(scope string) bool { return slices.Contains(scopes, scope) })
 	}
-	if m.ActiveCleanGeneration == a.record.DesktopMigration.ActiveCleanGeneration && slices.Equal(m.Pending, a.record.DesktopMigration.Pending) {
+	if slices.Equal(m.Settled, a.record.DesktopMigration.Settled) && m.ActiveCleanGeneration == a.record.DesktopMigration.ActiveCleanGeneration && slices.Equal(m.Pending, a.record.DesktopMigration.Pending) {
 		return a.withDiskRecord(func() error { return nil })
 	}
 	r := *a.record
@@ -200,11 +212,14 @@ func (s *Server) archiveKeyringState(ctx context.Context, probe bool) (deviceRes
 	}
 	a := s.account
 	clean := generation != "" && migration == nil
-	if migration != nil && len(migration.Pending) == 0 {
+	if migration == nil || !migration.InventoryPending {
+		stamp.InventoryVersion = 1
+	}
+	if migration != nil && !migration.InventoryPending && len(migration.Pending) == 0 {
 		clean = migration.ActiveCleanGeneration == generation
 		if probe && !clean && s.archiveGuestReady() {
 			batches, err := s.keyringHistory(ctx, generation, "")
-			clean = err == nil && len(batches) == 0
+			clean = err == nil && len(batches.Scopes) == 0
 			if ctx.Err() != nil {
 				return stamp, ctx.Err()
 			}
@@ -241,7 +256,7 @@ func (s *Server) archiveKeyringState(ctx context.Context, probe bool) (deviceRes
 }
 
 func (m deviceResetArchive) cleanFor(generation string) bool {
-	return generation != "" && m.State == "ready" && m.CleanKeyrings && m.KeyGeneration == generation
+	return m.InventoryVersion == 1 && generation != "" && m.State == "ready" && m.CleanKeyrings && m.KeyGeneration == generation
 }
 
 func (s *Server) armArchiveKeyrings(manifest deviceResetArchive) error {
@@ -273,6 +288,8 @@ func (s *Server) armArchiveKeyrings(manifest deviceResetArchive) error {
 		slices.Sort(pending)
 		m.Pending = slices.Compact(pending)
 		m.Known = slices.Clone(m.Pending)
+		m.Settled = nil
+		m.InventoryPending = m.InventoryPending || manifest.InventoryVersion == 0
 		m.ActiveCleanGeneration = ""
 		r := *a.record
 		r.DesktopMigration = &m
@@ -329,7 +346,24 @@ func withHostArchiveRoot(profile string, fn func(*os.Root) error) error {
 		return err
 	}
 	defer parent.Close()
-	const name = "device-reset-archives"
+	if err = withArchiveDirectory(parent, "device-reset-archives", fn); err != nil {
+		return err
+	}
+	current, err := os.Stat(state)
+	if err != nil {
+		return err
+	}
+	pinned, err := parent.Stat(".")
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(current, pinned) {
+		return errors.New("环境存储已变化，请重试")
+	}
+	return nil
+}
+
+func withArchiveDirectory(parent *os.Root, name string, fn func(*os.Root) error) error {
 	before, err := parent.Lstat(name)
 	var root *os.Root
 	if err == nil {
@@ -355,28 +389,17 @@ func withHostArchiveRoot(profile string, fn func(*os.Root) error) error {
 		return err
 	}
 	if root != nil {
-		if err = durable.SyncDir(filepath.Join(state, name)); err != nil {
+		if err = durable.SyncDir(root.Name()); err != nil {
 			return err
 		}
 	}
-	if err = durable.SyncDir(state); err != nil {
+	if err = durable.SyncDir(parent.Name()); err != nil {
 		return err
 	}
 	after, err := parent.Lstat(name)
 	if before != nil && (err != nil || !os.SameFile(before, after) || !before.ModTime().Equal(after.ModTime())) ||
 		before == nil && !os.IsNotExist(err) {
 		return errors.New("整机归档清单已变化，请重试")
-	}
-	current, err := os.Stat(state)
-	if err != nil {
-		return err
-	}
-	pinned, err := parent.Stat(".")
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(current, pinned) {
-		return errors.New("环境存储已变化，请重试")
 	}
 	return nil
 }
@@ -385,7 +408,7 @@ var errHostArchiveAbsent = errors.New("未找到指定的旧环境归档")
 
 // A retirement certificate must have one unambiguous spelling and value for
 // each top-level field. Older manifests simply lack the generation fields.
-func parseArchiveManifest(raw []byte, m *deviceResetArchive) bool {
+func decodeArchiveReceipt(raw []byte, dest any) bool {
 	d := json.NewDecoder(bytes.NewReader(raw))
 	if token, err := d.Token(); err != nil || token != json.Delim('{') {
 		return false
@@ -405,7 +428,32 @@ func parseArchiveManifest(raw []byte, m *deviceResetArchive) bool {
 	}
 	d = json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()
-	return d.Decode(m) == nil && d.Decode(new(any)) == io.EOF
+	return d.Decode(dest) == nil && d.Decode(new(any)) == io.EOF
+}
+
+func validateArchiveManifest(m deviceResetArchive, id string) error {
+	if m.DiagnosticError != "" || m.ID != id || (m.State != "ready" && m.State != "staging") ||
+		m.InventoryVersion < 0 || m.InventoryVersion > 1 || m.KeyGeneration != "" && !validClaudeSubject(m.KeyGeneration) ||
+		m.CleanKeyrings && (m.InventoryVersion != 1 || !validClaudeSubject(m.KeyGeneration) || len(m.LegacyScopes) != 0) ||
+		m.InstanceName != "" && (!filepath.IsLocal(m.InstanceName) || filepath.Base(m.InstanceName) != m.InstanceName || m.InstanceName == "." || strings.ContainsAny(m.InstanceName, "/\\:")) ||
+		m.ContainerArchiveID != "" && (m.ContainerArchiveID != id || m.RuntimeKind != "container") {
+		return errors.New("整机归档清单无效")
+	}
+	switch m.RuntimeKind {
+	case "container":
+		if m.State == "ready" && m.ContainerArchiveID != id {
+			return errors.New("归档容器身份无效")
+		}
+	case "qemu", "vz", "lima", "wsl2":
+	default:
+		return errors.New("整机归档运行类型无效")
+	}
+	for _, scope := range m.LegacyScopes {
+		if !validKeyringScope(scope) {
+			return errors.New("整机归档密钥环作用域无效")
+		}
+	}
+	return nil
 }
 
 func readHostArchive(root *os.Root, id string) (deviceResetArchive, error) {
@@ -445,26 +493,11 @@ func readHostArchive(root *os.Root, id string) (deviceResetArchive, error) {
 	if err != nil {
 		return m, err
 	}
-	if !parseArchiveManifest(raw, &m) || m.ID != id || (m.State != "ready" && m.State != "staging") ||
-		m.KeyGeneration != "" && !validClaudeSubject(m.KeyGeneration) ||
-		m.CleanKeyrings && (!validClaudeSubject(m.KeyGeneration) || len(m.LegacyScopes) != 0) ||
-		m.InstanceName != "" && (!filepath.IsLocal(m.InstanceName) || filepath.Base(m.InstanceName) != m.InstanceName || m.InstanceName == "." || strings.ContainsAny(m.InstanceName, "/\\:")) ||
-		m.ContainerArchiveID != "" && (m.ContainerArchiveID != id || m.RuntimeKind != "container") {
+	if !decodeArchiveReceipt(raw, &m) {
 		return m, errors.New("整机归档清单无效")
 	}
-	switch m.RuntimeKind {
-	case "container":
-		if m.State == "ready" && m.ContainerArchiveID != id {
-			return m, errors.New("归档容器身份无效")
-		}
-	case "qemu", "vz", "lima", "wsl2":
-	default:
-		return m, errors.New("整机归档运行类型无效")
-	}
-	for _, scope := range m.LegacyScopes {
-		if !validKeyringScope(scope) {
-			return m, errors.New("整机归档密钥环作用域无效")
-		}
+	if err := validateArchiveManifest(m, id); err != nil {
+		return m, err
 	}
 	if m.State == "ready" {
 		members, err := fs.ReadDir(child.FS(), ".")
@@ -502,9 +535,8 @@ func readHostArchive(root *os.Root, id string) (deviceResetArchive, error) {
 	return m, nil
 }
 
-func hostArchivesClean(profile, generation string) (bool, error) {
-	clean := true
-	err := withHostArchiveRoot(profile, func(root *os.Root) error {
+func inspectArchiveGeneration(generation string, clean *bool) func(*os.Root) error {
+	return func(root *os.Root) error {
 		if root == nil {
 			return nil
 		}
@@ -518,12 +550,52 @@ func hostArchivesClean(profile, generation string) (bool, error) {
 				return err
 			}
 			if !m.cleanFor(generation) {
+				*clean = false
+			}
+		}
+		return nil
+	}
+}
+
+func activeHostArchivesClean(profile, generation string) (bool, error) {
+	clean := true
+	err := withHostArchiveRoot(profile, inspectArchiveGeneration(generation, &clean))
+	return clean && err == nil, err
+}
+
+func hostArchivesClean(profile, generation string) (bool, error) {
+	clean := true
+	inspect := inspectArchiveGeneration(generation, &clean)
+	err := cage.WithStorageHistory(profile, func(copies []cage.StorageBackup) error {
+		if err := withHostArchiveRoot(profile, inspect); err != nil {
+			return err
+		}
+		for _, backup := range copies {
+			if generation == "" || backup.CleanGeneration != generation {
 				clean = false
+				continue
+			}
+			if err := backup.WithVerifiedRoot(func(root *os.Root) error { return inspectColdArchiveCatalog(root, inspect) }); err != nil {
+				return err
 			}
 		}
 		return nil
 	})
 	return clean && err == nil, err
+}
+
+func inspectColdArchiveCatalog(root *os.Root, inspect func(*os.Root) error) error {
+	// The original local state is backed up directly. External locations
+	// wrap state in a subdirectory. Inspect both if both exist.
+	if err := withArchiveDirectory(root, "device-reset-archives", inspect); err != nil {
+		return err
+	}
+	return withArchiveDirectory(root, "state", func(state *os.Root) error {
+		if state == nil {
+			return nil
+		}
+		return withArchiveDirectory(state, "device-reset-archives", inspect)
+	})
 }
 
 func (s *Server) hostArchive(id string) (deviceResetArchive, error) {

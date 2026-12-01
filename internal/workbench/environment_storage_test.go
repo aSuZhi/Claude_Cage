@@ -89,6 +89,17 @@ func TestStorageFirstSelectionAndMigrationThroughWorkbench(t *testing.T) {
 	if !moved.HasEnvironment || moved.Backup != from.Directory {
 		t.Fatal(moved)
 	}
+	if err := cage.WithStorageHistory(s.profile, func(copies []cage.StorageBackup) error {
+		for _, backup := range copies {
+			if backup.Directory == from.Directory && backup.CleanGeneration == s.account.batchGenerationLocked() {
+				return nil
+			}
+		}
+		t.Fatal("workbench migration did not persist the source generation")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	for _, root := range []string{moved.Backup, moved.Directory} {
 		data, err := os.ReadFile(filepath.Join(root, relativeDisk))
 		if err != nil || string(data) != "isolated VM disk" {

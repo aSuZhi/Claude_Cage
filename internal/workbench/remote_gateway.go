@@ -253,7 +253,7 @@ func requiresNativeControl(path string) bool {
 		return true
 	}
 	switch path {
-	case "/api/restore", "/api/tailscale/install", "/api/host-tools", "/api/host-tools/sync",
+	case "/api/restore", "/api/environment/storage/delete-backups", "/api/tailscale/install", "/api/host-tools", "/api/host-tools/sync",
 		"/api/host-tools/drafts/install", "/api/host-tools/drafts/discard",
 		"/api/host-tools/approvals/channel", "/api/host-tools/client-bridge":
 		return true
@@ -339,7 +339,7 @@ func (s *Server) routeRemote(w http.ResponseWriter, r *http.Request) bool {
 		}
 		r.Body = io.NopCloser(bytes.NewReader(raw))
 	}
-	if remote && (r.URL.Path == "/api/environment/storage" || r.URL.Path == "/api/environment/storage/recover") {
+	if remote && (path == "/api/environment/storage" || strings.HasPrefix(path, "/api/environment/storage/")) {
 		http.Error(w, "请在虚拟机所在电脑上调整环境存储", http.StatusForbidden)
 		return true
 	}

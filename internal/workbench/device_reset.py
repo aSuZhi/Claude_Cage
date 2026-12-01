@@ -18,7 +18,8 @@ import uuid
 # The shipped isolated interpreter receives device_reset_files inline. Local
 # test and maintenance imports can also load the adjacent source module.
 if "Directory" not in globals():
-    from device_reset_files import Directory, Refused, anchored, check_payload, discard, move_entry, relative_parent, rename_unused, walk_entry
+    from device_reset_files import (Directory, Refused, anchored, check_payload, discard,
+                                    file_identity, move_entry, relative_parent, rename_unused, walk_entry)
 
 BATCH_RE = re.compile(r"^[0-9a-f]{32}\Z")
 HOST_RE = re.compile(r"^[A-Za-z](?:[A-Za-z0-9-]{0,13}[A-Za-z0-9])?\Z")
@@ -259,7 +260,7 @@ class DeviceResetter:
                     with self.bucket(batch, kind, True, normalize=True):
                         pass
 
-    def manifest(self, batch, owner, legacy):
+    def manifest(self, batch, owner, legacy, *, cleanup=False):
         data = batch.read_manifest(self.control_owner(batch, "manifest.json", legacy))
         entries, ids = data.get("entries"), data.get("item_ids")
         if (data.get("version") not in (1, 2) or not isinstance(entries, list) or len(entries) > 128
@@ -287,13 +288,12 @@ class DeviceResetter:
                     self.validate_payload(bucket, index, self.owners[root])
             stored.add(key)
             originals.add(entry["original"])
+        stages = {}
         for name in batch.names():
             if name == "manifest.json":
                 continue
-            if re.fullmatch(r"\.manifest-[0-9a-f]{32}", name) and not legacy:
-                st = batch.stat(name)
-                if st.st_uid != self.root_uid or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-                    raise Refused("unsafe_manifest_stage")
+            if re.fullmatch(r"\.manifest-[0-9a-f]{32}", name):
+                stages[name] = batch.manifest_stage(name, owner)
                 continue
             if name not in TARGET_IDS:
                 raise Refused("unlisted_batch_data")
@@ -305,6 +305,8 @@ class DeviceResetter:
             data.pop("clean_scopes", None)
         elif not isinstance(data.get("clean_scopes"), list) or any(not isinstance(s,str) or not re.fullmatch("default|account:[0-9a-f]{24}",s) for s in data["clean_scopes"]):
             raise Refused("invalid_manifest_generation")
+        if cleanup:
+            batch.unlink_stages(stages, owner)
         return data
 
     def validate_payload(self, parent, name, owner):
@@ -318,13 +320,12 @@ class DeviceResetter:
         for name in batch.names():
             if not (allow_manifest and name == "manifest.json" or re.fullmatch(r"\.manifest-[0-9a-f]{32}", name)):
                 return None
-            st = batch.stat(name)
-            if not stat.S_ISREG(st.st_mode) or st.st_uid != self.root_uid or st.st_nlink != 1 or st.st_mode & 0o077:
+            try:
+                files[name] = batch.manifest_stage(name, self.root_uid)
+            except Refused:
                 if allow_manifest:
                     return None
-                raise Refused("unsafe_manifest_stage")
-            with batch.regular(name, st) as fd:
-                files[name] = os.fstat(fd)
+                raise
             if name == "manifest.json":
                 try:
                     journal = batch.read_manifest(self.root_uid)
@@ -335,12 +336,7 @@ class DeviceResetter:
         return files
 
     def clear_initialization(self, batch, files):
-        for name, st in files.items():
-            current = batch.stat(name)
-            if not os.path.samestat(st, current) or current.st_ctime_ns != st.st_ctime_ns:
-                raise Refused("manifest_stage_changed")
-            os.unlink(name, dir_fd=batch.fd)
-        batch.sync()
+        batch.unlink_stages(files, self.root_uid)
         batch.verify()
         os.rmdir(batch.name, dir_fd=batch.parent.fd)
         batch.parent.sync()
@@ -353,10 +349,13 @@ class DeviceResetter:
                     continue
                 if not legacy and re.fullmatch(r"\.stage-[0-9a-f]{32}", name):
                     with root.child(name, self.root_uid, private=True) as stage:
+                        files = self.initialization_files(stage, allow_manifest=True)
+                        if files is None:
+                            raise Refused("unverified_staged_payload")
                         if cleanup:
-                            files = self.initialization_files(stage, allow_manifest=True)
-                            if files is not None:
-                                self.clear_initialization(stage, files)
+                            self.clear_initialization(stage, files)
+                        else:
+                            stage.sync()
                     continue
                 if not BATCH_RE.fullmatch(name) or name in found:
                     raise Refused("ambiguous_recovery_batch")
@@ -371,7 +370,7 @@ class DeviceResetter:
                         else:
                             batch.sync()
                         continue
-                data = self.manifest(batch, batch_owner, legacy)
+                data = self.manifest(batch, batch_owner, legacy, cleanup=cleanup)
                 found[name] = (root, batch, batch_owner, data)
         return found
 
@@ -427,7 +426,9 @@ class DeviceResetter:
                     continue
         return ids
 
-    def archived_collection(self, base, parts):
+    @contextmanager
+    def inventory_directory(self, base, parts):
+        """Pin every component and sync the closest existing directory on absence."""
         with ExitStack() as stack:
             parent = base
             for name in parts:
@@ -438,12 +439,37 @@ class DeviceResetter:
                     try:
                         parent.stat(name)
                     except FileNotFoundError:
-                        return False
-                    raise Refused("archived_collection_changed")
+                        yield None
+                        return
+                    raise Refused("keyring_inventory_changed")
+            before = os.fstat(parent.fd)
+            yield parent
             parent.sync()
-            # An interrupted conversion may have durably saved only its
-            # recovery name. It remains an unresolved collection too.
-            return any(n == "login.keyring" or n.startswith(".cage-rekey-") for n in parent.names())
+            if before.st_ctime_ns != os.fstat(parent.fd).st_ctime_ns:
+                raise Refused("keyring_inventory_changed")
+
+    def archived_collection(self, base, parts):
+        with self.inventory_directory(base, parts) as directory:
+            # A recovery name can be the only surviving copy after an interruption.
+            return directory is not None and any(
+                n == "login.keyring" or n.startswith(".cage-rekey-") for n in directory.names())
+
+    def active_scopes(self, home):
+        scopes = set()
+        with self.inventory_directory(home, (".local", "share")) as share:
+            if share is None:
+                return scopes
+            if self.archived_collection(share, ("keyrings",)):
+                scopes.add("default")
+            for category, kind, parts in (
+                    ("desktop-profiles", "account", ("home", ".local", "share", "keyrings")),
+                    ("desktop-apps", "app", ("keyring", "keyrings"))):
+                with self.inventory_directory(share, (category,)) as profiles:
+                    if profiles is not None:
+                        for name in self.instance_ids(profiles):
+                            if self.archived_collection(profiles, (name, *parts)):
+                                scopes.add(kind + ":" + name)
+        return scopes
 
     def saved_scopes(self, batch, owner, data, *, collections_only=False):
         scopes = set()
@@ -497,10 +523,12 @@ class DeviceResetter:
                 root.sync()
             # Persist both parent names, including a confirmed missing root.
             with self.home(self.work_home) as home:
+                active = self.active_scopes(home)
                 home.sync()
             with anchored(self.recovery_root.parent, self.root_uid, self.root_uid) as parent:
                 parent.sync()
-        return dict(version=1, generation=generation, batch=only, scopes=sorted(scopes))
+        return dict(version=1, generation=generation, batch=only, scopes=sorted(scopes),
+                    active_scopes=sorted(active))
 
     def systemctl(self, *args, allowed=(0,)):
         proc = subprocess.run(["/usr/bin/systemctl", *args], capture_output=True, text=True,
@@ -785,7 +813,7 @@ class DeviceResetter:
         if not isinstance(batch_id, str) or not BATCH_RE.fullmatch(batch_id):
             raise Refused("invalid_batch")
         with self.bulk_lock() as locks, self.stores(create=True) as roots, ExitStack() as stack:
-            batches = self.batches(stack, roots)
+            batches = self.batches(stack, roots, cleanup=True)
             if batch_id not in batches:
                 raise Refused("batch_not_found")
             root, batch, owner, data = batches[batch_id]
@@ -826,20 +854,17 @@ class DeviceResetter:
             data["entries"] = remaining
             batch.write_manifest(data, owner)
             if not remaining:
-                self.finish_batch(root, batch, batch_id)
+                self.finish_batch(root, batch, batch_id, owner)
             return dict(status="partial" if remaining else "ok", batch_id=batch_id, outcomes=outcomes)
 
-    def finish_batch(self, root, batch, batch_id):
+    def finish_batch(self, root, batch, batch_id, owner):
         # Never recursively discard an unlisted recovery copy. Only
         # the user's explicit delete operation may discard payloads.
         for name in batch.names():
             if name in TARGET_IDS:
                 os.rmdir(name, dir_fd=batch.fd)
-            elif re.fullmatch(r"\.manifest-[0-9a-f]{32}", name) and not root.name.startswith(".legacy-"):
-                st = batch.stat(name)
-                if st.st_uid != self.root_uid or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-                    raise Refused("unsafe_manifest_stage")
-                os.unlink(name, dir_fd=batch.fd)
+            elif re.fullmatch(r"\.manifest-[0-9a-f]{32}", name):
+                batch.unlink_stages({name: batch.manifest_stage(name, owner)}, owner)
             elif name != "manifest.json":
                 raise Refused("unlisted_batch_data")
         os.unlink("manifest.json", dir_fd=batch.fd)
@@ -874,7 +899,7 @@ class DeviceResetter:
                             discard(bucket, index, self.owners[home])
                     data["entries"].remove(entry)
                     batch.write_manifest(data, owner)
-                self.finish_batch(root, batch, batch_id)
+                self.finish_batch(root, batch, batch_id, owner)
             return dict(status="ok", batch_id=batch_id)
 
 def dispatch(resetter: DeviceResetter, request: dict):

@@ -24,6 +24,7 @@ type StorageLocation struct {
 	Custom         bool   `json:"custom"`
 	HasEnvironment bool   `json:"has_environment"`
 	Backup         string `json:"backup,omitempty"`
+	BackupManual   bool   `json:"backup_manual,omitempty"`
 	// Missing marks a custom directory deleted while its parent remains; the
 	// location is then returned together with ErrStorageMissing.
 	Missing bool `json:"missing,omitempty"`
@@ -34,9 +35,12 @@ type StorageLocation struct {
 var ErrStorageMissing = errors.New("环境存储目录已不存在")
 
 type storageRecord struct {
-	Directory string   `json:"directory"`
-	ID        string   `json:"id"`
-	Backups   []string `json:"backups,omitempty"`
+	Directory         string                           `json:"directory"`
+	ID                string                           `json:"id"`
+	Backups           []string                         `json:"backups,omitempty"`
+	CleanBackups      map[string]string                `json:"clean_backups,omitempty"`
+	BackupIdentities  map[string]storageBackupIdentity `json:"backup_identities,omitempty"`
+	LastDeletedBackup string                           `json:"last_deleted_backup,omitempty"`
 }
 
 const locationFile = "environment-storage.json"
@@ -230,8 +234,12 @@ func getStorageLocation(profile string) (StorageLocation, error) {
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return loc, err
 	}
-	if len(r.Backups) > 0 {
-		loc.Backup = r.Backups[len(r.Backups)-1]
+	for i := len(r.Backups) - 1; i >= 0; i-- {
+		if !storageBackupAbsent(r.Backups[i]) {
+			loc.Backup = r.Backups[i]
+			loc.BackupManual = r.BackupIdentities[loc.Backup].DirectoryID == ""
+			break
+		}
 	}
 	entries, err := os.ReadDir(filepath.Join(anchor, "lima"))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -296,7 +304,8 @@ func openStorageLock(profile string, exclusive bool) (*os.File, error) {
 	return openStorageLockWithRuntime(context.Background(), profile, exclusive, nil)
 }
 
-func openStorageLockWithRuntime(ctx context.Context, profile string, exclusive bool, runtime StorageRuntime) (*os.File, error) {
+// This lease never initiates recovery or removes a pending copy.
+func acquireStorageLock(profile string, exclusive bool) (*os.File, error) {
 	f, err := os.OpenFile(filepath.Join(profile, "environment-storage.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
@@ -307,6 +316,14 @@ func openStorageLockWithRuntime(ctx context.Context, profile string, exclusive b
 		if err == nil {
 			err = errors.New("环境正在运行或迁移中，请停止环境并等待当前操作完成")
 		}
+		return nil, err
+	}
+	return f, nil
+}
+
+func openStorageLockWithRuntime(ctx context.Context, profile string, exclusive bool, runtime StorageRuntime) (*os.File, error) {
+	f, err := acquireStorageLock(profile, exclusive)
+	if err != nil {
 		return nil, err
 	}
 	if _, err = os.Stat(filepath.Join(profile, pendingFile)); errors.Is(err, os.ErrNotExist) {
@@ -483,6 +500,20 @@ func MoveStorage(ctx context.Context, profile, directory string, expected Storag
 }
 
 func MoveStorageWithRuntime(ctx context.Context, profile, directory string, expected StorageLocation, runtime StorageRuntime, report func(copied, total int64)) (loc StorageLocation, err error) {
+	err = host.WithPrivateLock(filepath.Join(profile, "account.json.desktop-history.lock"), func() error {
+		var moveErr error
+		loc, moveErr = MoveStorageUnderHistoryLock(ctx, profile, directory, expected, runtime, "", report)
+		return moveErr
+	})
+	return loc, err
+}
+
+// MoveStorageUnderHistoryLock seals a proof obtained under the caller's desktop history lock.
+// Runtime-specific extra backups have independent contents and carry no proof.
+func MoveStorageUnderHistoryLock(ctx context.Context, profile, directory string, expected StorageLocation, runtime StorageRuntime, generation string, report func(copied, total int64)) (loc StorageLocation, err error) {
+	if generation != "" && (len(generation) != 64 || strings.Trim(generation, "0123456789abcdef") != "") {
+		return loc, errors.New("存储备份代际无效")
+	}
 	lock, err := openStorageLockWithRuntime(ctx, profile, true, runtime)
 	if err != nil {
 		return loc, err
@@ -526,7 +557,7 @@ func MoveStorageWithRuntime(ctx context.Context, profile, directory string, expe
 		return loc, err
 	}
 	id := fmt.Sprintf("%x", token)
-	next := storageRecord{Directory: directory, ID: id, Backups: append([]string(nil), previous.Backups...)}
+	next := storageRecord{Directory: directory, ID: id, Backups: append([]string(nil), previous.Backups...), CleanBackups: previous.CleanBackups, BackupIdentities: previous.BackupIdentities}
 	anchorBackup := filepath.Join(profile, "state-backup-"+id)
 	src := anchor
 	info, statErr := os.Lstat(anchor)
@@ -542,6 +573,26 @@ func MoveStorageWithRuntime(ctx context.Context, profile, directory string, expe
 			src = filepath.Join(loc.Directory, "state")
 		}
 		next.Backups = append(next.Backups, backup)
+		source := anchor
+		if loc.Custom {
+			source = loc.Directory
+		}
+		identity, e := identifyStorageBackup(source)
+		if e != nil {
+			return loc, e
+		}
+		if next.BackupIdentities == nil {
+			next.BackupIdentities = make(map[string]storageBackupIdentity)
+		}
+		next.BackupIdentities[backup] = storageBackupIdentity{DirectoryID: identity, Marker: previous.ID}
+		if generation != "" {
+			if next.CleanBackups == nil {
+				next.CleanBackups = make(map[string]string)
+			}
+			next.CleanBackups[backup] = generation
+		} else {
+			delete(next.CleanBackups, backup)
+		}
 	}
 	move := storageMove{Next: next, PreviousCustom: loc.Custom}
 	var excluded []string
@@ -740,6 +791,21 @@ func recoverStorageWithRuntime(ctx context.Context, profile string, runtime Stor
 				}
 			}
 			if err = os.Remove(marker); err != nil {
+				return err
+			}
+		}
+		// A disconnected destination may still contain the partial VM and
+		// its keyrings. Detach that one path durably before dropping the
+		// journal. Its old, active source is not another cold copy.
+		if !storageBackupAbsent(next.Directory) && !storageBackupAbsent(dest) {
+			archive := filepath.Join(profile, "storage-recovery-archive-"+next.ID)
+			if err = host.EnsurePrivateDir(archive); err != nil {
+				return err
+			}
+			if err = writeStorageJSON(filepath.Join(archive, locationFile), storageRecord{Directory: next.Directory, ID: next.ID}); err != nil {
+				return err
+			}
+			if err = syncStorageDir(profile); err != nil {
 				return err
 			}
 		}

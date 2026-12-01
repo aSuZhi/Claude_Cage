@@ -4,12 +4,22 @@ package cage
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
 
 	"golang.org/x/sys/unix"
 )
+
+func storageDirectoryID(f *os.File) (string, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	stat := info.Sys().(*syscall.Stat_t)
+	return fmt.Sprintf("%x:%x", stat.Dev, stat.Ino), nil
+}
 
 func lockStorageFile(f *os.File, exclusive bool) (bool, error) {
 	mode := unix.LOCK_SH

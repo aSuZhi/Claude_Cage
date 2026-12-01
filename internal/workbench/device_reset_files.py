@@ -124,6 +124,28 @@ class Directory:
                 return values
             return json.loads(raw, object_pairs_hook=unique_members)
 
+    def manifest_stage(self, name, owner):
+        st = self.stat(name)
+        if not stat.S_ISREG(st.st_mode):
+            raise Refused("unsafe_manifest_stage")
+        with self.regular(name, st) as fd:
+            pinned = os.fstat(fd)
+            if (pinned.st_uid != owner or pinned.st_nlink != 1 or pinned.st_mode & 0o077
+                    or pinned.st_size > MANIFEST_LIMIT or pinned.st_ctime_ns != st.st_ctime_ns):
+                raise Refused("unsafe_manifest_stage")
+            return pinned
+
+    def unlink_stages(self, files, owner):
+        self.verify()
+        with file_identity(owner):
+            for name, st in files.items():
+                current = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
+                if not os.path.samestat(st, current) or current.st_ctime_ns != st.st_ctime_ns:
+                    raise Refused("manifest_stage_changed")
+                os.unlink(name, dir_fd=self.fd)
+        if files:
+            self.sync()
+
     def write_manifest(self, data, uid):
         raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         if len(raw) > MANIFEST_LIMIT:
@@ -134,19 +156,19 @@ class Directory:
         # update. No privileged write/chown occurs in the user's directory.
         with file_identity(uid):
             fd = os.open(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=self.fd)
-            try:
-                with os.fdopen(fd, "wb") as f:
-                    f.write(raw)
-                    f.flush()
-                    os.fsync(f.fileno())
-                    if not os.path.samestat(os.fstat(f.fileno()), os.stat(stage, dir_fd=self.fd, follow_symlinks=False)):
-                        raise Refused("manifest_changed")
-                os.replace(stage, "manifest.json", src_dir_fd=self.fd, dst_dir_fd=self.fd)
-            finally:
-                try:
-                    os.unlink(stage, dir_fd=self.fd)
-                except FileNotFoundError:
-                    pass
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+                f.flush()
+                os.fsync(f.fileno())
+                pinned = os.fstat(fd)
+                self.check_mount(fd, pinned)
+                named = os.stat(stage, dir_fd=self.fd, follow_symlinks=False)
+                if (not os.path.samestat(pinned, named) or pinned.st_ctime_ns != named.st_ctime_ns
+                        or pinned.st_nlink != 1 or pinned.st_uid != uid or pinned.st_mode & 0o077):
+                    raise Refused("manifest_changed")
+            # A failed replace leaves its provisional journal for the same
+            # validated cleanup as a process interruption.
+            os.replace(stage, "manifest.json", src_dir_fd=self.fd, dst_dir_fd=self.fd)
         self.sync()
 
 

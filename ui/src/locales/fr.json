@@ -1,4 +1,9 @@
 {
+  "旧备份未登记目录身份，请核对路径后手动清理。": "L’identité du dossier de cette ancienne sauvegarde n’a pas été enregistrée. Vérifiez le chemin avant de la supprimer manuellement.",
+  "归档待核查。请保留目录并检查以下诊断。": "Cette archive doit être vérifiée. Conservez le dossier et consultez le diagnostic ci-dessous.",
+  "删除存储备份？": "Supprimer la sauvegarde du stockage ?",
+  "删除存储备份": "Supprimer la sauvegarde du stockage",
+  "将永久删除 {0} 中的环境备份。请先确认新环境中的文件和登录状态齐全。": "La sauvegarde de l’environnement dans {0} sera définitivement supprimée. Vérifiez d’abord que le nouvel environnement contient tous vos fichiers et sessions de connexion.",
   "在线插件市场已关闭": "Le catalogue en ligne est désactivé",
   "Claude 权限模式": "Autorisations de Claude",
   "默认（询问）": "Par défaut (demander)",

@@ -94,7 +94,7 @@ exit 0
 		t.Fatalf("DeleteArchive: %v", err)
 	}
 	calls, _ := os.ReadFile(logFile)
-	if !strings.Contains(string(calls), "rename "+r.Name()+" "+r.Name()+"-archive-deadbeef1234") {
+	if !strings.Contains(string(calls), "rename c-active "+r.Name()+"-archive-deadbeef1234") {
 		t.Fatalf("missing rename call in log:\n%s", string(calls))
 	}
 	if !strings.Contains(string(calls), "rm -- "+r.Name()+"-archive-deadbeef1234") {

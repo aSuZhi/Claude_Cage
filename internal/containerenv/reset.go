@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/guestprofile"
 	"github.com/Lee-xeo/Claude-Cage/internal/host"
@@ -41,6 +43,11 @@ func (r *Runtime) CurrentIdentity(ctx context.Context) (*guestidentity.Identity,
 // It renames the stopped container to an isolated archive name so a fresh
 // container can be created without losing rollback ability.
 func (r *Runtime) ArchiveCurrent(ctx context.Context, archiveID string) (string, error) {
+	return r.ArchiveCurrentIf(ctx, archiveID, "")
+}
+
+// ArchiveCurrentIf pins the active container ID while holding the lifecycle lock.
+func (r *Runtime) ArchiveCurrentIf(ctx context.Context, archiveID, expectedID string) (string, error) {
 	target, err := r.archiveContainerName(archiveID)
 	if err != nil {
 		return "", err
@@ -60,17 +67,47 @@ func (r *Runtime) ArchiveCurrent(ctx context.Context, archiveID string) (string,
 	if container.State.Running {
 		return "", errors.New("请先停止当前容器环境后再执行换机")
 	}
-	if _, err := r.output(ctx, "rename", r.Name(), target); err != nil {
+	if strings.TrimPrefix(container.Name, "/") != r.Name() || container.ID == "" || expectedID != "" && container.ID != expectedID {
+		return "", errors.New("当前容器身份已变化")
+	}
+	if _, err := r.output(ctx, "rename", container.ID, target); err != nil {
 		return "", fmt.Errorf("归档旧容器失败：%w", err)
 	}
 	_ = os.Remove(filepath.Join(r.InstanceDir(), "known_hosts"))
 	return target, nil
 }
 
-// RestoreArchive restores an archived container back to the active name.
-// If an active container exists, it must already be stopped and is removed only
-// after confirming the archived container exists and is stopped.
+// ArchiveContainerID returns the immutable engine ID of a stopped archive, or
+// an empty string if the archive does not exist.
+func (r *Runtime) ArchiveContainerID(ctx context.Context, archiveID string) (string, error) {
+	name, err := r.archiveContainerName(archiveID)
+	if err != nil {
+		return "", err
+	}
+	c, err := r.inspectNamed(ctx, name)
+	if err != nil || c == nil {
+		return "", err
+	}
+	if c.State.Running {
+		return "", errors.New("旧容器归档仍在运行")
+	}
+	return c.ID, nil
+}
+
+// RestoreArchive can displace a failed replacement during rebuild rollback.
 func (r *Runtime) RestoreArchive(ctx context.Context, archiveID string) error {
+	return r.restoreArchive(ctx, archiveID, "")
+}
+
+// RestoreIntoVacantName is used for a swap. It cannot displace any container.
+func (r *Runtime) RestoreIntoVacantName(ctx context.Context, archiveID, targetID string) error {
+	if targetID == "" {
+		return errors.New("缺少归档容器身份")
+	}
+	return r.restoreArchive(ctx, archiveID, targetID)
+}
+
+func (r *Runtime) restoreArchive(ctx context.Context, archiveID, targetID string) error {
 	source, err := r.archiveContainerName(archiveID)
 	if err != nil {
 		return err
@@ -80,33 +117,104 @@ func (r *Runtime) RestoreArchive(ctx context.Context, archiveID string) error {
 		return err
 	}
 	defer unlock()
-	archived, err := r.inspectNamed(ctx, source)
+	if err = restoreStoppedArchive(ctx, r, source, r.Name(), targetID); err != nil {
+		return err
+	}
+	_ = os.Remove(filepath.Join(r.InstanceDir(), "known_hosts"))
+	return nil
+}
+
+type restoreEngine interface {
+	inspectNamed(context.Context, string) (*engineContainer, error)
+	inspectContainer(context.Context) (*engineContainer, error)
+	output(context.Context, ...string) ([]byte, error)
+	recordStorage(context.Context, string) error
+}
+
+// Called under lifecycle.lock. A strict swap supplies the expected archive ID
+// and requires a vacant active name. Only rebuild rollback may displace a container.
+func restoreStoppedArchive(ctx context.Context, engine restoreEngine, source, active, expectedID string) error {
+	archived, err := engine.inspectNamed(ctx, source)
 	if err != nil {
 		return err
 	}
-	if archived == nil {
-		return errors.New("未找到对应的旧容器归档")
+	if archived == nil || archived.ID == "" || expectedID != "" && archived.ID != expectedID {
+		return errors.New("未找到对应身份的旧容器归档")
 	}
 	if archived.State.Running {
 		return errors.New("旧容器归档仍在运行，无法直接回滚")
 	}
-	current, err := r.inspectContainer(ctx)
+	current, err := engine.inspectContainer(ctx)
 	if err != nil {
 		return err
 	}
+	// The reserved name belongs to the archive namespace, so the temporarily
+	// displaced container is never selected as an active instance.
+	displaced := source + "-displaced"
 	if current != nil {
+		if expectedID != "" || current.ID == "" || current.ID == archived.ID || strings.TrimPrefix(current.Name, "/") != active {
+			return errors.New("活动容器身份与预检不一致，已保留归档")
+		}
 		if current.State.Running {
 			return errors.New("请先停止当前容器后再回滚旧环境")
 		}
-		if _, err := r.output(ctx, "rm", "--", r.Name()); err != nil {
-			return fmt.Errorf("移除当前容器失败：%w", err)
+	}
+	rollback := func(cause error) error {
+		back, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		holder, err := engine.inspectNamed(back, active)
+		if err == nil && holder != nil {
+			if holder.ID != archived.ID || holder.State.Running {
+				err = errors.New("活动名已被其他容器占用")
+			} else {
+				_, err = engine.output(back, "rename", archived.ID, source)
+			}
+		}
+		if err == nil && current != nil {
+			prior, e := engine.inspectNamed(back, displaced)
+			if e != nil || prior == nil || prior.ID != current.ID || prior.State.Running {
+				err = errors.Join(errors.New("暂存容器身份未确认"), e)
+			} else if _, err = engine.output(back, "rename", current.ID, active); err == nil {
+				err = engine.recordStorage(back, current.ID)
+			}
+		}
+		if err != nil {
+			return errors.Join(cause, fmt.Errorf("容器回滚尚未确认，已保留文件系统：%w", err))
+		}
+		return cause
+	}
+	if current != nil {
+		if _, err := engine.output(ctx, "rename", current.ID, displaced); err != nil {
+			// The engine may have renamed the container before its client lost
+			// the reply. Compensate only when its exact ID is at the saved name.
+			back, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			prior, e := engine.inspectNamed(back, displaced)
+			if e == nil && prior != nil && prior.ID == current.ID {
+				return rollback(err)
+			}
+			return errors.Join(fmt.Errorf("保留当前容器失败：%w", err), e)
 		}
 	}
-	if _, err := r.output(ctx, "rename", source, r.Name()); err != nil {
-		return fmt.Errorf("恢复旧容器归档失败：%w", err)
+	if _, err := engine.output(ctx, "rename", archived.ID, active); err != nil {
+		return rollback(err)
 	}
-	_ = os.Remove(filepath.Join(r.InstanceDir(), "known_hosts"))
-	return r.recordStorage(ctx, archived.ID)
+	holder, err := engine.inspectContainer(ctx)
+	if err != nil || holder == nil || holder.ID != archived.ID || strings.TrimPrefix(holder.Name, "/") != active || holder.State.Running {
+		return rollback(errors.Join(errors.New("恢复后的活动容器身份未确认"), err))
+	}
+	if err = engine.recordStorage(ctx, archived.ID); err != nil {
+		return rollback(err)
+	}
+	if current != nil {
+		prior, err := engine.inspectNamed(ctx, displaced)
+		if err != nil || prior == nil || prior.ID != current.ID || prior.State.Running {
+			return errors.Join(errors.New("已恢复归档；待清理容器身份未确认"), err)
+		}
+		_, err = engine.output(ctx, "rm", "--", current.ID)
+		return err
+	}
+	return nil
 }
 
 // DeleteArchive permanently removes a stopped archived container.
@@ -211,13 +319,15 @@ func (r *Runtime) inspectNamed(ctx context.Context, name string) (*engineContain
 	output, err := r.output(ctx, "container", "inspect", name)
 	if err != nil {
 		text := strings.ToLower(err.Error())
-		if strings.Contains(text, "no such") || strings.Contains(text, "not found") {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && (strings.Contains(text, "no such container") || strings.Contains(text, "no such object") ||
+			strings.Contains(text, "no container with name or id") && strings.Contains(text, " found")) {
 			return nil, nil
 		}
 		return nil, err
 	}
 	var found []engineContainer
-	if json.Unmarshal(output, &found) != nil || len(found) != 1 || found[0].Config.Labels[profileLabel] != r.identity {
+	if json.Unmarshal(output, &found) != nil || len(found) != 1 || found[0].ID == "" || strings.TrimPrefix(found[0].Name, "/") != name || found[0].Config.Labels[profileLabel] != r.identity {
 		return nil, errors.New("容器归档与当前 Cage 配置不匹配")
 	}
 	return &found[0], nil

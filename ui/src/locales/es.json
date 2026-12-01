@@ -1,4 +1,9 @@
 {
+  "旧备份未登记目录身份，请核对路径后手动清理。": "No se registró la identidad del directorio de esta copia antigua. Compruebe la ruta antes de eliminarla manualmente.",
+  "归档待核查。请保留目录并检查以下诊断。": "El archivo requiere revisión. Conserve el directorio y consulte el diagnóstico que aparece a continuación.",
+  "删除存储备份？": "¿Eliminar la copia de seguridad del almacenamiento?",
+  "删除存储备份": "Eliminar copia de seguridad",
+  "将永久删除 {0} 中的环境备份。请先确认新环境中的文件和登录状态齐全。": "Se eliminará permanentemente la copia del entorno en {0}. Compruebe primero que el entorno nuevo conserva todos los archivos y las sesiones iniciadas.",
   "在线插件市场已关闭": "El catálogo en línea está desactivado",
   "Claude 权限模式": "Permisos de Claude",
   "默认（询问）": "Predeterminado (preguntar)",

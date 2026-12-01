@@ -119,5 +119,9 @@ func (r *Runtime) recordStorage(ctx context.Context, containerID string) error {
 	if err != nil {
 		return err
 	}
-	return writePrivateJSON(filepath.Join(r.InstanceDir(), "storage.json"), map[string]string{"engine": r.config.Engine, "container_id": containerID, "storage_path": path})
+	raw, err := json.Marshal(map[string]string{"engine": r.config.Engine, "container_id": containerID, "storage_path": path})
+	if err != nil {
+		return err
+	}
+	return host.ReplacePrivate(filepath.Join(r.InstanceDir(), "storage.json"), raw, nil)
 }

@@ -135,6 +135,19 @@ class DeviceResetTest(unittest.TestCase):
         path.chmod(0o600)
         return bucket
 
+    def test_inventory_includes_active_account_and_app_collections(self):
+        share = self.work_home / ".local/share"
+        account, app = "a"*24, "b"*24
+        keyrings = share / "desktop-profiles" / account / "home/.local/share/keyrings"
+        app_ring = share / "desktop-apps" / app / "keyring/keyrings"
+        for ring in (keyrings, app_ring):
+            ring.mkdir(parents=True)
+        (keyrings / ".cage-rekey-interrupted").write_bytes(b"recovery")
+        (app_ring / "login.keyring").write_bytes(b"ciphertext")
+        result = self.resetter.history({"generation":"0"*64})
+        self.assertEqual(result["scopes"], [])
+        self.assertEqual(result["active_scopes"], ["account:" + account, "app:" + app, "default"])
+
     def test_v1_category_adoption_and_normalization(self):
         r = self.resetter
         one, two = "1"*32, "2"*32
@@ -164,6 +177,78 @@ class DeviceResetTest(unittest.TestCase):
         if os.name=="nt": MOD.os.modes[bucket.stat().st_ino]=0o755
         with self.assertRaises(MOD.Refused):
             self.resetter.list_batches()
+
+    def test_adopted_v1_journal_survives_interrupted_updates(self):
+        import subprocess
+        import sys
+        r = self.resetter
+        batch_id = "1" * 32
+        bucket = self.legacy_category(batch_id, 0o755)
+        manifest_bytes = (bucket.parent / "manifest.json").read_bytes()
+        driver = """import os, sys
+from pathlib import Path
+from device_reset_test import MOD, fixture_anchor
+base = Path(sys.argv[1])
+MOD.anchored = fixture_anchor(base)
+r = MOD.DeviceResetter(base/'home/alex42', base/'home/robin19',
+                       dbus_dir=base/'var/lib/dbus', etc_dir=base/'etc', live_system=False)
+MOD.os.replace = lambda *args, **kwargs: os._exit(73)
+r.restore(sys.argv[2])"""
+
+        def interrupt_update():
+            result = subprocess.run([sys.executable, "-B", "-c", driver, self.tmp.name, batch_id], cwd=here)
+            self.assertEqual(result.returncode, 73)
+            imported, = r.recovery_root.glob(".legacy-*")
+            batch = imported / batch_id
+            self.assertEqual((batch / "manifest.json").read_bytes(), manifest_bytes)
+            journal, = batch.glob(".manifest-*")
+            return batch, journal
+
+        batch, journal = interrupt_update()
+        self.assertEqual([b["id"] for b in r.inspect()["batches"]], [batch_id])
+        self.assertEqual(r.history({"generation": "0" * 64})["scopes"], ["default"])
+        self.assertTrue(journal.is_file())
+        r.reset({"items": ["editor_state"]})
+        self.assertFalse(journal.exists())
+        batch, journal = interrupt_update()
+        self.assertEqual(r.restore(batch_id)["status"], "partial")
+        self.assertFalse(journal.exists())
+        # Recreate the pre-rename crash with the newly committed manifest.
+        manifest_bytes = (batch / "manifest.json").read_bytes()
+        batch, journal = interrupt_update()
+        self.assertEqual(r.delete_batch(batch_id)["status"], "ok")
+        self.assertFalse(batch.exists())
+        self.assertEqual((self.work_home / ".local/share/keyrings/login.keyring").read_bytes(), b"keyring-secret")
+
+    def test_staged_payload_blocks_history_and_cleanup(self):
+        r = self.resetter
+        batch_id = r.reset({"items": ["claude_desktop"]})["batch_id"]
+        stage = r.recovery_root / (".stage-" + batch_id)
+        (r.recovery_root / batch_id).rename(stage)
+        payload = stage / "claude_desktop/4/login.keyring"
+        operations = [r.inspect, lambda: r.history({"generation": "0" * 64}),
+                      lambda: r.reset({"items": ["editor_state"]}),
+                      lambda: r.restore(batch_id), lambda: r.delete_batch(batch_id)]
+        for op in operations:
+            with self.assertRaisesRegex(MOD.Refused, "unverified_staged_payload"):
+                op()
+            self.assertEqual(payload.read_bytes(), b"keyring-secret")
+
+    def test_manifest_stage_rejects_oversize_and_linked_files(self):
+        r = self.resetter
+        batch_id = "3" * 32
+        bucket = self.legacy_category(batch_id, 0o755)
+        journal = bucket.parent / (".manifest-" + "4" * 32)
+        journal.write_bytes(b"x" * (MOD.MANIFEST_LIMIT + 1))
+        journal.chmod(0o600)
+        with self.assertRaisesRegex(MOD.Refused, "unsafe_manifest_stage"):
+            r.list_batches()
+        journal.write_bytes(b"{}")
+        os.link(journal, self.work_home / "alias")
+        with self.assertRaisesRegex(MOD.Refused, "unsafe_manifest_stage"):
+            r.delete_batch(batch_id)
+        self.assertTrue(journal.exists())
+        self.assertEqual((bucket / "4/login.keyring").read_bytes(), b"old keyring")
 
     def test_pinned_intermediate_and_file_mount_block_entire_preflight(self):
         r = self.resetter
@@ -403,7 +488,8 @@ r.reset({'items':['claude_code']})"""
                 os.chown(path,uid,uid)
         with ExitStack() as fixtures:
             if os.name == "nt":
-                fixtures.enter_context(mock.patch.object(MOD,"file_identity",lambda uid:nullcontext()))
+                fixtures.enter_context(mock.patch.object(MOD, "file_identity",
+                                                         lambda uid: mock.patch.object(MOD.os, "fsuid", uid)))
             self.resetter.owners = {self.work_home:user,self.browser_home:browser}
             for home, uid in self.resetter.owners.items():
                 for obj in [home,*home.rglob("*")]:

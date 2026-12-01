@@ -548,17 +548,20 @@ export function EnvironmentDeviceReset({ status, onConfirm, onOpenProxy }) {
               {(info.archives || []).map((archive) => (
                 <div className="setting-summary-row" key={archive.id}>
                   <span>
-                    {new Date(archive.created_at * 1000).toLocaleString(activeInterfaceLanguage())} · {archive.previous_hostname || archive.id} ·{" "}
-                    {formatBytes(archive.bytes)}
+                    {archive.created_at > 0 && new Date(archive.created_at * 1000).toLocaleString(activeInterfaceLanguage()) + " · "}
+                    {archive.previous_hostname || archive.id}
+                    {archive.state === "ready" ? " · " + formatBytes(archive.bytes) : (
+                      <span className="field-help"><br />{tr("归档待核查。请保留目录并检查以下诊断。")} {archive.diagnostic_error}</span>
+                    )}
                   </span>
                   <span className="device-reset-archive-actions">
                     <button
-                      disabled={busy || storageRecovery}
+                      disabled={busy || storageRecovery || archive.state !== "ready"}
                       onClick={() => restoreRecord("archive", archive.id, archive.previous_hostname || archive.id)}
                     >
                       {tr("回滚到此旧机")}
                     </button>
-                    <button disabled={busy || storageRecovery} onClick={() => deleteRecord("archive", archive.id)}>
+                    <button disabled={busy || storageRecovery || archive.state !== "ready"} onClick={() => deleteRecord("archive", archive.id)}>
                       {tr("删除归档")}
                     </button>
                   </span>

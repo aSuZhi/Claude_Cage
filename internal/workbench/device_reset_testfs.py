@@ -16,6 +16,7 @@ class WindowsFDs:
     def __init__(self):
         self.handles, self.modes, self.owners = {}, {}, {}
         self.next_fd = 100000
+        self.fsuid = 0
 
     def __getattr__(self, name):
         return getattr(os, name)
@@ -57,6 +58,8 @@ class WindowsFDs:
         fd = os.open(p, (flags & ~self.O_NOFOLLOW) | os.O_BINARY, mode)
         if flags & os.O_CREAT:
             self.modes[os.fstat(fd).st_ino] = mode
+            if flags & os.O_EXCL:
+                self.owners[os.fstat(fd).st_ino] = self.fsuid
         return fd
 
     def fstat(self, fd):

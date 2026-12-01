@@ -160,43 +160,82 @@ func (s *Server) environmentStorage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.launchRequest(w, r, "storage", func() error {
-		if err := cage.RecoverStorage(s.operationContext(), s.profile, nil); err != nil {
-			return s.failStorageRecovery(err)
-		}
-		current, err := cage.GetStorageLocation(s.profile)
-		if err != nil && !(input.Missing && errors.Is(err, cage.ErrStorageMissing)) {
-			return err
-		}
-		if current.Directory != input.Previous || current.HasEnvironment != input.Migrate || current.Missing != input.Missing {
-			return errors.New("环境或存储位置已改变，请重新打开设置后再选择")
-		}
-		if err = cage.ValidateStorageTarget(s.profile, input.Directory); err != nil {
-			if errors.Is(err, os.ErrPermission) {
-				return errors.New("无法读取或写入所选存储目录，请在当前页面选择有权限的本地文件夹后重试，已有数据已保留")
-			}
-			return err
-		}
-		if err = s.validateStoragePlacement(input.Directory); err != nil {
-			return err
-		}
-		if current.HasEnvironment {
-			if err = s.stopEnvironment(); err != nil {
-				return err
-			}
-		}
-		s.setMessage("正在检查环境存储…")
-		var runtime cage.StorageRuntime
-		_, err = cage.MoveStorageWithRuntime(s.operationContext(), s.profile, input.Directory, current, runtime, func(copied, total int64) {
-			s.setMessage(fmt.Sprintf("正在迁移环境数据 · %.1f / %.1f GiB", float64(copied)/(1<<30), float64(total)/(1<<30)))
-		})
-		if err != nil {
-			if _, recoveryErr := cage.GetStorageLocation(s.profile); errors.Is(recoveryErr, cage.ErrStorageRuntimeRecovery) {
+		return s.withArchiveHistory(func() error {
+			if err := cage.RecoverStorage(s.operationContext(), s.profile, nil); err != nil {
 				return s.failStorageRecovery(err)
 			}
-		}
-		if errors.Is(err, os.ErrPermission) {
-			return errors.New("无法写入所选存储目录。请在当前页面选择有写入权限的本地文件夹后重试，已有数据已保留")
-		}
-		return err
+			current, err := cage.GetStorageLocation(s.profile)
+			if err != nil && !(input.Missing && errors.Is(err, cage.ErrStorageMissing)) {
+				return err
+			}
+			if current.Directory != input.Previous || current.HasEnvironment != input.Migrate || current.Missing != input.Missing {
+				return errors.New("环境或存储位置已改变，请重新打开设置后再选择")
+			}
+			if err = cage.ValidateStorageTarget(s.profile, input.Directory); err != nil {
+				if errors.Is(err, os.ErrPermission) {
+					return errors.New("无法读取或写入所选存储目录，请在当前页面选择有权限的本地文件夹后重试，已有数据已保留")
+				}
+				return err
+			}
+			if err = s.validateStoragePlacement(input.Directory); err != nil {
+				return err
+			}
+			generation := ""
+			if !current.Missing {
+				stamp, err := s.archiveKeyringState(s.operationContext(), true)
+				if err != nil {
+					return err
+				}
+				if stamp.CleanKeyrings {
+					clean, err := activeHostArchivesClean(s.profile, stamp.KeyGeneration)
+					if clean && err == nil {
+						generation = stamp.KeyGeneration
+					}
+				}
+			}
+			if current.HasEnvironment {
+				if err = s.stopEnvironment(); err != nil {
+					return err
+				}
+			}
+			s.setMessage("正在检查环境存储…")
+			var runtime cage.StorageRuntime
+			_, err = cage.MoveStorageUnderHistoryLock(s.operationContext(), s.profile, input.Directory, current, runtime, generation, func(copied, total int64) {
+				s.setMessage(fmt.Sprintf("正在迁移环境数据 · %.1f / %.1f GiB", float64(copied)/(1<<30), float64(total)/(1<<30)))
+			})
+			if err != nil {
+				if _, recoveryErr := cage.GetStorageLocation(s.profile); errors.Is(recoveryErr, cage.ErrStorageRuntimeRecovery) {
+					return s.failStorageRecovery(err)
+				}
+			}
+			if errors.Is(err, os.ErrPermission) {
+				return errors.New("无法写入所选存储目录。请在当前页面选择有写入权限的本地文件夹后重试，已有数据已保留")
+			}
+			return err
+		})
+	})
+}
+
+func (s *Server) deleteStorageBackup(w http.ResponseWriter, r *http.Request) {
+	if !s.localVMStorage() || !s.hasLocalNativeView(r) || !nativeWriteRequest(r) {
+		http.Error(w, "请在本机 Cage 窗口清理存储备份", http.StatusForbidden)
+		return
+	}
+	var input struct {
+		Backup string `json:"backup"`
+	}
+	if !readJSON(w, r, &input) {
+		return
+	}
+	s.launchRequest(w, r, "storage", func() error {
+		return s.withArchiveHistory(func() error {
+			if _, _, _, err := s.archiveAccountState(); err != nil {
+				return err
+			}
+			if err := cage.DeleteStorageBackup(s.profile, input.Backup); err != nil {
+				return err
+			}
+			return s.settleArchiveRemoval(s.operationContext())
+		})
 	})
 }
