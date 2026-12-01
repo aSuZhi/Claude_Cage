@@ -1,5 +1,65 @@
 # Claude Cage 最终增量安全复审与编译放行报告
 
+## 最终签字复审 · 1e0339c5 · 2026-12-01
+
+**[BLOCK] 源码暂缓签字。** 指定的锁版本编译、资产校验和全包回归全部通过。普通 Agent 解锁已停止返回恢复码，noVNC 特权解释器与 SSH 公钥算法自检均已修复。仍有 **2 项 BLOCKER、4 项 MAJOR**。宿主以活动密钥环的迁移结果决定何时销毁退役密钥，遗漏了已移除插件和可还原批次仍依赖的旧口令。两条路径均在一次性样本上确认。
+
+候选为 `security-hardening@1e0339c5024f3950a8182787af9efae7b0191ced`。从 `0f729f62` 到 `b481b368` 只归档报告。写入本章前，工作树干净，报告的 **129,417 字节**与归档 blob `52ccb54f018e963d6f73e67fb1c808f74adf369f` 完全一致，SHA-256 为 `287f2599aa923f30b04efe5e62559fe35b665de2a4b1729128c8c39bf26871c8`。复核范围为 `b481b368..1e0339c5` 的 94 个路径及其实际调用方。以下行号指候选提交。
+
+### 七项历史发现签字核对
+
+| 项目 | 结论 | 证据 |
+| --- | --- | --- |
+| A1 · 迁移清单 | **原共享冲突与默认实例漏项已修，历史插件仍有 R1** | 未移除、未重定向的默认实例纳入待检。插件枚举使用 `os.OpenRoot`，读取清单时按子目录再次固定句柄，核对文件身份、大小和修改时间，拒绝多余 JSON。Windows 共享冲突按 20 ms 间隔在 500 ms 窗口内重试。实测持续独占时 v1 账户字节不变，释放后能纳入插件和默认实例。轮换只扫描当前 `plugins` 目录。 `internal/workbench/account_rekey.go:221`、`internal/workbench/account_rekey.go:250`、`internal/workbench/account_rekey.go:265`、`internal/workbench/account_rekey.go:286`、`internal/hostbridge/plugin_files.go:70`、`internal/workbench/account_rekey_windows_test.go:16`。 |
+| A2 · 改名后同步、回执丢失 | **活动文件上的原故障已闭合，退役仍漏掉可还原副本 R2** | 写入及重试读取都同步已打开的文件，从最近现存目录向上同步至工作 HOME 并回查名称。缺失路径也需同步并再次验证。宿主校验 `CAGE-KEYRING/2` 的作用域、文件身份字段和密文摘要。故障测试中，只要同步继续失败，重读就不发回执。 `internal/workbench/desktop-keyring.py:84`、`internal/workbench/desktop-keyring.py:232`、`internal/workbench/desktop-keyring.py:251`、`internal/workbench/desktop_keyring.go:249`、`internal/workbench/desktop-keyring.test.py:171`。 |
+| A3 · 并发保存与生命周期 | **活动文件的原覆盖窗口已修，批量操作及锁权限仍有 R3、R4、R6** | 三类启动器、会话与停止入口使用同一组锁。换密在持锁后查询单元和活动写入者。助手在已打开文件上取得读租约，原件和候选通过禁止覆盖的改名发布。旧文件备份名记录新旧密文摘要。回归覆盖并发写入方抢先保存及仅备份名称持久化两种情况。 `internal/cage/desktop-lifecycle.sh:9`、`internal/cage/claude_desktop.go:41`、`internal/workbench/desktop-keyring.py:96`、`internal/workbench/desktop-keyring.py:120`、`internal/workbench/desktop-keyring.py:129`、`internal/workbench/desktop-keyring.py:204`。 |
+| A4 · 恢复码换代提示 | **普通解锁已闭合，显式发码的交付仍有 R5** | 带旧恢复授权的 v1 账户升级时清除旧信封，持久置位 `RecoveryReissueRequired`。普通解锁、重启及错误密码均不会清除此提示。编译后的桌面账户菜单、设置页及解锁页均显示了提示。 `internal/workbench/account_rekey.go:369`、`internal/workbench/account_store.go:196`、`internal/workbench/account_store.go:361`、`internal/workbench/account_reissue_test.go:93`、`ui/src/account.jsx:403`、`ui/src/account.jsx:512`。 |
+| A5 · Agent 输出与恢复码权限 | **已闭合** | 创建、生成和恢复重设均在工作负载及转发入口校验原生桌面控制视图。Agent 的命名与通用请求入口都拒绝这三项。转发旧版本普通解锁成功响应时先按公开状态结构重建 JSON，再输出或保存。普通解锁回归验证响应没有恢复码字段或旧码。 `internal/workbench/account.go:12`、`internal/workbench/account.go:18`、`internal/workbench/account.go:55`、`internal/workbench/agent_transport.go:89`、`internal/workbench/agent_transport.go:140`、`internal/workbench/agent_transport.go:195`、`internal/workbench/remote_gateway.go:325`、`internal/workbench/remote_gateway.go:404`。 |
+| C1 · 特权 Python | **已闭合** | 从本轮 `cage.exe` 实际导出的 services 脚本第 12160 行确认，noVNC 补丁使用 `sudo /usr/bin/env -C / /usr/bin/python3 -I -`。services 与 tools 最终脚本均通过语法检查。生成脚本隔离回归及拒绝缺失边界的对照用例均通过。 `internal/cage/guest.go:225`、`internal/cage/guest-start.sh:206`、`deploy/cloud/build-guest.sh:110`、`internal/workbench/privileged_python_test.go:42`、`internal/workbench/privileged_python_test.go:103`。 |
+| E1 · SSH 算法边界 | **已闭合** | 三角色各检查四个来源。算法清单须唯一、可解析、允许实际公钥，出现任何指定后缀的证书算法即拒绝。RSA 公钥按 SHA-2 签名算法核对。Lima 从已校验的密钥对取类型，容器传入本机私钥导出的公钥类型。仓内策略回归验证了十二个上下文，并拒绝缺少部署算法及混入证书算法的有效配置夹具。 `internal/cage/guest-control.sh:187`、`internal/cage/guest-control.sh:202`、`internal/cage/guest-control.sh:223`、`internal/cage/guest-control.sh:240`、`internal/vm/lima.go:756`、`internal/containerenv/access.go:39`、`internal/containerenv/access.go:81`、`internal/cage/control_policy_test.go:65`。 |
+
+### 阻止签字的发现与修复落点
+
+**R1 · BLOCKER　移除后重装的插件 Desktop 无法解锁原有密钥环。** 正常移除会把插件清单保存在宿主 `plugins-removed`，产品保留客机用户目录中的登录数据。迁移只枚举当前已安装清单。独立测试先移除有效插件，确认其宿主归档清单仍在，再升级账户并完成唯一剩余的默认作用域。重装相同插件和应用 ID 后，宿主直接发放新口令，换密回调调用 0 次，原 GNOME 样本不能用该口令解密。应按宿主可验证的移除或替换记录保留相应作用域，在核验旧集合已迁移或已明确删除后再退役。归档清单仅供读取元数据，无需启动归档插件。 `internal/workbench/host_tools_api.go:284`、`internal/workbench/host_tools_api.go:292`、`internal/workbench/host_tools_api.go:504`、`internal/workbench/linux-app-remove.sh:65`、`internal/workbench/desktop_apps.go:54`、`internal/workbench/account_rekey.go:265`、`internal/workbench/desktop_keyring.go:222`。
+
+**R2 · BLOCKER　设备重置保留的历史密钥环在恢复后只认已退役口令。** 可恢复重置把默认密钥环和账号 Desktop 目录移入恢复批次，恢复时将原字节移回。宿主待办只记录作用域，不记录其中仍可恢复的密钥环副本。独立测试先归档一个旧账户的 GNOME 密文样本，再成功迁移同一账户的另一个活动样本。随后用产品的可恢复重置腾出原位置，恢复第一个样本。恢复报告成功，原始密文逐字节一致，仅旧口令可以打开，宿主的退役信封已清除。测试使用生产 Go 换密状态机、Python 重置和还原函数。SSH 回执由夹具提供，所有操作依次完成。应在退役判定中计入可还原批次及其密钥代际，迁移或经用户明确丢弃相关副本后再清除退役材料。 `internal/workbench/device_reset.py:144`、`internal/workbench/device_reset.py:204`、`internal/workbench/device_reset.py:464`、`internal/workbench/device_reset.py:549`、`internal/workbench/desktop_keyring.go:230`、`internal/workbench/desktop_keyring.go:334`。
+
+**R3 · MAJOR　停止 Desktop 失败后，批量重置与还原仍移动数据并报告成功。** 长期运行的服务取得实例共享锁后关闭批量锁描述符。批量操作能取得总锁，随后依赖 systemd 停服。现有枚举和停止命令均忽略失败，移动前也不复核单元状态。将服务管理器的枚举与停止都设为失败后，生产函数仍移动了临时文件，重置和还原均返回 `ok`。实际服务继续写入时，备份可能不一致。应区分已确认不存在的单元与枚举、停服失败，确认相关服务和写入者已退出后才移动文件。 `internal/cage/desktop-lifecycle.sh:23`、`internal/workbench/device_reset.py:272`、`internal/workbench/device_reset.py:316`、`internal/workbench/device_reset.py:417`、`internal/workbench/device_reset.py:526`、`internal/workbench/device_reset.py:622`。
+
+**R4 · MAJOR　同一 Guest 中的无关 UID 也有权限占用 Desktop 生命周期锁。** 锁目录创建并校验为 root 所有、模式 `0755`。正式实现本身以只读方式打开这些目录，再在描述符上取得共享或排他 `flock`。在 Linux 本地 `/run` 文件系统上，无关 UID 也具有同样的打开权限，持有总锁可阻止正常启动、换密及批量重置。这个结论来自权限位、文件打开方式及锁调用的静态核对，影响为 Guest 内可用性。应把锁放在仅 root 和受信工作账号可访问的目录，或通过受控服务交接锁描述符，并验证浏览器等其他服务身份没有访问权限。 `internal/cage/desktop-lifecycle.sh:4`、`internal/cage/desktop-lifecycle.sh:16`、`internal/cage/desktop-lifecycle.sh:20`、`internal/cage/desktop-lifecycle.sh:22`、`internal/workbench/device_reset.py:617`、`internal/cage/guest-services.sh:103`。
+
+**R5 · MAJOR　原生窗口未收到任何恢复码字节时，重新登记提示仍会消失。** 显式发码先写新信封及待办，再清除待办，随后 HTTP 处理器才写响应。UI 的“我已安全保存”只更新页面状态。一次性 v1 账户完成普通解锁后，在合法原生生成请求的响应写入处模拟连接关闭，实际交付 0 字节。重开同一账户后 `recovery_ready=true`、`recovery_reissue_required=false`。用户仍可凭密码重新生成。该故障发生在显式发码阶段，普通 Agent 解锁的输出已通过 A5 核验。应让既有“已安全保存”操作确认对应的发码代际，未确认时重开仍显示待办，无需持久保存明文。 `internal/workbench/account_recovery.go:66`、`internal/workbench/account_recovery.go:76`、`internal/workbench/account.go:154`、`internal/workbench/server.go:783`、`ui/src/account.jsx:137`、`ui/src/account.jsx:449`。
+
+**R6 · MAJOR　可恢复重置的特权文件操作没有固定备份根目录。** 本轮新增的总锁包住了一条既有 root 路径。备份根位于工作用户可改名的 HOME 下，首次准备时通过路径执行 `mkdir(exist_ok=True)`、`chmod`，没有先用不跟随链接的句柄验证目录及属主。还原时，路径检查从该备份根的子项开始。总锁只能约束遵守协议的程序。若工作用户目录中的备份根已被替换，特权操作可能作用于预期备份树以外的 Guest 文件。本项为静态发现，未执行越权文件操作。应把新备份根放入 root 管理的父目录，通过已验证的目录句柄访问、改权限和移动，并在接纳旧备份前验证目录身份与清单。 `internal/workbench/device_reset.go:286`、`internal/workbench/device_reset.py:69`、`internal/workbench/device_reset.py:204`、`internal/workbench/device_reset.py:429`、`internal/workbench/device_reset.py:517`、`internal/workbench/device_reset.py:623`。
+
+### 离线编译、资产与回归实测
+
+| 验收项 | 结果 |
+| --- | --- |
+| Go 联编与全包回归 | Windows/amd64，Go 1.27.4。`go build -mod=readonly . ./cmd/... ./internal/...` 退出 0。`go test -mod=readonly -count=1 -json . ./cmd/... ./internal/... ./www/support` 首轮退出 0，`-json` 用于计数。**49 个包通过、8 个包无测试文件、0 失败**。顶层用例 1,600 通过、122 跳过。另以本次控制器启用默认跳过的移动端隔离工作台回环测试，实测通过。 |
+| UI 与交互 | Node 24.13.0。原样 `npm --prefix ui test` **318/318 通过，0 跳过**。独立临时副本按锁离线安装依赖，执行 noVNC、xterm、Vite 及完整性校验。PATH 中缺少 uv，使用本机 Python 执行同一 noVNC 补丁。**36 个文件**的名称与 SHA-256 逐一匹配，两份完整性清单均相符。使用本地无头 Chromium 运行仓内页面回归，桌面重新登记提示、法语字典和俄语手机入口均通过，外部页面请求 0。 |
+| 控制器与 Guest 资产 | 临时 `cage.exe verify-vm-assets`、`cage.exe verify-web-assets` 均退出 0。控制器记录完整候选提交和 `vcs.modified=false`。三份 gzip 均在该控制器中找到，解压后与正式参数重建的程序逐字节一致。127 个 Lima 模板与 Git 内容一致，其中 24 个按链接目标核验。 |
+| Windows 原生壳 | .NET SDK 10.0.404。`dotnet build desktop/windows/Cage.Windows.csproj -c Release -r win-x64 --no-restore -p:EnableWindowsTargeting=true -t:Rebuild` 退出 0，**0 警告、0 错误**。NuGet 读取器计算的 WebView2 1.0.4314.35、ILLink 10.0.15 包内容摘要和还原资产图均与锁文件一致。 |
+| 平台边界 | 同范围 Linux/amd64 生产包及含 Linux 专属用例的 cage、workbench 测试程序交叉编译通过。密钥环 Python 套件在 Windows 实际执行 6 项通过，真实 procfs、flock 的 2 项按平台跳过。11 份变更 shell 和 10 份 Python 源文件通过语法检查。 |
+
+| 内嵌 Linux 程序 | 解压后的 SHA-256 | 来源证据 |
+| --- | --- | --- |
+| Lima guestagent · amd64 | `3432b29b173cbb81507ff15a0681ed5ededc540c6c42b438b64acb60b2a80992` | 该依赖模块命令自身未内嵌 VCS 标记，产物与干净候选重建逐字节相同。 |
+| tailnet · amd64 | `2486c4ce9bdbac0675a38f6787b37ca47670b19cd2ff9cb912ea78f4f826583e` | 重建一致，内嵌候选提交，`vcs.modified=false`。 |
+| tailnet · arm64 | `558774469465c73d2b9b99db13aa8905dd74d3649633203292d72bffe7bb45be` | 重建一致，内嵌候选提交，`vcs.modified=false`。 |
+
+**锁序及测试边界。** 宿主在账户锁和磁盘锁外等待 SSH，回写前重验账户 epoch 与磁盘代际。Guest 常规顺序为总锁、实例锁、转换锁或集合句柄，本轮未确认受管启动和停止互相永久等待。此次确认的是 R3 的停服判定、R4 的锁权限及 R6 的备份目录边界。新增固定账户样本只由测试及 smoke 脚本引用，临时生产控制器中未检出该样本原文或其测试密码字面量。增量审查未发现新增生产调试授权开关或非预期公网目的地。 `internal/workbench/desktop_keyring.go:217`、`internal/workbench/desktop_keyring.go:233`、`internal/cage/desktop-lifecycle.sh:14`、`internal/cage/desktop-lifecycle.sh:28`。
+
+### 真机打包与部署验收清单
+
+- [ ] Windows 构建副本物化 26 个 Git 链接，准备 MSYS2 UCRT64、7-Zip、QEMU 源码及依赖、NSIS 和 WebView2 Runtime。执行 `build-windows.ps1`、`package-windows.ps1` 及安装、启动、并存、卸载自检。
+- [ ] 真实 Debian 13 的 Lima 和 rootless 容器分别冷启动新装及 v1 环境。用真实 GNOME 集合验证默认、账号、插件 Desktop 的启停、并发保存、SSH 中断、断电重启、插件重装和旧批次恢复。检查真实 procfs 可见性及底层文件系统读租约。仓内 GNOME 测试替换了服务、进程与锁位置检查。 `internal/workbench/desktop_keyring_linux_test.go:45`、`internal/workbench/desktop-keyring-users.py:52`。
+- [ ] 用实际部署的公钥执行三角色、四来源的 `sshd -T -C` 并建立连接。以工作用户、浏览器及系统账号核实锁权限，确认停服失败时不移动数据，验证无关进程存活时仍能在现有容器权限边界内完成正常迁移。
+
+本轮使用本机锁定缓存，设置 `GOTOOLCHAIN=local`、`GOPROXY=off`、`GOSUMDB=off`、`GOVCS=*:off`。Git Bash 位于 System32 前，TEMP、TMP、GOTMPDIR 均指向 AppData 外的无空格短目录。全程无公网请求，未使用真实账户凭据。真机打包及 Debian 冷启动留待部署验收，本次 BLOCK 由上述代码问题决定。仓库仅更新本报告，未创建提交。以下保留上轮归档原文。
+
+---
+
 ## 最终签字复审 · 0f729f62 · 2026-12-01
 
 **[BLOCK] 源码暂缓签字。** 指定的 Go、UI、C# 离线构建与回归全部通过。新版本已停止向 Desktop 发送宿主主密钥，Lima 自动启动和中继 EOF 租约也已修复。仍有 **3 项 BLOCKER、4 项 MAJOR**。其中两种迁移故障会使已有密钥环失去可用口令。另一个阻断项是 Guest 服务安装与更新时仍从工作用户目录启动特权 Python。
