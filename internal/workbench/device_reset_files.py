@@ -106,15 +106,17 @@ class Directory:
         finally:
             os.close(fd)
 
-    def read_manifest(self, owner):
-        fd = os.open("manifest.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
+    def read_manifest(self, owner, name="manifest.json"):
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
         with os.fdopen(fd, "rb") as f:
             before = os.fstat(fd)
             self.check_mount(fd, before)
-            if not stat.S_ISREG(before.st_mode) or before.st_uid != owner or before.st_nlink != 1 or before.st_mode & 0o077 or before.st_size > MANIFEST_LIMIT:
+            mode = before.st_mode
+            unsafe_mode = (mode & 0o022 or mode & 0o600 != 0o600) if name == "manifest.json.tmp" else mode & 0o077
+            if not stat.S_ISREG(mode) or before.st_uid != owner or before.st_nlink != 1 or unsafe_mode or before.st_size > MANIFEST_LIMIT:
                 raise Refused("unsafe_manifest")
             raw = f.read(MANIFEST_LIMIT + 1)
-            after = self.stat("manifest.json")
+            after = self.stat(name)
             if len(raw) != before.st_size or not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns:
                 raise Refused("manifest_changed")
             def unique_members(pairs):
@@ -122,7 +124,7 @@ class Directory:
                 if len(values) != len(pairs):
                     raise Refused("duplicate_manifest_member")
                 return values
-            return json.loads(raw, object_pairs_hook=unique_members)
+            return json.loads(raw, object_pairs_hook=unique_members), before
 
     def manifest_stage(self, name, owner):
         st = self.stat(name)
@@ -135,13 +137,21 @@ class Directory:
                 raise Refused("unsafe_manifest_stage")
             return pinned
 
+    def check_journal_name(self, name, expected):
+        try:
+            current = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
+        except FileNotFoundError:
+            if expected is None:
+                return
+            raise Refused("manifest_stage_changed")
+        if expected is None or not os.path.samestat(expected, current) or expected.st_ctime_ns != current.st_ctime_ns:
+            raise Refused("manifest_stage_changed")
+
     def unlink_stages(self, files, owner):
         self.verify()
         with file_identity(owner):
             for name, st in files.items():
-                current = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
-                if not os.path.samestat(st, current) or current.st_ctime_ns != st.st_ctime_ns:
-                    raise Refused("manifest_stage_changed")
+                self.check_journal_name(name, st)
                 os.unlink(name, dir_fd=self.fd)
         if files:
             self.sync()

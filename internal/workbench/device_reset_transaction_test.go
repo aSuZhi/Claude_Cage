@@ -3,12 +3,15 @@ package workbench
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/containerenv"
+	"github.com/Lee-xeo/Claude-Cage/internal/durable"
 	"github.com/Lee-xeo/Claude-Cage/internal/guestprofile"
 	"github.com/lima-vm/lima/v2/pkg/guestidentity"
 )
@@ -18,6 +21,185 @@ type memoryArchiveRuntime struct {
 	names    map[string]string
 	mode     string
 	restores []string
+}
+
+type lostRebuildReceipt struct {
+	memoryArchiveRuntime
+	cancel context.CancelFunc
+	lost   bool
+}
+
+func (r *lostRebuildReceipt) ArchiveCurrentIf(ctx context.Context, id, original string) (string, error) {
+	if _, err := r.memoryArchiveRuntime.ArchiveCurrentIf(ctx, id, original); err != nil {
+		return "", err
+	}
+	r.lost = true
+	r.cancel()
+	return "", errors.New("rename reply lost")
+}
+func (r *lostRebuildReceipt) State(ctx context.Context) (containerenv.State, error) {
+	if r.lost && (ctx.Err() != nil || r.mode == "state-failure") {
+		return containerenv.State{}, errors.New("state unavailable")
+	}
+	return r.memoryArchiveRuntime.State(ctx)
+}
+func (r *lostRebuildReceipt) ArchiveContainerID(ctx context.Context, id string) (string, error) {
+	if r.lost && (ctx.Err() != nil || r.mode == "archive-failure") {
+		return "", errors.New("archive unavailable")
+	}
+	return r.memoryArchiveRuntime.ArchiveContainerID(ctx, id)
+}
+func (r *lostRebuildReceipt) RestoreArchive(ctx context.Context, id string) error {
+	if r.mode == "false-success" {
+		return nil
+	}
+	return r.RestoreIntoVacantName(ctx, id, "A")
+}
+func (*lostRebuildReceipt) PrepareFresh(context.Context, *guestprofile.Profile, *guestidentity.Identity, io.Writer) error {
+	panic("unexpected guest creation after a lost reply")
+}
+func (*lostRebuildReceipt) DeleteArchive(context.Context, string) error { panic("unexpected deletion") }
+
+func TestContainerRebuildVerifiesLostRenameReceipt(t *testing.T) {
+	const id = "ab123456"
+	for _, mode := range []string{"compensate", "state-failure", "archive-failure", "false-success", "profile-sync"} {
+		t.Run(mode, func(t *testing.T) {
+			s := testServer(t)
+			s.deviceReset.stopEnv = func() error { return nil }
+			p, err := guestprofile.Create(s.profile, guestprofile.Options{Hostname: "ORIGINAL"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			engine := &lostRebuildReceipt{memoryArchiveRuntime: memoryArchiveRuntime{active: "A", names: map[string]string{}, mode: mode}, cancel: cancel}
+			if mode == "profile-sync" {
+				syncDir := durable.SyncDir
+				durable.SyncDir = func(path string) error {
+					if path == s.profile && engine.lost {
+						return errors.New("profile directory flush failed")
+					}
+					return syncDir(path)
+				}
+				t.Cleanup(func() { durable.SyncDir = syncDir })
+			}
+			manifest := deviceResetArchive{ID: id, State: "staging", RuntimeKind: "container"}
+			if err = s.executeContainerRebuild(ctx, engine, p, deviceResetSummary{}, manifest, false); err == nil {
+				t.Fatal("lost reply was reported as success")
+			}
+			if !engine.lost {
+				t.Fatal("did not reach the engine rename")
+			}
+			dir := filepath.Join(s.deviceResetArchivesRoot(), id)
+			if mode == "compensate" {
+				if engine.active != "A" || len(engine.names) != 0 || !slices.Equal(engine.restores, []string{"A"}) {
+					t.Fatalf("wrong final engine state: %+v", engine)
+				}
+				q, err := guestprofile.Load(s.profile)
+				if err != nil || q == nil || q.Hostname != "ORIGINAL" {
+					t.Fatalf("old profile not restored: %v %v", q, err)
+				}
+				if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+					t.Fatal("intent not cleared after verification", err)
+				}
+			} else if mode == "profile-sync" {
+				intent, err := s.hostArchive(id)
+				if err != nil || intent.State != "staging" || engine.active != "A" {
+					t.Fatal("unsynced profile acknowledged", intent, err, engine)
+				}
+			} else {
+				intent, err := s.hostArchive(id)
+				if err != nil || intent.State != "staging" || intent.ContainerArchiveID != id || !intent.HasGuestProfile || engine.names[id] != "A" {
+					t.Fatalf("lost archive intent: %+v %v", intent, err)
+				}
+				q, err := guestprofile.Load(dir)
+				if err != nil || q == nil || q.Hostname != "ORIGINAL" {
+					t.Fatalf("lost saved profile: %v %v", q, err)
+				}
+			}
+		})
+	}
+}
+
+func TestContainerArchiveProfileOnlyRoundTrip(t *testing.T) {
+	const src, first, second = "12345678", "87654321", "beef1234"
+	gen := strings.Repeat("d", 64)
+	for _, action := range []string{"restore", "delete", "profile-sync"} {
+		t.Run(action, func(t *testing.T) {
+			s := testServer(t)
+			e := &memoryArchiveRuntime{names: map[string]string{src: "B"}}
+			root := s.deviceResetArchivesRoot()
+			archivedDir := filepath.Join(root, src)
+			if err := os.MkdirAll(archivedDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			for dir, name := range map[string]string{s.profile: "PROFILE-A", archivedDir: "PROFILE-B"} {
+				if _, err := guestprofile.Create(dir, guestprofile.Options{Hostname: name}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m := deviceResetArchive{ID: src, State: "ready", RuntimeKind: "container", ContainerArchiveID: src, HasGuestProfile: true}
+			if err := saveArchiveManifest(archivedDir, m); err != nil {
+				t.Fatal(err)
+			}
+			stamp := deviceResetArchive{KeyGeneration: gen, LegacyScopes: []string{"default"}}
+			swap := func(m deviceResetArchive, id string) error {
+				return s.withArchiveHistory(func() error { return s.swapContainerArchive(t.Context(), e, m, stamp, id) })
+			}
+			if action == "profile-sync" {
+				syncDir := durable.SyncDir
+				durable.SyncDir = func(path string) error {
+					if path == s.profile && e.active == "B" {
+						return errors.New("profile directory flush failed")
+					}
+					return syncDir(path)
+				}
+				t.Cleanup(func() { durable.SyncDir = syncDir })
+				if err := swap(m, first); err == nil {
+					t.Fatal("unsynced profile published")
+				}
+				a, errA := guestprofile.Load(s.profile)
+				b, errB := guestprofile.Load(archivedDir)
+				if errA != nil || errB != nil || a == nil || b == nil || a.Hostname != "PROFILE-A" || b.Hostname != "PROFILE-B" || e.active != "" || e.names[src] != "B" {
+					t.Fatal("failed rollback", a, b, errA, errB, e)
+				}
+				return
+			}
+			if err := swap(m, first); err != nil {
+				t.Fatal(err)
+			}
+			m, err := s.hostArchive(first)
+			if err != nil || !m.HasGuestProfile || m.ContainerArchiveID != "" || !m.cleanFor(gen) || m.Bytes == 0 || len(m.LegacyScopes) != 0 {
+				t.Fatalf("unusable profile-only backup: %+v %v", m, err)
+			}
+			if e.active != "B" || len(e.names) != 0 {
+				t.Fatalf("unexpected engine state: %+v", e)
+			}
+			if clean, err := hostArchivesClean(s.profile, gen); !clean || err != nil {
+				t.Fatal(clean, err)
+			}
+			if action == "delete" {
+				if err := s.deleteDeviceArchive(t.Context(), first); err != nil {
+					t.Fatal(err)
+				}
+				if dirs, err := os.ReadDir(root); err != nil || len(dirs) != 0 || e.active != "B" {
+					t.Fatal(dirs, err, e)
+				}
+				return
+			}
+			if err = swap(m, second); err != nil {
+				t.Fatal(err)
+			}
+			p, err := guestprofile.Load(s.profile)
+			if err != nil || p == nil || p.Hostname != "PROFILE-A" || e.active != "" || e.names[second] != "B" {
+				t.Fatal(p, err, e)
+			}
+			b, err := s.hostArchive(second)
+			if err != nil || b.State != "ready" || b.ContainerArchiveID != second || !b.HasGuestProfile {
+				t.Fatal(b, err)
+			}
+		})
+	}
 }
 
 func (r *memoryArchiveRuntime) State(context.Context) (containerenv.State, error) {

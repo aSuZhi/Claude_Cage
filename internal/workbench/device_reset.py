@@ -261,7 +261,42 @@ class DeviceResetter:
                         pass
 
     def manifest(self, batch, owner, legacy, *, cleanup=False):
-        data = batch.read_manifest(self.control_owner(batch, "manifest.json", legacy))
+        tmp = "manifest.json.tmp"
+        staged = None
+        previous = []
+        if legacy and tmp in batch.names():
+            try:
+                data, staged = batch.read_manifest(owner, tmp)
+                if (type(data["version"]) != int or data["version"] != 1 or not data["entries"]
+                        or type(data["created_at"]) != int or not isinstance(data["previous_hostname"], str)
+                        or set(data["item_ids"]) != {e["item_id"] for e in data["entries"]}):
+                    raise Refused("invalid_v1_journal")
+                committed = None
+                if "manifest.json" in batch.names():
+                    old, committed = batch.read_manifest(self.control_owner(batch, "manifest.json", True))
+                    previous = old["entries"]
+                    if (old["version"] != 1 or not isinstance(previous, list)
+                            or old["previous_hostname"] != data["previous_hostname"]
+                            or len(previous) != len({e["stored"] for e in previous})
+                            or set(old["item_ids"]) != {e["item_id"] for e in previous}
+                            or not all(entry in data["entries"] for entry in previous)):
+                        raise Refused("conflicting_v1_journals")
+                stages = self.check_manifest(batch, owner, legacy, data, previous)
+                batch.check_journal_name("manifest.json", committed)
+                batch.check_journal_name(tmp, staged)
+            except (KeyError, TypeError, ValueError, RecursionError, OSError, Refused) as exc:
+                raise Refused("ambiguous_legacy_manifest_tmp") from exc
+        else:
+            data, _ = batch.read_manifest(self.control_owner(batch, "manifest.json", legacy))
+            stages = self.check_manifest(batch, owner, legacy, data, None)
+        if cleanup:
+            if staged is not None:
+                batch.write_manifest(data, owner)
+                stages[tmp] = staged
+            batch.unlink_stages(stages, owner)
+        return data
+
+    def check_manifest(self, batch, owner, legacy, data, previous):
         entries, ids = data.get("entries"), data.get("item_ids")
         if (data.get("version") not in (1, 2) or not isinstance(entries, list) or len(entries) > 128
                 or not isinstance(ids, list) or any(i not in TARGET_IDS for i in ids)):
@@ -272,8 +307,15 @@ class DeviceResetter:
             if kind not in ids or not re.fullmatch(re.escape(kind) + r"/[0-9]{1,3}", key):
                 raise Refused("invalid_manifest_entry")
             root = {"work": self.work_home, "browser": self.browser_home}.get(entry["root"])
-            if (root, Path(entry["original"])) not in target_paths(self.work_home, self.browser_home)[kind]:
+            original = Path(entry["original"])
+            paths = target_paths(self.work_home, self.browser_home)[kind]
+            if (root, original) not in paths:
                 raise Refused("unknown_restore_target")
+            if previous is not None:
+                if key != f"{kind}/{paths.index((root, original))}":
+                    raise Refused("invalid_v1_payload_index")
+                if entry not in previous:
+                    self.confirm_original_absent(root, original)
             if key in stored or entry["original"] in originals:
                 raise Refused("duplicate_restore_target")
             # Validate the entire payload, including hard-to-see nested
@@ -283,14 +325,15 @@ class DeviceResetter:
                 try:
                     bucket.stat(index)
                 except FileNotFoundError:
-                    pass  # a durable move intent may still be at its original name
+                    if previous is not None:
+                        raise Refused("missing_v1_payload")
                 else:
                     self.validate_payload(bucket, index, self.owners[root])
             stored.add(key)
             originals.add(entry["original"])
-        stages = {}
+        stages, observed = {}, set()
         for name in batch.names():
-            if name == "manifest.json":
+            if name == "manifest.json" or previous is not None and name == "manifest.json.tmp":
                 continue
             if re.fullmatch(r"\.manifest-[0-9a-f]{32}", name):
                 stages[name] = batch.manifest_stage(name, owner)
@@ -298,16 +341,36 @@ class DeviceResetter:
             if name not in TARGET_IDS:
                 raise Refused("unlisted_batch_data")
             with self.bucket(batch, name, legacy) as bucket:
-                if any(name + "/" + item not in stored for item in bucket.names()):
+                items = {name + "/" + item for item in bucket.names()}
+                if not items <= stored:
                     raise Refused("unlisted_batch_payload")
+                observed.update(items)
+        if previous is not None and observed != stored:
+            raise Refused("missing_v1_payload")
         if legacy or data["version"] == 1:
             data.pop("key_generation", None)
             data.pop("clean_scopes", None)
         elif not isinstance(data.get("clean_scopes"), list) or any(not isinstance(s,str) or not re.fullmatch("default|account:[0-9a-f]{24}",s) for s in data["clean_scopes"]):
             raise Refused("invalid_manifest_generation")
-        if cleanup:
-            batch.unlink_stages(stages, owner)
-        return data
+        return stages
+
+    def confirm_original_absent(self, root, original):
+        with self.home(root) as parent, ExitStack() as stack:
+            parts = original.relative_to(root).parts
+            for index, name in enumerate(parts):
+                try:
+                    parent.stat(name)
+                except FileNotFoundError:
+                    parent.sync()
+                    try:
+                        parent.stat(name)
+                    except FileNotFoundError:
+                        return
+                    break
+                if index == len(parts) - 1:
+                    break
+                parent = stack.enter_context(parent.child(name, self.owners[root]))
+            raise Refused("original_v1_payload_exists")
 
     def validate_payload(self, parent, name, owner):
         for _ in walk_entry(parent, name, owner=owner):
@@ -328,7 +391,7 @@ class DeviceResetter:
                 raise
             if name == "manifest.json":
                 try:
-                    journal = batch.read_manifest(self.root_uid)
+                    journal, _ = batch.read_manifest(self.root_uid)
                 except ValueError:
                     return None
                 if not isinstance(journal, dict) or journal.get("entries") != [] or journal.get("item_ids") != []:

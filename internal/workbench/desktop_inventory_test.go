@@ -3,6 +3,7 @@ package workbench
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -185,6 +186,161 @@ func TestKeyringInventoryRequiresCanonicalActiveScopeReceipt(t *testing.T) {
 		if (err != nil) != tc.wantErr || (got.ActiveScopes != nil) != tc.wantPresent {
 			t.Errorf("receipt %q: %+v %v", tc.fields, got, err)
 		}
+	}
+}
+
+func TestUpgradeInventoriesUnregisteredActiveCollection(t *testing.T) {
+	for _, mode := range []string{"first-unlock", "new-archive", "old-in-flight", "previously-scanned"} {
+		t.Run(mode, func(t *testing.T) {
+			s := testServer(t)
+			a, old, _ := legacyProfileAt(t, s.profile)
+			s.account = a
+			_, instance, _ := seedFakeLimaEnvironment(t, s.profile, "LEGACY")
+			id := strings.Repeat("5", 24)
+			scope := "account:" + id
+			keyring := filepath.Join(instance, "home/work/.local/share/desktop-profiles", id, "home/.local/share/keyrings/login.keyring")
+			for _, dir := range []string{filepath.Dir(keyring), filepath.Join(instance, "var/lib/dbus"), filepath.Join(instance, "home/browser")} {
+				if err := os.MkdirAll(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(keyring, oldCollection(t, old), 0600); err != nil {
+				t.Fatal(err)
+			}
+			roster := claudeAccountList{Accounts: []claudeAccount{{ID: id, DesktopInstanceID: id}}}
+			if err := s.saveClaudeAccounts(roster); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.deleteClaudeAccount(t.Context(), id); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.unlock(legacyTestPassword); err != nil {
+				t.Fatal(err)
+			}
+			gen := a.batchGenerationLocked()
+			if mode == "old-in-flight" || mode == "previously-scanned" {
+				r := *a.record
+				m := *r.DesktopMigration
+				if mode == "old-in-flight" {
+					m.InventoryVersion = 1
+				}
+				m.InventoryPending, m.ActiveCleanGeneration = false, gen
+				m.Pending, m.Settled = nil, []string{"default"}
+				r.DesktopMigration = &m
+				if err := a.saveRecord(&r); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				a, err = loadLocalAccount(s.profile)
+				if err != nil {
+					t.Fatal(err)
+				}
+				s.account = a
+				if err := a.unlock(legacyTestPassword); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "old-in-flight" {
+					stamp, err := s.archiveKeyringState(t.Context(), false)
+					if err != nil || stamp.InventoryVersion != 0 || stamp.CleanKeyrings || !a.record.DesktopMigration.InventoryPending {
+						t.Fatal("old cached proof survived restart", stamp, err)
+					}
+				}
+			}
+			s.deviceReset.runGuestReset = fixtureGuestResetRPC(t, instance)
+			var writes int
+			absent := fixtureCollection(filepath.Join(instance, "absent"), &writes)
+			check := func() {
+				t.Helper()
+				if _, err := a.desktopKey(t.Context(), "default", absent, s.keyringHistory); err != nil {
+					t.Fatal(err)
+				}
+				m := a.record.DesktopMigration
+				if m == nil || !m.InventoryPending || m.ActiveCleanGeneration != "" || slices.Contains(m.Known, scope) {
+					t.Fatal("lost inventory hold or authorized unknown account", m)
+				}
+				s.ready = true
+				stamp, err := s.archiveKeyringState(t.Context(), true)
+				if err != nil || stamp.InventoryVersion != 0 || stamp.CleanKeyrings {
+					t.Fatal(stamp, err)
+				}
+			}
+			check()
+			if mode == "new-archive" {
+				s.deviceReset.stopEnv = func() error { s.ready = false; return nil }
+				s.deviceReset.startEnv = func(bool) error { return os.MkdirAll(instance, 0700) }
+				if err := s.executeRebuildDeviceReset(guestprofile.Options{}, false); err != nil {
+					t.Fatal(err)
+				}
+				archives := s.listDeviceResetArchives()
+				if len(archives) != 1 || archives[0].InventoryVersion != 0 || archives[0].CleanKeyrings {
+					t.Fatal(archives)
+				}
+				if _, err := a.desktopKey(t.Context(), "default", absent, emptyKeyringHistory); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.restoreDeviceArchive(archives[0].ID); err != nil {
+					t.Fatal(err)
+				}
+				check()
+			}
+			if err := s.saveClaudeAccounts(roster); err != nil {
+				t.Fatal(err)
+			}
+			key, err := a.desktopKey(t.Context(), scope, fixtureCollection(keyring, &writes), s.keyringHistory)
+			if err != nil || writes != 1 || a.record.DesktopMigration != nil {
+				t.Fatal("re-registration did not settle collection", err, writes)
+			}
+			assertRecoveredItem(t, keyring, key, old)
+		})
+	}
+}
+
+func TestPriorCleanArchiveCanBeRestoredOrDeleted(t *testing.T) {
+	for _, action := range []string{"restore", "delete"} {
+		t.Run(action, func(t *testing.T) {
+			s := testServer(t)
+			a, _, _ := legacyProfileAt(t, s.profile)
+			s.account = a
+			_, instance, _ := seedFakeLimaEnvironment(t, s.profile, "OLD")
+			s.deviceReset.stopEnv = func() error { return nil }
+			s.deviceReset.startEnv = func(bool) error { return os.MkdirAll(instance, 0700) }
+			if err := s.executeRebuildDeviceReset(guestprofile.Options{}, false); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.unlock(legacyTestPassword); err != nil {
+				t.Fatal(err)
+			}
+			m := s.listDeviceResetArchives()[0]
+			// 6f43964c wrote a clean generation without inventory_version.
+			oldTag := deriveAccountKey(a.key, "Cage device reset keyring generation v2")
+			m.InventoryVersion, m.CleanKeyrings, m.KeyGeneration, m.LegacyScopes = 0, true, hex.EncodeToString(oldTag), nil
+			if err := saveArchiveManifest(filepath.Join(s.deviceResetArchivesRoot(), m.ID), m); err != nil {
+				t.Fatal(err)
+			}
+			archives := s.listDeviceResetArchives()
+			if len(archives) != 1 || archives[0].State != "ready" || archives[0].cleanFor(m.KeyGeneration) {
+				t.Fatal(archives)
+			}
+			if action == "delete" {
+				if err := s.deleteDeviceArchive(t.Context(), m.ID); err != nil || len(s.listDeviceResetArchives()) != 0 {
+					t.Fatal(err)
+				}
+				return
+			}
+			var writes int
+			if _, err := a.desktopKey(t.Context(), "default", fixtureCollection(filepath.Join(instance, "absent"), &writes), emptyKeyringHistory); err != nil {
+				t.Fatal(err)
+			}
+			if a.record.DesktopMigration == nil || a.record.DesktopMigration.InventoryPending {
+				t.Fatal("old archive mishandled during retirement")
+			}
+			if err := s.restoreDeviceArchive(m.ID); err != nil {
+				t.Fatal(err)
+			}
+			if m := a.record.DesktopMigration; m == nil || !m.InventoryPending || !slices.Contains(m.Pending, "default") {
+				t.Fatal("old archive was not rearmed", m)
+			}
+		})
 	}
 }
 

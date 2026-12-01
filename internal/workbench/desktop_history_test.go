@@ -140,7 +140,7 @@ func TestRecoverableBatchOutlivesActiveKeyringMigration(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		legacy, account bool
-	}{{"protected", false, false}, {"legacy", true, false}, {"account-in-legacy-batch", true, true}} {
+	}{{"protected", false, false}, {"legacy", true, false}, {"account-in-legacy-batch", true, true}, {"old-clean-scopes", false, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, old, _ := legacyProfile(t)
 			s := &Server{profile: filepath.Dir(a.path), account: a}
@@ -187,6 +187,25 @@ func TestRecoverableBatchOutlivesActiveKeyringMigration(t *testing.T) {
 			}
 			if err := a.unlock(legacyTestPassword); err != nil {
 				t.Fatal(err)
+			}
+			if tc.name == "old-clean-scopes" {
+				// e77f48af could label a newly re-registered account clean before
+				// verifying its legacy collection. Preserve those exact journal fields.
+				manifest := filepath.Join(root, "var/lib/cage-device-reset", first, "manifest.json")
+				raw, err := os.ReadFile(manifest)
+				var data map[string]any
+				if err != nil || json.Unmarshal(raw, &data) != nil {
+					t.Fatal("read batch manifest", err)
+				}
+				oldTag := deriveAccountKey(a.key, "Cage device reset keyring generation v2")
+				data["key_generation"], data["clean_scopes"] = hex.EncodeToString(oldTag), []string{scope}
+				raw, err = json.Marshal(data)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(manifest, raw, 0600); err != nil {
+					t.Fatal(err)
+				}
 			}
 			writes := 0
 			key, err := a.desktopKey(t.Context(), scope, fixtureCollection(path, &writes), s.keyringHistory)
@@ -381,7 +400,7 @@ func TestDeletingLastWholeArchiveSettlesOfflineAndLive(t *testing.T) {
 			calls := 0
 			s.deviceReset.runGuestReset = func(_ context.Context, req map[string]any) ([]byte, error) {
 				calls++
-				return json.Marshal(map[string]any{"version": 1, "generation": req["generation"], "batch": "", "scopes": []string{}})
+				return json.Marshal(map[string]any{"version": 1, "generation": req["generation"], "batch": "", "scopes": []string{}, "active_scopes": []string{}})
 			}
 			if err := s.deleteDeviceArchive(t.Context(), id); err != nil {
 				t.Fatal(err)
@@ -401,7 +420,7 @@ func TestHostArchiveInventoryFailsClosed(t *testing.T) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	m := deviceResetArchive{ID: id, RuntimeKind: "container", ContainerArchiveID: id, State: "ready", InventoryVersion: 1, CleanKeyrings: true, KeyGeneration: generation}
+	m := deviceResetArchive{ID: id, RuntimeKind: "container", ContainerArchiveID: id, State: "ready", InventoryVersion: 2, CleanKeyrings: true, KeyGeneration: generation}
 	check := func(want bool) {
 		t.Helper()
 		clean, err := hostArchivesClean(profile, generation)
@@ -409,7 +428,7 @@ func TestHostArchiveInventoryFailsClosed(t *testing.T) {
 			t.Fatal("inventory", clean, err)
 		}
 	}
-	for _, change := range []func(*deviceResetArchive){func(m *deviceResetArchive) { m.State = "staging" }, func(m *deviceResetArchive) { m.InventoryVersion = 0 }, func(m *deviceResetArchive) { m.InventoryVersion = 2 }, func(m *deviceResetArchive) { m.CleanKeyrings = false }, func(m *deviceResetArchive) { m.KeyGeneration = strings.Repeat("b", 64) }, func(m *deviceResetArchive) { m.ID = "bad" }, func(m *deviceResetArchive) { m.LegacyScopes = []string{"app:bad"} }} {
+	for _, change := range []func(*deviceResetArchive){func(m *deviceResetArchive) { m.State = "staging" }, func(m *deviceResetArchive) { m.InventoryVersion = 0 }, func(m *deviceResetArchive) { m.InventoryVersion = 1 }, func(m *deviceResetArchive) { m.InventoryVersion = 3 }, func(m *deviceResetArchive) { m.CleanKeyrings = false }, func(m *deviceResetArchive) { m.KeyGeneration = strings.Repeat("b", 64) }, func(m *deviceResetArchive) { m.ID = "bad" }, func(m *deviceResetArchive) { m.LegacyScopes = []string{"app:bad"} }} {
 		c := m
 		change(&c)
 		if err := saveArchiveManifest(dir, c); err != nil {

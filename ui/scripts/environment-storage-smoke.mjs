@@ -91,8 +91,8 @@ try {
   assert.equal(await panel.locator("code").textContent(), destination);
   await page.route("**/api/environment/storage/delete-backups", (route) => {
     deletions.push(route.request().postDataJSON());
-    location = { ...location, backup: "" };
-    state.status.job = { kind: "storage", id: "cleanup", running: false };
+    location = { ...location, backup: "", backup_manual: false, backup_unregister: false };
+    state.status.job = { kind: "storage", id: "cleanup-" + deletions.length, running: false };
     return route.fulfill({ json: state.status.job });
   });
   const removeBackup = panel.getByRole("button", { name: "删除存储备份", exact: true });
@@ -110,6 +110,19 @@ try {
   await openStorageSettings();
   await panel.getByText("旧备份未登记目录身份，请核对路径后手动清理。").waitFor();
   assert.equal(await removeBackup.count(), 0);
+  location.backup_unregister = true;
+  await page.reload();
+  await openStorageSettings();
+  const unregister = panel.getByRole("button", { name: "注销备份记录", exact: true });
+  await unregister.click();
+  const prompt = page.getByRole("dialog", { name: "注销备份记录" });
+  assert.ok((await prompt.innerText()).includes(destination));
+  await prompt.getByRole("button", { name: "取消" }).click();
+  assert.equal(deletions.length, 1);
+  await unregister.click();
+  await prompt.getByRole("button", { name: "确认移除" }).click();
+  await unregister.waitFor({ state: "hidden" });
+  assert.deepEqual(deletions[1], { backup: destination, missing_only: true });
   assert.deepEqual(errors, []);
   console.log(`Storage selection, picker cancellation, migration confirmation, running layout, failure and backup location passed (${platform}, ${process.env.CAGE_TEST_BROWSER || "chromium"}, ${page.viewportSize().width}px; status gap ${geometry.statusTop - geometry.buttonsBottom}px)`);
 } catch (error) {

@@ -226,8 +226,7 @@ func (a *localAccount) migrateActiveDesktop(ctx context.Context, scope string, t
 		epoch = a.epoch
 		if m := a.record.DesktopMigration; m != nil {
 			checkHistory = len(m.Pending) == 0 || m.InventoryPending
-			needsMigration := slices.Contains(m.Pending, scope)
-			if m.InventoryPending && !needsMigration && !slices.Contains(m.Settled, scope) {
+			if !slices.Contains(m.Settled, scope) {
 				if scope != "default" && !slices.Contains(m.Known, scope) {
 					scopes, err := legacyDesktopScopes(filepath.Dir(a.path))
 					if err != nil {
@@ -237,9 +236,6 @@ func (a *localAccount) migrateActiveDesktop(ctx context.Context, scope string, t
 						return errors.New("Desktop 身份尚未在宿主登记，已保留迁移凭据")
 					}
 				}
-				needsMigration = true
-			}
-			if needsMigration {
 				retired, err = openAccountData(a.key, retiredDomain, m.Retired)
 			}
 		}
@@ -373,28 +369,18 @@ func (a *localAccount) settleDesktopScope(ctx, epoch context.Context, scope stri
 
 	retire := false
 	if len(m.Pending) == 0 || m.InventoryPending {
-		activeClean := m.ActiveCleanGeneration == generation
 		if history != nil {
 			inventory, err := history(ctx, generation, "")
 			if err != nil {
 				return err
 			}
-			activeClean = len(inventory.Scopes) == 0
-			if m.InventoryPending && inventory.ActiveScopes != nil {
-				registered, err := legacyDesktopScopes(filepath.Dir(a.path))
-				if err != nil {
-					return err
-				}
-				if m.reconcileActiveScopes(inventory.ActiveScopes, registered) && len(m.Pending) == 0 && activeClean {
-					m.InventoryPending = false
-				}
+			if err := m.recordInventory(filepath.Dir(a.path), generation, inventory); err != nil {
+				return err
 			}
-		} else if !activeClean && !m.InventoryPending {
+		} else if m.ActiveCleanGeneration != generation && !m.InventoryPending {
 			return errors.New("未确认历史恢复批次，已保留迁移凭据")
 		}
-		m.ActiveCleanGeneration = ""
-		if activeClean && !m.InventoryPending && len(m.Pending) == 0 {
-			m.ActiveCleanGeneration = generation
+		if m.ActiveCleanGeneration == generation && !m.InventoryPending && len(m.Pending) == 0 {
 			var catalogErr error
 			retire, catalogErr = hostArchivesClean(filepath.Dir(a.path), generation)
 			if catalogErr != nil {
@@ -422,6 +408,22 @@ func (a *localAccount) settleDesktopScope(ctx, epoch context.Context, scope stri
 		}
 	}
 	return a.saveRecord(&r)
+}
+
+// Both archive issuance and retirement require the same complete guest receipt.
+func (m *desktopMigration) recordInventory(dir, generation string, inventory keyringInventory) error {
+	m.ActiveCleanGeneration, m.InventoryPending = "", true
+	if inventory.ActiveScopes == nil {
+		return nil
+	}
+	registered, err := legacyDesktopScopes(dir)
+	if err != nil {
+		return err
+	}
+	if m.reconcileActiveScopes(inventory.ActiveScopes, registered) && len(m.Pending) == 0 && len(inventory.Scopes) == 0 {
+		m.InventoryVersion, m.InventoryPending, m.ActiveCleanGeneration = 2, false, generation
+	}
+	return nil
 }
 
 // Return whether the host has durably settled every guest-reported collection.

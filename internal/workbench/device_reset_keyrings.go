@@ -15,12 +15,14 @@ import (
 
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/Lee-xeo/Claude-Cage/internal/durable"
+	"github.com/Lee-xeo/Claude-Cage/internal/guestprofile"
 	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
 )
 
 func (a *localAccount) batchGenerationLocked() string {
-	tag := deriveAccountKey(a.key, "Cage device reset keyring generation v2")
+	// Older batch writers could exempt scopes without a complete inventory.
+	tag := deriveAccountKey(a.key, "Cage device reset keyring generation v2 / inventory 2")
 	defer clear(tag)
 	return hex.EncodeToString(tag)
 }
@@ -77,7 +79,7 @@ func (s *Server) runGuestDeviceReset(ctx context.Context, request map[string]any
 			known = append(known, migration.Known...)
 			clean := make([]string, 0)
 			for _, scope := range known {
-				if !strings.HasPrefix(scope, "app:") && !slices.Contains(migration.Pending, scope) && (!migration.InventoryPending || slices.Contains(migration.Settled, scope)) {
+				if !strings.HasPrefix(scope, "app:") && slices.Contains(migration.Settled, scope) {
 					clean = append(clean, scope)
 				}
 			}
@@ -210,35 +212,34 @@ func (s *Server) archiveKeyringState(ctx context.Context, probe bool) (deviceRes
 	if err != nil {
 		return stamp, err
 	}
-	a := s.account
-	clean := generation != "" && migration == nil
-	if migration == nil || !migration.InventoryPending {
-		stamp.InventoryVersion = 1
-	}
-	if migration != nil && !migration.InventoryPending && len(migration.Pending) == 0 {
-		clean = migration.ActiveCleanGeneration == generation
-		if probe && !clean && s.archiveGuestReady() {
-			batches, err := s.keyringHistory(ctx, generation, "")
-			clean = err == nil && len(batches.Scopes) == 0
-			if ctx.Err() != nil {
-				return stamp, ctx.Err()
-			}
+	if migration != nil && probe && len(migration.Pending) == 0 && migration.ActiveCleanGeneration != generation && s.archiveGuestReady() {
+		inventory, err := s.keyringHistory(ctx, generation, "")
+		if ctx.Err() != nil {
+			return stamp, ctx.Err()
 		}
-	}
-	if clean {
-		stamp.CleanKeyrings = true
-		if migration != nil && migration.ActiveCleanGeneration != generation {
+		if err == nil {
+			m := *migration
+			if err := m.recordInventory(s.profile, generation, inventory); err != nil {
+				return stamp, err
+			}
+			a := s.account
 			a.mu.Lock()
-			defer a.mu.Unlock()
 			if a.epoch != epoch || epoch.Err() != nil {
+				a.mu.Unlock()
 				return stamp, errors.New("账户已锁定，请重新登录")
 			}
 			r := *a.record
-			m := *r.DesktopMigration
-			m.ActiveCleanGeneration = generation
 			r.DesktopMigration = &m
-			return stamp, a.saveRecord(&r)
+			err = a.saveRecord(&r)
+			a.mu.Unlock()
+			if err != nil {
+				return stamp, err
+			}
+			migration = &m
 		}
+	}
+	if generation != "" && (migration == nil || migration.InventoryVersion == 2 && !migration.InventoryPending && migration.ActiveCleanGeneration == generation) {
+		stamp.InventoryVersion, stamp.CleanKeyrings = 2, true
 		return stamp, nil
 	}
 	scopes, err := legacyDesktopScopes(s.profile)
@@ -256,7 +257,7 @@ func (s *Server) archiveKeyringState(ctx context.Context, probe bool) (deviceRes
 }
 
 func (m deviceResetArchive) cleanFor(generation string) bool {
-	return m.InventoryVersion == 1 && generation != "" && m.State == "ready" && m.CleanKeyrings && m.KeyGeneration == generation
+	return m.InventoryVersion == 2 && generation != "" && m.State == "ready" && m.CleanKeyrings && m.KeyGeneration == generation
 }
 
 func (s *Server) armArchiveKeyrings(manifest deviceResetArchive) error {
@@ -289,7 +290,7 @@ func (s *Server) armArchiveKeyrings(manifest deviceResetArchive) error {
 		m.Pending = slices.Compact(pending)
 		m.Known = slices.Clone(m.Pending)
 		m.Settled = nil
-		m.InventoryPending = m.InventoryPending || manifest.InventoryVersion == 0
+		m.InventoryPending = m.InventoryPending || manifest.InventoryVersion < 2
 		m.ActiveCleanGeneration = ""
 		r := *a.record
 		r.DesktopMigration = &m
@@ -433,15 +434,15 @@ func decodeArchiveReceipt(raw []byte, dest any) bool {
 
 func validateArchiveManifest(m deviceResetArchive, id string) error {
 	if m.DiagnosticError != "" || m.ID != id || (m.State != "ready" && m.State != "staging") ||
-		m.InventoryVersion < 0 || m.InventoryVersion > 1 || m.KeyGeneration != "" && !validClaudeSubject(m.KeyGeneration) ||
-		m.CleanKeyrings && (m.InventoryVersion != 1 || !validClaudeSubject(m.KeyGeneration) || len(m.LegacyScopes) != 0) ||
+		m.InventoryVersion < 0 || m.InventoryVersion > 2 || m.KeyGeneration != "" && !validClaudeSubject(m.KeyGeneration) ||
+		m.CleanKeyrings && (!validClaudeSubject(m.KeyGeneration) || len(m.LegacyScopes) != 0) ||
 		m.InstanceName != "" && (!filepath.IsLocal(m.InstanceName) || filepath.Base(m.InstanceName) != m.InstanceName || m.InstanceName == "." || strings.ContainsAny(m.InstanceName, "/\\:")) ||
 		m.ContainerArchiveID != "" && (m.ContainerArchiveID != id || m.RuntimeKind != "container") {
 		return errors.New("整机归档清单无效")
 	}
 	switch m.RuntimeKind {
 	case "container":
-		if m.State == "ready" && m.ContainerArchiveID != id {
+		if m.State == "ready" && m.ContainerArchiveID == "" && (!m.HasGuestProfile || m.HasInstance || m.HasBaseTemplate || m.HasBaseVersion || m.HasBaseBuiltBy) {
 			return errors.New("归档容器身份无效")
 		}
 	case "qemu", "vz", "lima", "wsl2":
@@ -516,6 +517,13 @@ func readHostArchive(root *os.Root, id string) (deviceResetArchive, error) {
 			dir := name == "lima-instance" || name == "lima-base"
 			if !expected[name] || dir && kind != os.ModeDir || !dir && !entry.Mode().IsRegular() {
 				return m, errors.New("整机归档载荷或目录类型无效")
+			}
+			if name == guestprofile.Filename && m.RuntimeKind == "container" && m.ContainerArchiveID == "" {
+				raw, _, err := hostbridge.ReadPluginFile(child, name, 8192)
+				var p guestprofile.Profile
+				if err != nil || !decodeArchiveReceipt(raw, &p) || p.Validate() != nil {
+					return m, errors.New("归档中的客机配置无效")
+				}
 			}
 			delete(expected, name)
 		}

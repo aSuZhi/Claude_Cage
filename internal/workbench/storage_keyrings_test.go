@@ -14,7 +14,7 @@ import (
 )
 
 func TestColdStorageArchiveRetainsOriginalKeyUntilDeletion(t *testing.T) {
-	for _, mode := range []string{"native", "manual"} {
+	for _, mode := range []string{"native", "manual", "unmounted"} {
 		t.Run(mode, func(t *testing.T) { testColdStorageArchive(t, mode) })
 	}
 }
@@ -39,9 +39,25 @@ func testColdStorageArchive(t *testing.T, mode string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	moved, err := cage.MoveStorage(t.Context(), s.profile, filepath.Join(t.TempDir(), "moved"), source, nil)
+	volume := filepath.Join(t.TempDir(), "mounted")
+	if err := os.Mkdir(volume, 0700); err != nil {
+		t.Fatal(err)
+	}
+	moved, err := cage.MoveStorage(t.Context(), s.profile, filepath.Join(volume, "moved"), source, nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	backupState := moved.Backup
+	if mode == "unmounted" {
+		localBackup := moved.Backup
+		moved, err = cage.MoveStorage(t.Context(), s.profile, filepath.Join(t.TempDir(), "active"), moved, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = cage.DeleteStorageBackup(s.profile, localBackup); err != nil {
+			t.Fatal(err)
+		}
+		backupState = filepath.Join(moved.Backup, "state")
 	}
 	if err = a.unlock(legacyTestPassword); err != nil {
 		t.Fatal(err)
@@ -61,7 +77,8 @@ func testColdStorageArchive(t *testing.T, mode string) {
 	if m := a.record.DesktopMigration; m == nil || m.ActiveCleanGeneration != a.batchGenerationLocked() {
 		t.Fatal("retired envelope forgotten with an unverified cold backup")
 	}
-	data, err := os.ReadFile(filepath.Join(moved.Backup, "device-reset-archives", archive, "lima-instance", "login.keyring"))
+	coldKeyring := filepath.Join(backupState, "device-reset-archives", archive, "lima-instance", "login.keyring")
+	data, err := os.ReadFile(coldKeyring)
 	if err != nil || !bytes.Equal(data, oldData) {
 		t.Fatal("historical ciphertext changed", err)
 	}
@@ -79,6 +96,33 @@ func testColdStorageArchive(t *testing.T, mode string) {
 			t.Fatal(job.Error)
 		}
 	} else {
+		if mode == "unmounted" {
+			if err := os.Rename(volume, volume+"-offline"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(volume, 0700); err != nil {
+				t.Fatal(err)
+			}
+			loc, err := cage.GetStorageLocation(s.profile)
+			if err != nil || loc.Backup != moved.Backup || loc.BackupUnregister {
+				t.Fatal("stable empty mount point hid original backup", loc, err)
+			}
+			if _, err := a.desktopKey(t.Context(), "default", fixtureCollection(keyring, &writes), emptyKeyringHistory); err != nil {
+				t.Fatal(err)
+			}
+			if a.record.DesktopMigration == nil {
+				t.Fatal("retired key discarded while volume offline")
+			}
+			if err := os.Remove(volume); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(volume+"-offline", volume); err != nil {
+				t.Fatal(err)
+			}
+			if data, err := os.ReadFile(coldKeyring); err != nil || !bytes.Equal(data, oldData) {
+				t.Fatal("lost cold collection", err)
+			}
+		}
 		if err = os.RemoveAll(moved.Backup); err != nil {
 			t.Fatal(err)
 		}

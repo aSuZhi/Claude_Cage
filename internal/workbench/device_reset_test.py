@@ -220,6 +220,105 @@ r.restore(sys.argv[2])"""
         self.assertFalse(batch.exists())
         self.assertEqual((self.work_home / ".local/share/keyrings/login.keyring").read_bytes(), b"keyring-secret")
 
+    def test_native_v1_journal_after_first_and_second_move(self):
+        import subprocess
+        import sys
+        # Exercise the original move-before-journal writer from local Git history.
+        writer = subprocess.check_output(["git", "show", "1e0339c5:internal/workbench/device_reset.py"], cwd=here,
+                                         env={**os.environ, "GIT_NO_LAZY_FETCH": "1"})
+        driver = """import os, sys
+from pathlib import Path
+ns = {'__name__': 'historical_writer'}
+exec(compile(sys.stdin.buffer.read(), 'device_reset_v1.py', 'exec'), ns)
+base, fault = Path(sys.argv[1]), sys.argv[2]
+r = ns['DeviceResetter'](base/'home/work', base/'home/browser', etc_dir=base/'etc', live_system=False)
+original = os.chmod if fault == 'first' else os.replace
+calls = 0
+def cut(path, *args, **kwargs):
+    global calls
+    if Path(path).name == 'manifest.json.tmp':
+        calls += 1
+        if calls == (1 if fault == 'first' else 2):
+            os._exit(73)
+    return original(path, *args, **kwargs)
+if fault == 'first': os.chmod = cut
+else: os.replace = cut
+r.reset({'items':['claude_desktop','system_traces']})"""
+        for fault in ("first", "second"):
+            for action in ("reset", "restore", "delete"):
+                with self.subTest(fault=fault, action=action):
+                    base = Path(self.tmp.name) / (fault + action)
+                    work, browser = base/"home/work", base/"home/browser"
+                    ring = work/".local/share/keyrings/login.keyring"
+                    ring.parent.mkdir(parents=True)
+                    ring.write_bytes(b"original keyring")
+                    (work/".bash_history").write_bytes(b"original history")
+                    for d in (browser, base/"etc", base/"var/lib/dbus"):
+                        d.mkdir(parents=True)
+                    result = subprocess.run([sys.executable, "-I", "-B", "-c", driver, base, fault], input=writer)
+                    self.assertEqual(result.returncode, 73)
+                    r = MOD.DeviceResetter(work, browser, etc_dir=base/"etc", dbus_dir=base/"var/lib/dbus", live_system=False)
+                    batch, = r.legacy_root.iterdir()
+                    tmp = batch/"manifest.json.tmp"
+                    if os.name == "nt":
+                        MOD.os.modes[tmp.stat().st_ino] = 0o644 if fault == "first" else 0o600
+                    raw = tmp.read_bytes()
+                    self.assertEqual((batch/"manifest.json").exists(), fault == "second")
+                    self.assertEqual([b["id"] for b in r.inspect()["batches"]], [batch.name])
+                    self.assertEqual(r.history({"generation": "0"*64})["scopes"], ["default"])
+                    self.assertEqual(tmp.read_bytes(), raw)
+                    if action == "reset":
+                        self.assertEqual(r.reset({"items":["editor_state"]})["status"], "ok")
+                        self.assertEqual(MOD.json.loads((batch/"manifest.json").read_bytes()), MOD.json.loads(raw))
+                        self.assertFalse(tmp.exists())
+                    elif action == "restore":
+                        self.assertEqual(r.restore(batch.name)["status"], "ok")
+                        self.assertEqual(ring.read_bytes(), b"original keyring")
+                        self.assertEqual((work/".bash_history").read_bytes(), b"original history")
+                    else:
+                        self.assertEqual(r.delete_batch(batch.name)["status"], "ok")
+                        self.assertEqual(r.list_batches(), [])
+
+    def test_ambiguous_v1_tmp_preserves_entire_batch(self):
+        r = self.resetter
+        batch = self.legacy_category("a" * 32, 0o755).parent
+        manifest, tmp = batch/"manifest.json", batch/"manifest.json.tmp"
+        manifest.rename(tmp)
+        payload = batch/"claude_desktop/4/login.keyring"
+        raw = tmp.read_bytes()
+        original = self.work_home/".local/share/keyrings"
+        for problem in ("original-exists", "hardlink", "group-writable", "unlisted-payload", "invalid-json", "conflicting-committed"):
+            if problem == "hardlink":
+                original.rename(self.work_home/"active-ring")
+                os.link(tmp, self.work_home/"linked-journal")
+            elif problem == "group-writable":
+                (self.work_home/"linked-journal").unlink()
+                tmp.chmod(0o660)
+                if os.name == "nt":
+                    MOD.os.modes[tmp.stat().st_ino] = 0o660
+            elif problem == "unlisted-payload":
+                tmp.chmod(0o600)
+                if os.name == "nt":
+                    MOD.os.modes[tmp.stat().st_ino] = 0o600
+                (batch/"claude_desktop/5").write_bytes(b"unlisted")
+            elif problem == "invalid-json":
+                (batch/"claude_desktop/5").unlink()
+                tmp.write_bytes(b"{")
+            elif problem == "conflicting-committed":
+                tmp.write_bytes(raw)
+                old = MOD.json.loads(raw)
+                old["entries"][0]["stored"] = "claude_desktop/0"
+                manifest.write_text(MOD.json.dumps(old), encoding="utf-8")
+                manifest.chmod(0o600)
+            with self.subTest(problem=problem):
+                for operation in (r.list_batches, lambda: r.history({"generation": "0"*64}),
+                                  lambda: r.reset({"items":[]}), lambda: r.restore(batch.name),
+                                  lambda: r.delete_batch(batch.name)):
+                    with self.assertRaisesRegex(MOD.Refused, "ambiguous_legacy_manifest_tmp"):
+                        operation()
+                    self.assertEqual(payload.read_bytes(), b"old keyring")
+                    self.assertTrue(tmp.is_file())
+
     def test_staged_payload_blocks_history_and_cleanup(self):
         r = self.resetter
         batch_id = r.reset({"items": ["claude_desktop"]})["batch_id"]

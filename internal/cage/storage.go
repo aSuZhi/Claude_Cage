@@ -20,11 +20,12 @@ import (
 )
 
 type StorageLocation struct {
-	Directory      string `json:"directory"`
-	Custom         bool   `json:"custom"`
-	HasEnvironment bool   `json:"has_environment"`
-	Backup         string `json:"backup,omitempty"`
-	BackupManual   bool   `json:"backup_manual,omitempty"`
+	Directory        string `json:"directory"`
+	Custom           bool   `json:"custom"`
+	HasEnvironment   bool   `json:"has_environment"`
+	Backup           string `json:"backup,omitempty"`
+	BackupManual     bool   `json:"backup_manual,omitempty"`
+	BackupUnregister bool   `json:"backup_unregister,omitempty"`
 	// Missing marks a custom directory deleted while its parent remains; the
 	// location is then returned together with ErrStorageMissing.
 	Missing bool `json:"missing,omitempty"`
@@ -235,9 +236,11 @@ func getStorageLocation(profile string) (StorageLocation, error) {
 		return loc, err
 	}
 	for i := len(r.Backups) - 1; i >= 0; i-- {
-		if !storageBackupAbsent(r.Backups[i]) {
+		identity := r.BackupIdentities[r.Backups[i]]
+		if !storageBackupAbsent(r.Backups[i], identity) {
 			loc.Backup = r.Backups[i]
-			loc.BackupManual = r.BackupIdentities[loc.Backup].DirectoryID == ""
+			loc.BackupManual = identity.DirectoryID == ""
+			loc.BackupUnregister = !identity.complete() && missingOnStorageParent(loc.Backup, nil)
 			break
 		}
 	}
@@ -584,7 +587,8 @@ func MoveStorageUnderHistoryLock(ctx context.Context, profile, directory string,
 		if next.BackupIdentities == nil {
 			next.BackupIdentities = make(map[string]storageBackupIdentity)
 		}
-		next.BackupIdentities[backup] = storageBackupIdentity{DirectoryID: identity, Marker: previous.ID}
+		identity.Marker = previous.ID
+		next.BackupIdentities[backup] = identity
 		if generation != "" {
 			if next.CleanBackups == nil {
 				next.CleanBackups = make(map[string]string)
@@ -784,8 +788,12 @@ func recoverStorageWithRuntime(ctx context.Context, profile string, runtime Stor
 		}
 		// Disconnected destination disks never prevent resuming the old copy.
 		marker := filepath.Join(next.Directory, storageMarker)
+		var removed storageBackupIdentity
 		if token, e := os.ReadFile(marker); e == nil && string(token) == next.ID {
 			if owner, e := os.ReadFile(filepath.Join(dest, storageMarker)); e == nil && string(owner) == next.ID {
+				if removed, err = identifyStorageBackup(dest); err != nil {
+					return err
+				}
 				if err = os.RemoveAll(dest); err != nil {
 					return err
 				}
@@ -797,7 +805,7 @@ func recoverStorageWithRuntime(ctx context.Context, profile string, runtime Stor
 		// A disconnected destination may still contain the partial VM and
 		// its keyrings. Detach that one path durably before dropping the
 		// journal. Its old, active source is not another cold copy.
-		if !storageBackupAbsent(next.Directory) && !storageBackupAbsent(dest) {
+		if !storageBackupAbsent(dest, removed) {
 			archive := filepath.Join(profile, "storage-recovery-archive-"+next.ID)
 			if err = host.EnsurePrivateDir(archive); err != nil {
 				return err

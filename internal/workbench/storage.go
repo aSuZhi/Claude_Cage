@@ -222,7 +222,8 @@ func (s *Server) deleteStorageBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		Backup string `json:"backup"`
+		Backup      string `json:"backup"`
+		MissingOnly bool   `json:"missing_only"`
 	}
 	if !readJSON(w, r, &input) {
 		return
@@ -232,7 +233,11 @@ func (s *Server) deleteStorageBackup(w http.ResponseWriter, r *http.Request) {
 			if _, _, _, err := s.archiveAccountState(); err != nil {
 				return err
 			}
-			if err := cage.DeleteStorageBackup(s.profile, input.Backup); err != nil {
+			remove := cage.DeleteStorageBackup
+			if input.MissingOnly {
+				remove = cage.UnregisterMissingStorageBackup
+			}
+			if err := remove(s.profile, input.Backup); err != nil {
 				return err
 			}
 			return s.settleArchiveRemoval(s.operationContext())

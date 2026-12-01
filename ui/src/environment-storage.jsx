@@ -71,15 +71,17 @@ export function EnvironmentStorage({ status, onConfirm }) {
   };
   const deleteBackup = async () => {
     const backup = location?.backup;
+    const missing = location?.backup_unregister;
     if (!backup || busy || !(await onConfirm({
-      title: "删除存储备份？",
-      body: translate("将永久删除 {0} 中的环境备份。请先确认新环境中的文件和登录状态齐全。", backup),
-      confirm: "确认删除",
+      title: missing ? "注销备份记录" : "删除存储备份？",
+      body: missing ? translate("请确认已从原磁盘手动删除 {0} 中的备份。注销记录后，Cage 可能清除该备份所需的旧密钥。", backup)
+        : translate("将永久删除 {0} 中的环境备份。请先确认新环境中的文件和登录状态齐全。", backup),
+      confirm: missing ? "确认移除" : "确认删除",
     }))) return;
     setSubmitting(true);
     setError("");
     try {
-      const accepted = await api("/environment/storage/delete-backups", { backup });
+      const accepted = await api("/environment/storage/delete-backups", missing ? { backup, missing_only: true } : { backup });
       setPending({ id: accepted.id, previousJob: job?.id });
     } catch (e) { setError(e.message); }
     finally { setSubmitting(false); }
@@ -101,8 +103,8 @@ export function EnvironmentStorage({ status, onConfirm }) {
       <p className="field-help">{tr("原工作目录中的文件保留在") + " "}<code>{status.environment_identity_directory}</code>{tr("。需要使用时可从工作台添加该文件夹；位于 Cage 私有配置目录中的项目需先移到配置目录之外。")}</p>}
     {location?.missing && location.error && <p role="alert" className="error-message"><SafetyMessage message={location.error} /></p>}
     {location?.backup && <p className="field-help">{tr("迁移前的备份保存在") + " "}<code>{location.backup}</code>{tr("。确认新环境能正常启动、文件和登录状态齐全后，可自行清理备份。")}</p>}
-    {location?.backup && !location.backup_manual && <button type="button" disabled={busy} onClick={deleteBackup}>{tr("删除存储备份")}</button>}
-    {location?.backup_manual && <p className="field-help">{tr("旧备份未登记目录身份，请核对路径后手动清理。")}</p>}
+    {location?.backup && (!location.backup_manual || location.backup_unregister) && <button type="button" disabled={busy} onClick={deleteBackup}>{location.backup_unregister ? tr("注销备份记录") : tr("删除存储备份")}</button>}
+    {location?.backup_manual && !location.backup_unregister && <p className="field-help">{tr("旧备份未登记目录身份，请核对路径后手动清理。")}</p>}
     <label>{tr("新存储位置")}
       <input value={directory} onChange={(e) => { setDirectory(e.target.value); setError(""); }} spellCheck="false"
         disabled={busy || !location?.directory} placeholder={tr("本地磁盘上专用空文件夹的完整路径")} />

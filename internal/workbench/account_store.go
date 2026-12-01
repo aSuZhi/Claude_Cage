@@ -17,7 +17,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -120,16 +119,15 @@ func (a *localAccount) readRecordLocked() error {
 	}
 	// Older v2 controllers only recorded installed, still-pending scopes.
 	// While their retired envelope still exists, inventory both catalogs.
-	if m := a.record.DesktopMigration; m != nil && m.InventoryVersion == 0 {
+	if m := a.record.DesktopMigration; m != nil && m.InventoryVersion < 2 {
 		scopes, err := legacyDesktopScopes(filepath.Dir(a.path))
 		if err != nil {
 			return err
 		}
-		scopes = append(scopes, m.Pending...)
-		slices.Sort(scopes)
 		next := *a.record
-		scopes = slices.Compact(scopes)
-		next.DesktopMigration = &desktopMigration{InventoryVersion: 1, Retired: m.Retired, Pending: scopes, Known: slices.Clone(scopes)}
+		scopes = mergeKeyringScopes(scopes, m.Pending...)
+		next.DesktopMigration = &desktopMigration{InventoryVersion: 2, InventoryPending: true, Retired: m.Retired,
+			Pending: scopes, Known: mergeKeyringScopes(scopes, m.Known...)}
 		return a.publishRecord(&next)
 	}
 	return nil

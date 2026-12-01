@@ -236,8 +236,8 @@ func (s *Server) swapContainerArchive(ctx context.Context, env archiveContainerR
 	if err != nil {
 		return err
 	}
-	targetID, err := env.ArchiveContainerID(ctx, m.ContainerArchiveID)
-	if err != nil || targetID == "" || targetID == current.ContainerID {
+	targetID, err := env.ArchiveContainerID(ctx, m.ID)
+	if err != nil || (targetID == "") != (m.ContainerArchiveID == "") || targetID != "" && targetID == current.ContainerID {
 		return errors.Join(errors.New("待恢复容器身份未确认"), err)
 	}
 	if err = checkVacantArchive(ctx, env, swapID); err != nil {
@@ -245,7 +245,9 @@ func (s *Server) swapContainerArchive(ctx context.Context, env archiveContainerR
 	}
 	swap := stamp
 	swap.ID, swap.State, swap.CreatedAt, swap.RuntimeKind = swapID, "staging", time.Now().Unix(), "container"
-	swap.ContainerArchiveID = swapID
+	if current.Exists {
+		swap.ContainerArchiveID = swapID
+	}
 	if identity != nil {
 		swap.PreviousHostname = identity.Hostname
 	}
@@ -275,7 +277,7 @@ func (s *Server) swapContainerArchive(ctx context.Context, env archiveContainerR
 		if err != nil {
 			return errors.Join(cause, err)
 		}
-		if cur.Exists && cur.ContainerID == targetID {
+		if targetID != "" && cur.Exists && cur.ContainerID == targetID {
 			if _, err = env.ArchiveCurrentIf(back, m.ContainerArchiveID, targetID); err != nil {
 				return errors.Join(cause, fmt.Errorf("待恢复容器未能安全归档，已保留两侧现场：%w", err))
 			}
@@ -284,7 +286,7 @@ func (s *Server) swapContainerArchive(ctx context.Context, env archiveContainerR
 		if cur.Exists && (!current.Exists || cur.ContainerID != current.ContainerID) {
 			return errors.Join(cause, errors.New("活动容器身份已变化，已保留两侧归档"))
 		}
-		restoredID, err := env.ArchiveContainerID(back, m.ContainerArchiveID)
+		restoredID, err := env.ArchiveContainerID(back, m.ID)
 		if err != nil || restoredID != targetID {
 			return errors.Join(cause, errors.New("待恢复容器尚未归回原名，已保留两侧现场"), err)
 		}
@@ -297,11 +299,17 @@ func (s *Server) swapContainerArchive(ctx context.Context, env archiveContainerR
 			if err = movePath(activeProfile, targetProfile); err != nil {
 				return errors.Join(cause, err)
 			}
+			if err = durable.SyncDir(srcDir); err != nil {
+				return errors.Join(cause, err)
+			}
 		}
 		if swap.HasGuestProfile {
 			if err = movePath(savedProfile, activeProfile); err != nil {
 				return errors.Join(cause, err)
 			}
+		}
+		if err = durable.SyncDir(s.profile); err != nil {
+			return errors.Join(cause, err)
 		}
 		return errors.Join(cause, removeArchiveIntent(swapDir))
 	}
@@ -310,8 +318,12 @@ func (s *Server) swapContainerArchive(ctx context.Context, env archiveContainerR
 			return undo(err)
 		}
 	}
-	if err = env.RestoreIntoVacantName(ctx, m.ContainerArchiveID, targetID); err != nil {
-		return undo(err)
+	if targetID != "" {
+		if err = env.RestoreIntoVacantName(ctx, m.ContainerArchiveID, targetID); err != nil {
+			return undo(err)
+		}
+	} else if active, err := env.State(ctx); err != nil || active.Exists {
+		return undo(errors.Join(errors.New("活动容器名尚未确认空置"), err))
 	}
 	if m.HasGuestProfile {
 		if err = movePath(targetProfile, activeProfile); err != nil {
@@ -319,12 +331,27 @@ func (s *Server) swapContainerArchive(ctx context.Context, env archiveContainerR
 		}
 		movedTargetProfile = true
 	}
-	if current.Exists {
+	if swap.HasGuestProfile || movedTargetProfile {
+		if err = durable.SyncDir(s.profile); err != nil {
+			return undo(err)
+		}
+	}
+	if current.Exists || swap.HasGuestProfile {
+		if !current.Exists {
+			p, err := guestprofile.Load(swapDir)
+			if err != nil || p == nil {
+				return undo(errors.Join(errors.New("待归档的客机配置无效"), err))
+			}
+			if stamp.KeyGeneration != "" {
+				swap.InventoryVersion, swap.CleanKeyrings, swap.LegacyScopes = 2, true, nil
+			}
+			swap.Bytes = s.measureDirBytes(swapDir)
+		}
 		swap.State = "ready"
 		if err = saveArchiveManifest(swapDir, swap); err != nil {
 			return undo(err)
 		}
-	} else if !swap.HasGuestProfile {
+	} else {
 		if err = removeArchiveIntent(swapDir); err != nil {
 			return err
 		}

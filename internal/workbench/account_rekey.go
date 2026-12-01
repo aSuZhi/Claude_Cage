@@ -211,7 +211,7 @@ func validateAccountMigration(r *accountRecord) error {
 		if m.ActiveCleanGeneration != "" && (!validClaudeSubject(m.ActiveCleanGeneration) || len(m.Pending) != 0 || m.InventoryPending) {
 			return errors.New("Desktop 活动代际记录无效")
 		}
-		if m.InventoryVersion < 0 || m.InventoryVersion > 1 || m.Retired.Version != 1 || len(m.Retired.Nonce) != 12 || len(m.Retired.Data) != base64.RawStdEncoding.EncodedLen(32)+16 {
+		if m.InventoryVersion < 0 || m.InventoryVersion > 2 || m.Retired.Version != 1 || len(m.Retired.Nonce) != 12 || len(m.Retired.Data) != base64.RawStdEncoding.EncodedLen(32)+16 {
 			return errors.New("Desktop 密钥环迁移记录无效")
 		}
 		for _, scope := range m.Known {
@@ -421,7 +421,7 @@ func (a *localAccount) rotateLegacy(old []byte, password string, reset bool) (fr
 			if err != nil {
 				return err
 			}
-			record.DesktopMigration = &desktopMigration{InventoryVersion: 1, Retired: sealed, Pending: scopes, Known: slices.Clone(scopes)}
+			record.DesktopMigration = &desktopMigration{InventoryVersion: 2, InventoryPending: true, Retired: sealed, Pending: scopes, Known: slices.Clone(scopes)}
 		}
 		var candidates [][]byte
 		for _, file := range []accountSecretFile{vaultFile, pluginFile} {

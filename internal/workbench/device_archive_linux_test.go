@@ -118,4 +118,43 @@ else:
 	if err = s.deleteDeviceArchive(context.Background(), left[0].ID); err != nil {
 		t.Fatal(err)
 	}
+
+	// Detach the active container while leaving a real profile. Going to a
+	// container and back must return to that empty slot without starting it.
+	if _, err = r.ArchiveCurrentIf(t.Context(), id, "retired-fixture"); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err = saveArchiveManifest(dir, deviceResetArchive{ID: id, State: "ready", RuntimeKind: "container", ContainerArchiveID: id}); err != nil {
+		t.Fatal(err)
+	}
+	profile, err := guestprofile.New(guestprofile.Options{Hostname: "PROFILE-ONLY"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = guestprofile.Replace(s.profile, profile); err != nil {
+		t.Fatal(err)
+	}
+	starts := 0
+	s.deviceReset.startEnv = func(bool) error { starts++; return nil }
+	if err = s.restoreDeviceArchive(id); err != nil {
+		t.Fatal(err)
+	}
+	only := s.listDeviceResetArchives()
+	if len(only) != 1 || only[0].ContainerArchiveID != "" || !only[0].HasGuestProfile || !only[0].cleanFor(gen) || starts != 1 {
+		t.Fatal(only, starts)
+	}
+	if err = s.restoreDeviceArchive(only[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	active, err := r.State(t.Context())
+	if err != nil || active.Exists || starts != 1 {
+		t.Fatal("restoring an empty slot must not start it", active, starts, err)
+	}
+	back, err := guestprofile.Load(s.profile)
+	if err != nil || back == nil || back.Hostname != profile.Hostname {
+		t.Fatal(back, err)
+	}
 }

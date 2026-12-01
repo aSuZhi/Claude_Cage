@@ -1,4 +1,6 @@
 {
+  "注销备份记录": "Retirer la sauvegarde du registre",
+  "请确认已从原磁盘手动删除 {0} 中的备份。注销记录后，Cage 可能清除该备份所需的旧密钥。": "Confirmez que vous avez supprimé manuellement la sauvegarde située dans {0} du disque d’origine. Une fois l’enregistrement retiré, Cage pourra effacer l’ancienne clé nécessaire à cette sauvegarde.",
   "旧备份未登记目录身份，请核对路径后手动清理。": "L’identité du dossier de cette ancienne sauvegarde n’a pas été enregistrée. Vérifiez le chemin avant de la supprimer manuellement.",
   "归档待核查。请保留目录并检查以下诊断。": "Cette archive doit être vérifiée. Conservez le dossier et consultez le diagnostic ci-dessous.",
   "删除存储备份？": "Supprimer la sauvegarde du stockage ?",

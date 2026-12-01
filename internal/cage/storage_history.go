@@ -18,21 +18,49 @@ import (
 type StorageBackup struct {
 	Directory       string
 	CleanGeneration string
-	directoryID     string
+	identity        storageBackupIdentity
 }
 
 type storageBackupIdentity struct {
-	DirectoryID string `json:"directory_id"`
-	Marker      string `json:"marker,omitempty"` // external volume's original Cage identity
+	DirectoryID       string `json:"directory_id"`
+	ParentDirectoryID string `json:"parent_directory_id,omitempty"`
+	MountID           string `json:"mount_id,omitempty"`
+	ParentMountID     string `json:"parent_mount_id,omitempty"`
+	Marker            string `json:"marker,omitempty"` // external volume's original Cage identity
 }
 
-func identifyStorageBackup(path string) (string, error) {
-	f, err := os.Open(path)
+func (i storageBackupIdentity) complete() bool {
+	return i.DirectoryID != "" && i.ParentDirectoryID != "" && i.MountID != "" && i.ParentMountID != ""
+}
+
+func directoryIDs(f *os.File) (string, string, error) {
+	id, err := storageDirectoryID(f)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	defer f.Close()
-	return storageDirectoryID(f)
+	mount, err := backupMountID(f)
+	return id, mount, err
+}
+
+func identifyStorageBackup(path string) (i storageBackupIdentity, err error) {
+	parent, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return i, err
+	}
+	defer parent.Close()
+	identify := func(name string) (string, string, error) {
+		f, err := parent.Open(name)
+		if err != nil {
+			return "", "", err
+		}
+		defer f.Close()
+		return directoryIDs(f)
+	}
+	i.ParentDirectoryID, i.ParentMountID, err = identify(".")
+	if err == nil {
+		i.DirectoryID, i.MountID, err = identify(filepath.Base(path))
+	}
+	return i, err
 }
 
 // WithVerifiedRoot binds both the generation and the catalog being inspected
@@ -59,8 +87,8 @@ func (b StorageBackup) WithVerifiedRoot(inspect func(*os.Root) error) error {
 	if err != nil || !os.SameFile(d, pinned) {
 		return errors.New("冷备份目录已变化")
 	}
-	id, err := storageDirectoryID(f)
-	if err != nil || id != b.directoryID {
+	id, mount, err := directoryIDs(f)
+	if err != nil || !b.identity.complete() || id != b.identity.DirectoryID || mount != b.identity.MountID {
 		return errors.New("冷备份目录与登记身份不符")
 	}
 	if err = inspect(root); err != nil {
@@ -75,7 +103,12 @@ func (b StorageBackup) WithVerifiedRoot(inspect func(*os.Root) error) error {
 
 // A missing volume is still a copy. Confirm absence at a stable, present
 // parent before allowing a caller to forget data that lived there.
-func storageBackupAbsent(path string) bool {
+func storageBackupAbsent(path string, expected storageBackupIdentity) bool {
+	return expected.complete() && expected.MountID == expected.ParentMountID && missingOnStorageParent(path, &expected)
+}
+
+// A nil identity is reserved for an explicitly confirmed legacy removal.
+func missingOnStorageParent(path string, expected *storageBackupIdentity) bool {
 	if !filepath.IsAbs(path) {
 		return false
 	}
@@ -83,8 +116,25 @@ func storageBackupAbsent(path string) bool {
 		return false
 	}
 	dir := filepath.Dir(path)
-	parent, err := os.Lstat(dir)
-	if err != nil || parent.Mode().Type() != os.ModeDir || durable.SyncDir(dir) != nil {
+	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	parent, err := f.Stat()
+	if err != nil || !parent.IsDir() {
+		return false
+	}
+	if expected != nil {
+		id, mount, err := directoryIDs(f)
+		if err != nil || id != expected.ParentDirectoryID || mount != expected.ParentMountID {
+			return false
+		}
+	} else if localStorageVolume(dir) != nil {
+		return false
+	}
+	named, err := os.Lstat(dir)
+	if err != nil || !os.SameFile(parent, named) || durable.SyncDir(dir) != nil {
 		return false
 	}
 	after, err := os.Lstat(dir)
@@ -170,11 +220,11 @@ func WithStorageHistory(profile string, inspect func([]StorageBackup) error) err
 			}
 			for _, path := range r.Backups {
 				generation := r.CleanBackups[path]
-				id := r.BackupIdentities[path].DirectoryID
-				if id == "" {
+				identity := r.BackupIdentities[path]
+				if !identity.complete() {
 					generation = ""
 				}
-				copies = append(copies, StorageBackup{Directory: path, CleanGeneration: generation, directoryID: id})
+				copies = append(copies, StorageBackup{Directory: path, CleanGeneration: generation, identity: identity})
 			}
 		}
 		var pending storageMove
@@ -231,7 +281,7 @@ func WithStorageHistory(profile string, inspect func([]StorageBackup) error) err
 		if !filepath.IsAbs(copy.Directory) || filepath.Clean(copy.Directory) != copy.Directory {
 			return errors.New("存储历史记录包含无效路径")
 		}
-		if !storageBackupAbsent(copy.Directory) {
+		if !storageBackupAbsent(copy.Directory, copy.identity) {
 			stillPresent = append(stillPresent, copy)
 		}
 	}
@@ -241,6 +291,14 @@ func WithStorageHistory(profile string, inspect func([]StorageBackup) error) err
 // DeleteStorageBackup consumes only the selected, registered cold copy. A
 // disconnected volume, an active directory or an unrecognized folder survives.
 func DeleteStorageBackup(profile, backup string) error {
+	return removeStorageBackupRecord(profile, backup, false)
+}
+
+func UnregisterMissingStorageBackup(profile, backup string) error {
+	return removeStorageBackupRecord(profile, backup, true)
+}
+
+func removeStorageBackupRecord(profile, backup string, missingOnly bool) error {
 	lock, err := acquireStorageLock(profile, true)
 	if err != nil {
 		return err
@@ -255,17 +313,27 @@ func DeleteStorageBackup(profile, backup string) error {
 	}
 	// A crash can follow publishing the shortened index but precede account
 	// settlement. A retry of that exact deletion may finish settlement.
-	if backup != "" && backup == r.LastDeletedBackup && storageBackupAbsent(backup) {
+	if backup != "" && backup == r.LastDeletedBackup && missingOnStorageParent(backup, nil) {
 		return nil
 	}
 	if !slices.Contains(r.Backups, backup) || !filepath.IsAbs(backup) || filepath.Clean(backup) != backup {
 		return errors.New("未找到已登记的存储备份")
 	}
-	if !storageBackupAbsent(backup) {
-		if err = removeStorageBackup(profile, r.Directory, backup, r.BackupIdentities[backup]); err != nil {
+	expected := r.BackupIdentities[backup]
+	absent := func() bool {
+		if !expected.complete() {
+			return missingOnStorageParent(backup, nil)
+		}
+		return storageBackupAbsent(backup, expected)
+	}
+	if !absent() {
+		if missingOnly {
+			return errors.New("未能确认旧备份已从本地目录删除，已保留记录")
+		}
+		if err = removeStorageBackup(profile, r.Directory, backup, expected); err != nil {
 			return err
 		}
-		if !storageBackupAbsent(backup) {
+		if !absent() {
 			return errors.New("无法确认存储备份已清理，请检查原磁盘")
 		}
 	}
@@ -309,13 +377,9 @@ func removeStorageBackup(profile, active, path string, expected storageBackupIde
 	if err != nil {
 		return err
 	}
-	identity, err := storageDirectoryID(f)
-	mount, mountErr := backupMountID(f)
+	identity, mount, err := directoryIDs(f)
 	f.Close()
-	if mountErr != nil {
-		return mountErr
-	}
-	if err != nil || expected.DirectoryID == "" || identity != expected.DirectoryID {
+	if err != nil || expected.DirectoryID == "" || identity != expected.DirectoryID || expected.MountID != "" && mount != expected.MountID {
 		return errors.New("未能核对备份目录的原始身份，请核查并手动清理")
 	}
 	children, err := fs.ReadDir(root.FS(), ".")

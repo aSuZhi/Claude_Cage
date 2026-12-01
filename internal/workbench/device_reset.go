@@ -805,6 +805,10 @@ func movePath(src, dst string) error {
 		_ = os.Remove(dst)
 		return err
 	}
+	if err := durable.SyncDir(filepath.Dir(dst)); err != nil {
+		_ = os.Remove(dst)
+		return err
+	}
 	if err := os.Remove(src); err != nil {
 		// Keep exactly one copy so callers can treat the move as not done.
 		_ = os.Remove(dst)
@@ -926,7 +930,11 @@ func (s *Server) rebuildWithHistory(customOpts guestprofile.Options, irreversibl
 	}
 
 	if runtimeKind == "container" {
-		return s.executeContainerRebuild(ctx, nextProfile, beforeSummary, manifest, irreversible)
+		env, err := containerenv.Load(s.profile)
+		if err != nil {
+			return err
+		}
+		return s.executeContainerRebuild(ctx, env, nextProfile, beforeSummary, manifest, irreversible)
 	}
 	return s.executeLimaRebuild(ctx, nextProfile, beforeSummary, manifest, irreversible)
 }
@@ -1076,11 +1084,14 @@ func (s *Server) executeLimaRebuild(ctx context.Context, nextProfile *guestprofi
 	return nil
 }
 
-func (s *Server) executeContainerRebuild(ctx context.Context, nextProfile *guestprofile.Profile, beforeSummary deviceResetSummary, manifest deviceResetArchive, irreversible bool) error {
-	env, err := containerenv.Load(s.profile)
-	if err != nil {
-		return err
-	}
+type rebuildContainerRuntime interface {
+	archiveContainerRuntime
+	RestoreArchive(context.Context, string) error
+	PrepareFresh(context.Context, *guestprofile.Profile, *guestidentity.Identity, io.Writer) error
+	DeleteArchive(context.Context, string) error
+}
+
+func (s *Server) executeContainerRebuild(ctx context.Context, env rebuildContainerRuntime, nextProfile *guestprofile.Profile, beforeSummary deviceResetSummary, manifest deviceResetArchive, irreversible bool) error {
 	current, err := env.State(ctx)
 	if err != nil {
 		return err
@@ -1101,58 +1112,66 @@ func (s *Server) executeContainerRebuild(ctx context.Context, nextProfile *guest
 	if err != nil {
 		return err
 	}
+	manifest.ContainerArchiveID = manifest.ID // Reserve the name even if the engine loses its rename reply.
 	archiveDir, err := s.publishArchiveIntent(manifest)
 	if err != nil {
 		return err
 	}
 	profileDst := filepath.Join(archiveDir, "guest-profile.json")
-	archivedContainer := false
 
-	rollback := func() {
+	rollback := func(cause error) error {
 		s.setMessage("新容器重建未完成，正在自动回滚原容器…")
 		_ = s.hookStopEnv()
-		ok := true
-		if archivedContainer {
-			ok = env.RestoreArchive(ctx, manifest.ID) == nil
+		back, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		active, activeErr := env.State(back)
+		archived, archiveErr := env.ArchiveContainerID(back, manifest.ID)
+		var restoreErr error
+		if activeErr == nil && archiveErr == nil && archived == current.ContainerID {
+			restoreErr = env.RestoreArchive(back, manifest.ID)
+			active, activeErr = env.State(back)
+			archived, archiveErr = env.ArchiveContainerID(back, manifest.ID)
+		}
+		if restoreErr != nil || activeErr != nil || archiveErr != nil || !active.Exists || active.Running || active.ContainerID != current.ContainerID || archived != "" {
+			return errors.Join(cause, errors.New("原容器复位未确认，已保留归档"), activeErr, archiveErr, restoreErr)
 		}
 		if manifest.HasGuestProfile {
-			ok = movePath(profileDst, profileSrc) == nil && ok
+			err = movePath(profileDst, profileSrc)
 		} else if !present[profileSrc] {
-			_ = os.Remove(profileSrc)
-		}
-		if ok {
-			_ = os.RemoveAll(archiveDir)
+			err = os.Remove(profileSrc)
+			if os.IsNotExist(err) {
+				err = nil
+			}
 		} else {
-			// Keep the archive directory when anything could not be put back.
-			diagnostics.Log("error", "device-reset", "container rollback incomplete; archive kept for manual recovery")
+			_, err = os.Lstat(profileSrc)
 		}
+		if err == nil {
+			err = durable.SyncDir(s.profile)
+		}
+		if err != nil {
+			return errors.Join(cause, fmt.Errorf("容器配置回滚未确认，已保留归档：%w", err))
+		}
+		return errors.Join(cause, removeArchiveIntent(archiveDir))
 	}
 
 	if manifest.HasGuestProfile, err = moveIfExists(profileSrc, profileDst); err != nil {
-		rollback()
-		return err
+		return rollback(err)
+	}
+	if err := saveArchiveManifest(archiveDir, manifest); err != nil {
+		return rollback(err)
 	}
 	if _, err := env.ArchiveCurrentIf(ctx, manifest.ID, current.ContainerID); err != nil {
-		rollback()
-		return err
-	}
-	archivedContainer = true
-	manifest.ContainerArchiveID = manifest.ID
-	if err := saveArchiveManifest(archiveDir, manifest); err != nil {
-		rollback()
-		return err
+		return rollback(err)
 	}
 
 	s.setMessage("正在基于固定基础镜像创建全新容器环境…")
 	if err := env.PrepareFresh(ctx, nextProfile, nextIdentity, nil); err != nil {
-		rollback()
-		return fmt.Errorf("创建新容器失败，已自动回滚原容器：%w", err)
+		return rollback(fmt.Errorf("创建新容器失败：%w", err))
 	}
 	startErr := s.hookStartEnv(false)
 	var netErr networkCheckError
 	if startErr != nil && !errors.As(startErr, &netErr) {
-		rollback()
-		return fmt.Errorf("启动新容器失败，已自动回滚原容器：%w", startErr)
+		return rollback(fmt.Errorf("启动新容器失败：%w", startErr))
 	}
 
 	finalArchiveID := manifest.ID
@@ -1281,6 +1300,9 @@ func (s *Server) restoreDeviceArchive(archiveID string) error {
 		}
 		if err := s.swapDeviceArchive(ctx, manifest, stamp); err != nil {
 			return err
+		}
+		if manifest.RuntimeKind == "container" && manifest.ContainerArchiveID == "" {
+			return nil
 		}
 		s.setMessage("正在启动恢复后的环境…")
 		return s.hookStartEnv(false)
@@ -1503,7 +1525,7 @@ func (s *Server) deleteDeviceArchive(ctx context.Context, id string) error {
 			if manifest.State != "ready" {
 				return errors.New("归档未完成，请手动核查保留目录")
 			}
-			if manifest.RuntimeKind == "container" {
+			if manifest.RuntimeKind == "container" && manifest.ContainerArchiveID != "" {
 				env, err := containerenv.Load(s.profile)
 				if err != nil {
 					return err
