@@ -122,7 +122,7 @@ func StartArgs(args []string) ([]string, error) {
 			return nil, fmt.Errorf("unsupported start argument: %s", arg)
 		}
 	}
-	return append(result, "run", "true"), nil
+	return append(result, "control-run"), nil
 }
 
 // split reads agent-vm's options before a command's own words: from the

@@ -17,16 +17,17 @@ import (
 	"github.com/Lee-xeo/Claude-Cage/internal/usererror"
 )
 
-// stallingTLSServices accepts TCP and never answers the ClientHello, which the
+// stallingTLSService accepts TCP and never answers the ClientHello, which the
 // probe reports as a TLS handshake timeout. onAccept runs for every connection,
 // standing in for the core logging while it dials the node.
-func stallingTLSServices(t *testing.T, onAccept func()) []exitProbeService {
+func stallingTLSService(t *testing.T, onAccept func()) (exitProbeService, *http.Client) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
+	recorded := make(chan struct{})
 	t.Cleanup(func() { close(done); ln.Close() })
 	go func() {
 		for {
@@ -35,13 +36,41 @@ func stallingTLSServices(t *testing.T, onAccept func()) []exitProbeService {
 				return
 			}
 			onAccept()
+			select {
+			case recorded <- struct{}{}:
+			case <-done:
+				c.Close()
+				return
+			}
 			go func(conn net.Conn) {
 				defer conn.Close()
 				<-done
 			}(c)
 		}
 	}()
-	return []exitProbeService{{id: "a", name: "主检测服务", endpoint: "https://" + ln.Addr().String()}}
+	// Time out the handshake itself, after the fixture has published the core
+	// diagnostic. A busy Windows scheduler may spend the entire former
+	// 150 ms whole-request budget just establishing loopback TCP.
+	transport := &http.Transport{TLSHandshakeTimeout: 150 * time.Millisecond,
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			var dialer net.Dialer
+			conn, err := dialer.DialContext(ctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			select {
+			case <-recorded:
+				return conn, nil
+			case <-ctx.Done():
+				conn.Close()
+				return nil, ctx.Err()
+			case <-done:
+				conn.Close()
+				return nil, net.ErrClosed
+			}
+		}}
+	t.Cleanup(transport.CloseIdleConnections)
+	return exitProbeService{id: "a", name: "主检测服务", endpoint: "https://" + ln.Addr().String()}, &http.Client{Transport: transport, Timeout: 10 * time.Second}
 }
 
 func useDiagnosticStore(t *testing.T) *diagnostics.Store {
@@ -78,7 +107,7 @@ func TestExitProbeReportsCoreRealityAuthFailure(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := useDiagnosticStore(t)
-			services := stallingTLSServices(t, func() {
+			service, client := stallingTLSService(t, func() {
 				_ = store.Record("warn", "proxy", "[TCP] dial CAGE --> ipv4.icanhazip.com:443 error: 203.0.113.5:443 connect error: REALITY authentication failed")
 				for _, hop := range tc.hops {
 					_ = store.Record("warn", "proxy", dialFailureRecord(managedproxy.DialStageHandshake, "reality", hop))
@@ -94,7 +123,7 @@ func TestExitProbeReportsCoreRealityAuthFailure(t *testing.T) {
 			if tc.selected {
 				ctx = context.WithValue(ctx, selectedRouteProbe{}, true)
 			}
-			ip, err := probeExitIPService(ctx, &http.Client{Timeout: 150 * time.Millisecond}, services[0])
+			ip, err := probeExitIPService(ctx, client, service)
 			if ip != "" || !errors.Is(err, ErrRealityAuthFailed) || errors.Is(err, ErrTLSHandshakeFailed) || errors.Is(err, ErrProxyConnectFailed) {
 				t.Fatalf("expected ErrRealityAuthFailed only, got ip=%q err=%v", ip, err)
 			}
@@ -156,7 +185,7 @@ func TestExitProbeReportsTheStepTheCoreStoppedAt(t *testing.T) {
 	} {
 		t.Run(tc.stage+"/"+tc.cause, func(t *testing.T) {
 			store := useDiagnosticStore(t)
-			services := stallingTLSServices(t, func() {
+			service, client := stallingTLSService(t, func() {
 				_ = store.Record("warn", "proxy", dialFailureRecord(tc.stage, tc.cause, managedproxy.RouteHopSingle))
 			})
 			var checks atomic.Int32
@@ -166,7 +195,7 @@ func TestExitProbeReportsTheStepTheCoreStoppedAt(t *testing.T) {
 			}))
 			defer reachable.Close()
 			ctx := context.WithValue(context.Background(), selectedRouteProbe{}, true)
-			ip, err := probeExitIPService(ctx, &http.Client{Timeout: 150 * time.Millisecond}, services[0])
+			ip, err := probeExitIPService(ctx, client, service)
 			if ip != "" || !errors.Is(err, tc.is) || errors.Is(err, ErrTLSHandshakeFailed) || errors.Is(err, ErrExitProbeTimeout) || errors.Is(err, ErrRealityAuthFailed) {
 				t.Fatalf("got ip=%q err=%v", ip, err)
 			}
@@ -236,7 +265,7 @@ func TestExitProbeKeepsAnAnswerDespiteALoggedDialFailure(t *testing.T) {
 func TestExitProbeReportsTheMostFrequentDialFailure(t *testing.T) {
 	store := useDiagnosticStore(t)
 	var once sync.Once
-	services := stallingTLSServices(t, func() {
+	service, client := stallingTLSService(t, func() {
 		once.Do(func() {
 			for _, record := range []string{
 				dialFailureRecord(managedproxy.DialStageConnect, "timeout", managedproxy.RouteHopExit),
@@ -247,7 +276,7 @@ func TestExitProbeReportsTheMostFrequentDialFailure(t *testing.T) {
 			}
 		})
 	})
-	_, err := probeExitIPService(context.WithValue(context.Background(), selectedRouteProbe{}, true), &http.Client{Timeout: 150 * time.Millisecond}, services[0])
+	_, err := probeExitIPService(context.WithValue(context.Background(), selectedRouteProbe{}, true), client, service)
 	if !errors.Is(err, ErrProxyConnectFailed) || !strings.Contains(err.Error(), "代理链中的中转节点拒绝了连接") {
 		t.Fatalf("got %v", err)
 	}
@@ -259,10 +288,10 @@ func TestExitProbeIgnoresDialFailureBeforeTheProbe(t *testing.T) {
 	_ = store.Record("warn", "proxy", dialFailureRecord(managedproxy.DialStageHandshake, "reality", managedproxy.RouteHopRelay))
 	_ = store.Record("warn", "exit-probe", dialFailureRecord(managedproxy.DialStageHandshake, "reality", ""))
 	time.Sleep(20 * time.Millisecond)
-	services := stallingTLSServices(t, func() {
+	service, client := stallingTLSService(t, func() {
 		_ = store.Record("warn", "exit-probe", "error="+dialFailureRecord(managedproxy.DialStageHandshake, "reality", ""))
 	})
-	ip, err := probeExitIPService(context.WithValue(context.Background(), selectedRouteProbe{}, true), &http.Client{Timeout: 150 * time.Millisecond}, services[0])
+	ip, err := probeExitIPService(context.WithValue(context.Background(), selectedRouteProbe{}, true), client, service)
 	if ip != "" || errors.Is(err, ErrRealityAuthFailed) || !errors.Is(err, ErrTLSHandshakeFailed) || !strings.Contains(err.Error(), "TLS 握手超时") || usererror.Code(err) != "" {
 		t.Fatalf("an earlier or non-core record must not change the classification: ip=%q err=%v", ip, err)
 	}

@@ -320,6 +320,14 @@ func (s *Server) deleteAccountDesktop(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
+	scope := "account:" + id
+	if id == "default" {
+		scope = "default"
+	}
+	if err := s.account.forgetDesktopScope(scope); err != nil {
+		requestError(w, err)
+		return
+	}
 	m.mu.Lock()
 	list, err = s.loadClaudeAccounts()
 	deleted := false

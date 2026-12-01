@@ -24,7 +24,7 @@ set -a
 set +a
 export DISPLAY=":$(cat "$runtime/display")" XAUTHORITY="$runtime/Xauthority" XDG_RUNTIME_DIR="$runtime"
 DBUS_SESSION_BUS_ADDRESS=$(cat "$runtime/bus-address")
-export DBUS_SESSION_BUS_ADDRESS PATH="$runtime/bin:/usr/local/bin:/usr/bin:/bin" BROWSER="$runtime/bin/xdg-open"
+export DBUS_SESSION_BUS_ADDRESS PATH=/usr/local/lib/desktop-openers:/usr/local/bin:/usr/bin:/bin BROWSER=/usr/local/lib/desktop-openers/xdg-open
 cd "$HOME"
 # A second launch hands the link to the window that is already open.
 exec /usr/bin/python3 -I /usr/local/bin/client_runtime.py "${command[@]}" "$url"

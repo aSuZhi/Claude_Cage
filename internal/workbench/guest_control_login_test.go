@@ -64,7 +64,7 @@ func TestCLIControlLoginSkipsWorkUserStartup(t *testing.T) {
 	dispatch("worker", "CAGE_CONTROL_WORKER")
 	login := dispatch("login", "CAGE_CONTROL_LOGIN")
 	var installed, shared, fallback atomic.Int32
-	install := cliChannelEnvironment + "exec " + cliChannelInstallCommand()
+	install := cliChannelEnvironment + "cd / && exec " + cliChannelInstallCommand()
 	answer := func(script string, data []byte) (int, string) {
 		switch script {
 		case install:

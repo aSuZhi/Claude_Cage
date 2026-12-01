@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"al.essio.dev/pkg/shellescape"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -42,22 +43,29 @@ func TestSSHDGuestForwardingRoles(t *testing.T) {
 		t.Fatal("missing sshd policy")
 	}
 	config := filepath.Join(dir, "sshd.conf")
-	if err := os.WriteFile(config, []byte("HostKey "+hostkey+"\n"+policy+"\n"), 0600); err != nil {
-		t.Fatal(err)
+	_, tail, ok = strings.Cut(GuestControlSetup, "<<'CAGE_CHECK_SSH'\n")
+	check, _, end := strings.Cut(tail, "\nCAGE_CHECK_SSH\n")
+	if !ok || !end {
+		t.Fatal("missing effective policy checker")
 	}
-	for role, wanted := range map[string][]string{
-		"cage-control": {"disableforwarding yes"},
-		"cage-relay":   {"permittty no", "allowtcpforwarding no", "allowstreamlocalforwarding remote", "forcecommand account-relay"},
-		"cage-maint":   {"permittty no", "allowtcpforwarding remote", "allowstreamlocalforwarding no", "permitlisten 127.0.0.1:18961", "forcecommand maintenance"},
-	} {
-		out, err := exec.Command(daemon, "-T", "-f", config, "-C", "user="+role+",host=localhost,addr=127.0.0.1").CombinedOutput()
-		if err != nil {
-			t.Fatalf("sshd -T for %s: %s %v", role, out, err)
+	check = strings.ReplaceAll(check, daemon, daemon+" -f "+shellescape.Quote(config))
+	check = strings.Replace(check, "/run/cage-ssh-check.XXXXXX", "./check.XXXXXX", 1)
+	for _, override := range []string{"", "DisableForwarding yes", "GatewayPorts yes", "AuthorizedKeysCommand /usr/bin/true\nAuthorizedKeysCommandUser root"} {
+		prefix := ""
+		if override != "" {
+			prefix = "Match User cage-maint Address 10.0.2.2\n" + override + "\n"
 		}
-		for _, line := range wanted {
-			if !strings.Contains("\n"+string(out), "\n"+line+"\n") {
-				t.Fatalf("%s missing %q", role, line)
-			}
+		if err := os.WriteFile(config, []byte("HostKey "+hostkey+"\n"+prefix+policy+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("/bin/sh", "-c", check)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if (err == nil) != (override == "") {
+			t.Fatalf("sshd override %q: %v %s", override, err, out)
+		}
+		if override != "" && !strings.Contains(string(out), "cage-maint from 10.0.2.2") {
+			t.Fatalf("wrong rejection: %s", out)
 		}
 	}
 }

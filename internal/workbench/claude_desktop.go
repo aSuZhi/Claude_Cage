@@ -114,7 +114,7 @@ func (s *Server) startClaudeDesktop() error {
 	s.desktopStatus.invalidate()
 	defer s.desktopStatus.invalidate()
 	s.setMessage("正在打开 Claude Desktop…")
-	key, err := s.account.desktopKey()
+	key, err := s.desktopPassword(s.operationContext(), "default")
 	if err != nil {
 		return err
 	}

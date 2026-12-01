@@ -18,6 +18,11 @@ import (
 //go:embed linux-account-desktop.sh
 var linuxAccountDesktop string
 
+//go:embed linux-account-session.sh
+var linuxAccountSession string
+
+const accountDesktopLauncher = "/usr/local/lib/desktop-account-start.sh"
+
 type desktopEntry struct {
 	Generation int    `json:"generation,omitempty"`
 	AccountID  string `json:"account_id,omitempty"`
@@ -194,12 +199,14 @@ func (s *Server) changeAccountDesktop(parent context.Context, instance string, a
 			}
 			scope = "node-" + account.ID
 		}
-		key, err = s.account.desktopKey()
+		key, err = s.desktopPassword(parent, "account:"+instance)
 		if err != nil {
 			return err
 		}
 		defer clear(key)
-		if err = s.runDesktopScript("set -euo pipefail\n"+cage.DesktopFileSupportScript(), 20*time.Second); err != nil {
+		programs := cage.DesktopProgram("/usr/local/lib/desktop-account-session.sh", linuxAccountSession) +
+			cage.DesktopProgram(accountDesktopLauncher, linuxAccountDesktop)
+		if err = s.runDesktopScript("set -euo pipefail\n"+cage.DesktopFileSupportScript()+programs, 20*time.Second); err != nil {
 			return err
 		}
 	}
@@ -228,9 +235,17 @@ func (s *Server) changeAccountDesktop(parent context.Context, instance string, a
 			envPrefix += "CAGE_ACCOUNT_LANGUAGE=" + shellescape.Quote(lang) + " "
 		}
 	}
-	command := fmt.Sprintf("exec env %s/bin/bash -c %s -- %s %s %s", envPrefix, shellescape.Quote(linuxAccountDesktop), instance, code, scope)
+	// Older guests can stop or delete a session before the first upgraded start.
+	entry := "-s --"
+	if action == "start" {
+		entry = accountDesktopLauncher
+	}
+	command := fmt.Sprintf("exec env %s/bin/bash --noprofile --norc -p %s %s %s %s", envPrefix, entry, instance, code, scope)
 	cmd := s.link().Command(ctx, command)
-	cmd.Stdin = bytes.NewReader(key)
+	cmd.Stdin = strings.NewReader(linuxAccountDesktop)
+	if action == "start" {
+		cmd.Stdin = bytes.NewReader(key)
+	}
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		if action == "delete" {

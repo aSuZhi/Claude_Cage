@@ -31,7 +31,7 @@ func TestDesktopAppInstanceIsNeutralAndStable(t *testing.T) {
 	if strings.Contains(id, "codex") {
 		t.Fatalf("instance %q names the plugin", id)
 	}
-	for name, script := range map[string]string{"session": linuxAppDesktop, "install": linuxAppInstall, "remove": linuxAppRemove} {
+	for name, script := range map[string]string{"session": linuxAppSession, "launcher": linuxAppDesktop, "install": linuxAppInstall, "remove": linuxAppRemove} {
 		if regexp.MustCompile(`desktop-app-\$app_id|desktop-\$id|desktop-\$app_id`).FindString(script) == "" && name != "session" {
 			t.Fatalf("%s does not use the instance name", name)
 		}
@@ -227,7 +227,7 @@ func TestDesktopAppSessionUsesHiDPIAndDynamicScaling(t *testing.T) {
 		`_NET_WM_STATE_MAXIMIZED_VERT`,
 		`WM_TRANSIENT_FOR`,
 	} {
-		if !strings.Contains(linuxAppDesktop, want) {
+		if !strings.Contains(linuxAppSession, want) {
 			t.Fatalf("linux-app-desktop.sh missing HiDPI/desktop alignment piece %q", want)
 		}
 	}

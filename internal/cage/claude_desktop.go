@@ -1,6 +1,13 @@
 package cage
 
-import _ "embed"
+import (
+	_ "embed"
+
+	"al.essio.dev/pkg/shellescape"
+)
+
+//go:embed desktop-opener.py
+var desktopOpener string
 
 //go:embed claude-desktop-install.sh
 var claudeDesktopInstall string
@@ -44,6 +51,18 @@ sudo -H -u cage xdg-mime default workbench-web.desktop x-scheme-handler/http x-s
 `
 }
 
+// DesktopProgram publishes a complete program from the embedded source into its root-owned
+// executable directory. A concurrent Desktop launch cannot see a partial script.
+func DesktopProgram(path, script string) string {
+	const publish = `tmp=$(mktemp "$1.XXXXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+cat > "$tmp"
+chmod 0555 "$tmp"
+mv -fT -- "$tmp" "$1"`
+	return shellescape.QuoteCommand([]string{"/usr/bin/sudo", "-n", "/bin/sh", "-ceu", publish, "sh", path}) +
+		" <<'CAGE_DESKTOP_PROGRAM'\n" + script + "\nCAGE_DESKTOP_PROGRAM\n"
+}
+
 func ClaudeDesktopInstallScript() string {
 	return ToolInstallPrelude() + claudeDesktopInstall + "\n" + ClaudeDesktopProvisionScript()
 }
@@ -51,9 +70,10 @@ func ClaudeDesktopInstallScript() string {
 // DesktopFileSupportScript installs the session FileChooser portal helper and
 // syncs the shared host transfer workspace for both default and account Desktops.
 func DesktopFileSupportScript() string {
-	return fileInputScript() + `
+	return fileInputScript() + "\nsudo install -d -o root -g root -m 0755 /usr/local/lib/desktop-openers\n" +
+		DesktopProgram("/usr/local/lib/desktop-openers/xdg-open", desktopOpener) + `
 sudo install -d -m 0755 /etc/claude-cage
-sudo python3 - <<'CAGE_DESKTOP_DOWNLOAD_CONFIG'
+sudo /usr/bin/env -C / /usr/bin/python3 -I - <<'CAGE_DESKTOP_DOWNLOAD_CONFIG'
 import json, os
 from pathlib import Path
 source = Path('/etc/claude-cage/browser-control.json')
@@ -73,10 +93,9 @@ func ClaudeDesktopProvisionScript() string {
 	return "set -euo pipefail\n" + clientRuntimeScript() + sharedClipboardScript() + nativeInputScript() + DesktopFileSupportScript() + displayGovernorScript() +
 		"sudo install -d -m 0755 /etc/claude-cage\n" +
 		"sudo tee /usr/local/lib/desktop-history.py >/dev/null <<'DESKTOP_HISTORY'\n" + desktopHistory + "\nDESKTOP_HISTORY\n" +
-		"sudo tee /usr/local/bin/cage-claude-session >/dev/null <<'CAGE_CLAUDE_SESSION'\n" + claudeDesktopSession + "\nCAGE_CLAUDE_SESSION\n" +
-		"sudo tee /usr/local/bin/cage-claude-open >/dev/null <<'CAGE_CLAUDE_OPEN'\n" + claudeDesktopOpen + "\nCAGE_CLAUDE_OPEN\n" +
-		"sudo tee /usr/local/bin/cage-claude-start >/dev/null <<'CAGE_CLAUDE_START'\n" + claudeDesktopStart + "\nCAGE_CLAUDE_START\n" +
-		"sudo chmod 0755 /usr/local/bin/cage-claude-session /usr/local/bin/cage-claude-open /usr/local/bin/cage-claude-start\n" + guestOpenScript() + `
+		DesktopProgram("/usr/local/bin/cage-claude-session", claudeDesktopSession) +
+		DesktopProgram("/usr/local/bin/cage-claude-open", claudeDesktopOpen) +
+		DesktopProgram("/usr/local/bin/cage-claude-start", claudeDesktopStart) + guestOpenScript() + `
 printf 'cage-browser ALL=(cage) NOPASSWD: /usr/local/bin/cage-claude-open *\n' | sudo tee /etc/sudoers.d/cage-claude-desktop >/dev/null
 sudo chmod 0440 /etc/sudoers.d/cage-claude-desktop
 sudo tee /etc/claude-cage/desktop-openbox.xml >/dev/null <<'CAGE_CLAUDE_WINDOWS'

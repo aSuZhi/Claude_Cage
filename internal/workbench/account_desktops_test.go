@@ -418,7 +418,7 @@ func TestLinuxAccountDesktopScriptWiresPortalAndIsolatedInput(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		"/usr/local/bin/cage-desktop-files --open",
+		"BROWSER=/usr/local/lib/desktop-openers/xdg-open",
 		"/usr/local/bin/cage-desktop-files &",
 		"export GTK_USE_PORTAL=1",
 		"--xdg-portal-required-version=3",
@@ -443,18 +443,15 @@ func TestLinuxAccountDesktopScriptWiresPortalAndIsolatedInput(t *testing.T) {
 		`/usr/local/bin/cage-display-governor &`,
 		`Gtk/EnableAnimations 0`,
 	} {
-		if !strings.Contains(linuxAccountDesktop, want) {
+		if !strings.Contains(linuxAccountDesktop+"\n"+linuxAccountSession, want) {
 			t.Fatalf("linux-account-desktop.sh missing %q", want)
 		}
 	}
 	if strings.Contains(linuxAccountDesktop, "BindPaths=/tmp/.X11-unix") {
 		t.Fatal("linux-account-desktop.sh must keep /tmp/.X11-unix isolated under PrivateTmp")
 	}
-	// /run is mounted noexec in the guest. An opener there is skipped and the
-	// system xdg-open keeps the quotes around --user-data-dir, so the login
-	// callback starts a Desktop without this instance's data folder.
-	if strings.Contains(linuxAccountDesktop, `"$XDG_RUNTIME_DIR/bin`) || !strings.Contains(linuxAccountDesktop, `opener="$base/bin"`) {
-		t.Fatal("linux-account-desktop.sh must install its xdg-open in the private profile, not under /run")
+	if !strings.Contains(linuxAccountSession, "BROWSER=/usr/local/lib/desktop-openers/xdg-open") || strings.Contains(linuxAccountSession, "$base/bin") {
+		t.Fatal("the Desktop opener must be installed on a root-owned executable filesystem")
 	}
 }
 

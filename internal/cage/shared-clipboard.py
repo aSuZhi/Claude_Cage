@@ -1,14 +1,18 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -I
 """Share CLIPBOARD selections over a private stdin/stdout channel.
 
 No clipboard payload is logged. File bytes use a separate streaming archive.
 """
+import os
+
+if __name__ == "__main__":
+    os.chdir("/")
+
 import base64
 from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
-import os
 from pathlib import Path
 import queue
 import shutil

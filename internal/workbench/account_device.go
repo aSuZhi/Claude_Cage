@@ -53,14 +53,14 @@ func (a *localAccount) enrollDevice(kind string) (deviceCredential, error) {
 		return deviceCredential{}, err
 	}
 	aead, _ := deviceAEAD(secret)
-	device.SealedKey = aead.Seal(nil, device.Nonce, a.key, []byte(kind+":"+device.ID))
+	device.SealedKey = aead.Seal(nil, device.Nonce, a.key, grantDomain(a.record.Version, kind+":"+device.ID))
 	record := *a.record
 	record.Devices = maps.Clone(record.Devices)
 	if record.Devices == nil {
 		record.Devices = map[string]accountDevice{}
 	}
 	record.Devices[kind] = device
-	if err := writePrivate(a.path, record); err != nil {
+	if err := a.saveRecord(&record); err != nil {
 		return deviceCredential{}, errors.New("快捷登录未能保存，请重试")
 	}
 	a.record = &record
@@ -75,7 +75,7 @@ func (a *localAccount) revokeDevice(kind string) error {
 	record := *a.record
 	record.Devices = maps.Clone(record.Devices)
 	delete(record.Devices, kind)
-	if err := writePrivate(a.path, record); err != nil {
+	if err := a.saveRecord(&record); err != nil {
 		return errors.New("快捷登录未能关闭，请重试")
 	}
 	a.record = &record
@@ -90,7 +90,7 @@ func (a *localAccount) clearAuthenticationRequirement() error {
 	}
 	record := *a.record
 	record.RequireAuthentication = false
-	if err := writePrivate(a.path, record); err != nil {
+	if err := a.saveRecord(&record); err != nil {
 		return errors.New("无法保存解锁状态，请重试")
 	}
 	a.record = &record
@@ -99,7 +99,7 @@ func (a *localAccount) clearAuthenticationRequirement() error {
 func (a *localAccount) unlockDevice(kind string, credential deviceCredential) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.record == nil || !validDeviceKind(kind) {
+	if a.record == nil || a.record.Version != accountVersion || len(a.record.Rekey) != 0 || !validDeviceKind(kind) {
 		return errors.New("快捷登录不可用，请使用密码")
 	}
 	if kind == "automatic" && a.record.RequireAuthentication {
@@ -115,7 +115,7 @@ func (a *localAccount) unlockDevice(kind string, credential deviceCredential) er
 	}
 	defer clear(secret)
 	aead, _ := deviceAEAD(secret)
-	key, err := aead.Open(nil, device.Nonce, device.SealedKey, []byte(kind+":"+device.ID))
+	key, err := aead.Open(nil, device.Nonce, device.SealedKey, grantDomain(a.record.Version, kind+":"+device.ID))
 	if err != nil {
 		return errors.New("快捷登录凭据无效")
 	}
@@ -138,7 +138,7 @@ func (a *localAccount) lockAccess(logout bool) error {
 		record.Devices = nil
 		record.TrustedUnlock = nil
 	}
-	if err := writePrivate(a.path, record); err != nil {
+	if err := a.saveRecord(&record); err != nil {
 		return errors.New("无法保存账户锁定状态，请重试")
 	}
 	a.record = &record

@@ -62,8 +62,8 @@ if ! declare -F cage_install_tool >/dev/null; then
   source "$here/repository-key.sh"
   source "$here/guest-tools.sh"
   cage_curl_download() { shift; curl "$@"; }
-  cage_apt_snapshot() { sudo /usr/bin/python3 -I - "$@" <"$here/apt_source_policy.py"; }
-  cage_publish_claude() { sudo /usr/bin/python3 -I "$here/publish_claude.py" "$@"; }
+  cage_apt_snapshot() { sudo /usr/bin/env -C / /usr/bin/python3 -I - "$@" <"$here/apt_source_policy.py"; }
+  cage_publish_claude() { sudo /usr/bin/env -C / /usr/bin/python3 -I "$here/publish_claude.py" "$@"; }
 fi
 
 install_repository_key() (

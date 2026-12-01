@@ -212,7 +212,9 @@ func TestGuestServicesVerifyIndependentSnapshot(t *testing.T) {
 set -eu
 cfg=/run/cage-apt.fixture/apt.conf
 case "$1" in
-  /usr/bin/python3)
+  /usr/bin/env)
+    test "$2" = -C && test "$3" = / && test "$4" = /usr/bin/python3 || exit 90
+    shift 3
     test "$2" = -I && test "$3" = - && test "$4" = /dev/null && test "$5" = services && test -z "$6$7" || exit 90
     cat > policy
     grep -Fq 'def freeze_ring(' policy || exit 91

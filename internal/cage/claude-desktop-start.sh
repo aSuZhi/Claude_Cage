@@ -1,4 +1,5 @@
-#!/usr/bin/env bash
+#!/bin/bash -p
+export PATH=/usr/local/bin:/usr/bin:/bin
 set -euo pipefail
 if systemctl is-active --quiet cage-claude-desktop.service; then
   test -f /run/cage-desktop/keyring-ready || { echo '请先保存并关闭现有 Claude Desktop，再使用 Cage 账户重新打开。' >&2; exit 1; }

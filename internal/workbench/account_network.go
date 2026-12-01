@@ -330,7 +330,11 @@ func (s *Server) ensureAccountNetwork(ctx context.Context, id, node string) erro
 			}
 		}
 	}
-	link := &accountNetworkLink{node: node, done: make(chan struct{}), cancel: cancel}
+	// The SSH stdin pipe is the relay's lease, including after bearer delivery.
+	link := &accountNetworkLink{node: node, done: make(chan struct{}), cancel: func() {
+		_ = in.Close()
+		cancel()
+	}}
 	type readySignal struct {
 		pid     int
 		readErr error

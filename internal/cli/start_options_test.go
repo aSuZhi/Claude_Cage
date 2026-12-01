@@ -13,7 +13,7 @@ func TestStartArgsResetAndReuse(t *testing.T) {
 	se := newStartEnv(t)
 	se.base()
 	plain, err := StartArgs(nil)
-	if err != nil || !slices.Equal(plain, []string{"run", "true"}) {
+	if err != nil || !slices.Equal(plain, []string{"control-run"}) {
 		t.Fatalf("plain start: %q %v", plain, err)
 	}
 	if code := se.run(plain...); code != 0 {

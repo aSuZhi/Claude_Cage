@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/paths"
 	"github.com/Lee-xeo/Claude-Cage/internal/version"
 	"github.com/Lee-xeo/Claude-Cage/internal/vmname"
 )
@@ -45,7 +46,7 @@ var stateful = map[string]bool{
 	"name": true, "list": true, "status": true, "stop": true, "rm": true, "destroy": true, "destroy-all": true,
 	"info": true, "env": true, "project-env": true, "claude": true, "opencode": true, "codex": true, "vibe": true,
 	"pi": true, "shell": true, "sh": true, "run": true, "setup": true, "doctor": true, "install": true,
-	"uninstall": true, "code": true,
+	"uninstall": true, "code": true, "control-run": true,
 }
 
 // needsState reports whether the command line runs a command in stateful.
@@ -116,6 +117,18 @@ func (e *app) main(ctx context.Context, args []string) int {
 		return e.agentCmd(ctx, cmd, opts, args)
 	case "shell", "sh":
 		return e.shellCmd(ctx, opts, args)
+	case "control-run":
+		return e.inVM(ctx, opts, false, func(s *start) int {
+			if len(args) == 0 {
+				return 0
+			}
+			status, err := s.shellRun(e.io.Stdin, paths.Guest(s.dir), args...)
+			if err != nil {
+				fmt.Fprintln(e.io.Stderr, err)
+				return 1
+			}
+			return status
+		})
 	case "run":
 		return e.runCmd(ctx, opts, args)
 	case "setup":

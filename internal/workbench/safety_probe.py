@@ -178,7 +178,7 @@ except OSError: print('unknown')
 """
     result["private_file"] = "unknown"
     try:
-        check = subprocess.run(["sudo", "-n", "python3", "-c", root_probe, args["private_file"]], capture_output=True, text=True, timeout=3, check=True)
+        check = subprocess.run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c", root_probe, args["private_file"]], cwd="/", capture_output=True, text=True, timeout=3, check=True)
         result["private_file"] = check.stdout.strip()
     except (OSError, subprocess.SubprocessError):
         pass

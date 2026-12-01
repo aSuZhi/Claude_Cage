@@ -67,7 +67,7 @@ func testServer(t *testing.T) *Server {
 	}
 	// Non-account tests exercise an already unlocked workbench. Account tests
 	// replace this in-memory fixture with the real persisted account store.
-	account := &localAccount{path: filepath.Join(profile, "account.json"), record: &accountRecord{Version: 1, Username: "Test"}}
+	account := &localAccount{path: filepath.Join(profile, "account.json"), record: &accountRecord{Version: accountVersion, Username: "Test"}}
 	account.setKey(make([]byte, 32))
 	s := &Server{account: account, profile: profile, configPath: path, origin: "http://localhost:17777", token: strings.Repeat("a", 64), session: strings.Repeat("b", 64), preferences: Preferences{Keyboard: "mac"}}
 	t.Cleanup(func() {

@@ -31,7 +31,7 @@ func newAccountRecovery(record *accountRecord, key []byte) (string, error) {
 	if _, err = rand.Read(recovery.Nonce); err != nil {
 		return "", err
 	}
-	recovery.SealedKey = aead.Seal(nil, recovery.Nonce, key, []byte(accountRecoveryDomain))
+	recovery.SealedKey = aead.Seal(nil, recovery.Nonce, key, grantDomain(record.Version, accountRecoveryDomain))
 	record.Recovery = recovery
 	raw := strings.ToUpper(hex.EncodeToString(secret))
 	groups := make([]string, 0, 8)
@@ -61,7 +61,7 @@ func (a *localAccount) generateRecovery(password string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err = writePrivate(a.path, &record); err != nil {
+	if err = a.saveRecord(&record); err != nil {
 		return "", errors.New("恢复密钥未能保存，原有恢复方式保持有效")
 	}
 	a.record = &record
@@ -78,6 +78,9 @@ func (a *localAccount) resetPassword(code, password string) (string, error) {
 	if time.Now().Before(a.nextAttempt) {
 		return "", errors.New("请稍后再试")
 	}
+	if err := a.resumeRekey(); err != nil {
+		return "", err
+	}
 	var key []byte
 	// Accept formatting whitespace, hyphens and either case, without accepting
 	// shortened keys or guessing characters. Bound work before normalization.
@@ -86,7 +89,7 @@ func (a *localAccount) resetPassword(code, password string) (string, error) {
 		secret, err := hex.DecodeString(normalized)
 		if err == nil && len(secret) == 32 {
 			aead, _ := deviceAEAD(secret)
-			key, _ = aead.Open(nil, a.record.Recovery.Nonce, a.record.Recovery.SealedKey, []byte(accountRecoveryDomain))
+			key, _ = aead.Open(nil, a.record.Recovery.Nonce, a.record.Recovery.SealedKey, grantDomain(a.record.Version, accountRecoveryDomain))
 		}
 		clear(secret)
 	}
@@ -95,6 +98,11 @@ func (a *localAccount) resetPassword(code, password string) (string, error) {
 		return "", errors.New("恢复密钥不正确或已失效，请核对保存的最新密钥")
 	}
 	defer clear(key)
+	if a.record.Version == 1 {
+		fresh, recovery, err := a.rotateLegacy(key, password, true)
+		clear(fresh)
+		return recovery, err
+	}
 	record, err := a.passwordRecord(key, password)
 	if err != nil {
 		return "", err
@@ -109,7 +117,7 @@ func (a *localAccount) resetPassword(code, password string) (string, error) {
 	record.TrustedDevice = ""
 	record.Devices = nil
 	record.RequireAuthentication = true
-	if err = writePrivate(a.path, record); err != nil {
+	if err = a.saveRecord(record); err != nil {
 		return "", errors.New("新密码未能保存，原密码与恢复密钥仍然有效")
 	}
 	a.record = record

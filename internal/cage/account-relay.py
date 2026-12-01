@@ -203,39 +203,49 @@ async def main():
             raise ValueError("missing relay authorization")
         AUTH_HEADER = f"Proxy-Authorization: Bearer {token}\r\n".encode("ascii")
     loop = asyncio.get_running_loop()
-    await loop.create_datagram_endpoint(UDP, local_addr=("127.0.0.1", 53))
-    servers = [
-        await asyncio.start_unix_server(browser_connect, LOGIN_SOCKET),
-        await asyncio.start_server(dns_tcp, "127.0.0.1", 53),
-        await asyncio.start_server(tcp, "127.0.0.1", 15301),
-        await asyncio.start_server(host_tools, "127.0.0.1", TOOLS_PORT),
-    ]
-    os.chmod(LOGIN_SOCKET, 0o660)
-    ended = asyncio.Event()
+    clients = {}
+    servers = []
 
-    def controller():
-        if not os.read(0, 64):
-            ended.set()
+    def accepted(handler):
+        def start(reader, writer):
+            task = asyncio.create_task(handler(reader, writer))
+            clients[task] = writer
+            task.add_done_callback(lambda completed: clients.pop(completed, None))
+        return start
 
-    loop.add_reader(0, controller)
-    print("ready", os.getpid(), flush=True)
-    while not ended.is_set():
+    transport, _ = await loop.create_datagram_endpoint(UDP, local_addr=("127.0.0.1", 53))
+    try:
+        servers.append(await asyncio.start_unix_server(accepted(browser_connect), LOGIN_SOCKET))
+        for handler, port in ((dns_tcp, 53), (tcp, 15301), (host_tools, TOOLS_PORT)):
+            servers.append(await asyncio.start_server(accepted(handler), "127.0.0.1", port))
+        os.chmod(LOGIN_SOCKET, 0o660)
+        # The controller owns the lease. Other UIDs' /proc entries need not
+        # be visible to the relay, even in its own network namespace.
+        ended = asyncio.Event()
+
+        def controller():
+            if not os.read(0, 64):
+                ended.set()
+
+        loop.add_reader(0, controller)
         try:
-            await asyncio.wait_for(ended.wait(), 90)
-        except asyncio.TimeoutError:
-            inode = os.stat("/proc/self/ns/net").st_ino
-            for pid in os.listdir("/proc"):
-                if not pid.isdecimal() or int(pid) == os.getpid():
-                    continue
-                try:
-                    if os.stat(f"/proc/{pid}/ns/net").st_ino == inode:
-                        break
-                except OSError:
-                    continue
-            else:
-                break
-    for server in servers:
-        server.close()
+            print("ready", os.getpid(), flush=True)
+            await ended.wait()
+        finally:
+            loop.remove_reader(0)
+    finally:
+        transport.close()
+        for server in servers:
+            server.close()
+        # wait_closed can wait for every accepted stream on Debian. Release
+        # peers blocked in a read when the SSH lease ends, before joining it.
+        active = list(clients.items())
+        for task, writer in active:
+            writer.close()
+            task.cancel()
+        await asyncio.gather(*(task for task, _ in active), return_exceptions=True)
+        await asyncio.gather(*(server.wait_closed() for server in servers))
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

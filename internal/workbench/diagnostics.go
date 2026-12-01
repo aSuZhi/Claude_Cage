@@ -65,7 +65,7 @@ func (s *Server) diagnosticExport(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 		defer cancel()
 		var err error
-		guest, err = s.guest(ctx, `sudo python3 - <<'CAGE_DIAGNOSTIC_JOURNAL'
+		guest, err = s.guest(ctx, `sudo /usr/bin/env -C / /usr/bin/python3 -I - <<'CAGE_DIAGNOSTIC_JOURNAL'
 import subprocess, sys
 result = subprocess.run(['journalctl','--namespace=cage','--no-pager','-o','short-iso','-n','150','--since','14 days ago'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5, check=True)
 data = result.stdout

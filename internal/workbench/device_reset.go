@@ -284,7 +284,7 @@ func (s *Server) runGuestDeviceReset(ctx context.Context, request map[string]any
 		return nil, err
 	}
 	python := []string{"sudo", "-n", "/usr/bin/python3", "-I", "-c", deviceResetScript, p.WorkHomePath(), p.BrowserHomePath()}
-	return s.guest(ctx, "exec "+shellescape.QuoteCommand(python)+" <<'DEVICE_RESET_INPUT'\n"+string(input)+"\nDEVICE_RESET_INPUT\n")
+	return s.guest(ctx, "cd / && exec "+shellescape.QuoteCommand(python)+" <<'DEVICE_RESET_INPUT'\n"+string(input)+"\nDEVICE_RESET_INPUT\n")
 }
 
 func macSuffix(mac string) string {

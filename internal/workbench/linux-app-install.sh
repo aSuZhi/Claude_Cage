@@ -224,7 +224,7 @@ added=$(comm -13 "$temporary/apt-before" "$temporary/apt-after" | grep -vxF "/et
 
 # The record is root's: what the session runs comes only from here.
 sudo install -d -m 0755 "$record_dir"
-sudo python3 -I - "$record_dir/app.json" "$app_source" "$version" "$package" "$command_json" "$app_schemes" "$added" <<'RECORD'
+sudo /usr/bin/env -C / /usr/bin/python3 -I - "$record_dir/app.json" "$app_source" "$version" "$package" "$command_json" "$app_schemes" "$added" <<'RECORD'
 import json, os, sys
 path, source, version, package, command, schemes, added = sys.argv[1:]
 previous = {}
@@ -245,7 +245,7 @@ os.chmod(temporary, 0o644)
 os.replace(temporary, path)
 RECORD
 # Rebuild the table of schemes from every installed application's record.
-sudo python3 -I - <<'SCHEMES'
+sudo /usr/bin/env -C / /usr/bin/python3 -I - <<'SCHEMES'
 import json, os
 from pathlib import Path
 root = Path("/usr/local/lib/desktop-apps")

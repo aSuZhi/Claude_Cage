@@ -16,7 +16,7 @@ import (
 func TestVMStartDispatch(t *testing.T) {
 	for _, reset := range []bool{false, true} {
 		t.Run("reset="+strconv.FormatBool(reset), func(t *testing.T) {
-			args := []string{"run", "true"}
+			args := []string{"control-run"}
 			if reset {
 				args = append([]string{"--reset"}, args...)
 			}
@@ -85,7 +85,7 @@ func TestVMStartFailureStopsBeforeNextStage(t *testing.T) {
 			var events []string
 			var output bytes.Buffer
 			code, _, _ := captureRun(t, func() int {
-				return startEnvironment([]string{"--reset", "run", "true"}, cli.IO{Stdout: &output, Stderr: &output}, func([]string, cli.IO) int {
+				return startEnvironment([]string{"--reset", "control-run"}, cli.IO{Stdout: &output, Stderr: &output}, func([]string, cli.IO) int {
 					events = append(events, "boot")
 					if phase == "boot" {
 						return 7

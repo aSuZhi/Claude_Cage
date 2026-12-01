@@ -33,22 +33,6 @@ func (b *lockedBuffer) String() string {
 	return b.buf.String()
 }
 
-func extractAccountDesktopSession(t *testing.T) string {
-	t.Helper()
-	const startMarker = "cat >\"$program\" <<'SESSION'\n"
-	const endMarker = "\nSESSION\n"
-	start := strings.Index(linuxAccountDesktop, startMarker)
-	if start < 0 {
-		t.Fatal("SESSION heredoc start not found in linux-account-desktop.sh")
-	}
-	rest := linuxAccountDesktop[start+len(startMarker):]
-	end := strings.Index(rest, endMarker)
-	if end < 0 {
-		t.Fatal("SESSION heredoc end not found in linux-account-desktop.sh")
-	}
-	return rest[:end+1]
-}
-
 func TestAccountDesktopScriptsParse(t *testing.T) {
 	bash, err := exec.LookPath("bash")
 	if err != nil {
@@ -56,7 +40,7 @@ func TestAccountDesktopScriptsParse(t *testing.T) {
 	}
 	for name, script := range map[string]string{
 		"launcher": linuxAccountDesktop,
-		"session":  extractAccountDesktopSession(t),
+		"session":  linuxAccountSession,
 	} {
 		t.Run(name, func(t *testing.T) {
 			cmd := exec.Command(bash, "-n")
@@ -73,7 +57,7 @@ func TestAccountDesktopSessionStopMarkerDistinguishesCleanStopFromCrash(t *testi
 	if err != nil {
 		t.Skip("bash unavailable")
 	}
-	sessionScript := extractAccountDesktopSession(t)
+	sessionScript := linuxAccountSession
 	cases := []struct {
 		name           string
 		staleMarker    bool

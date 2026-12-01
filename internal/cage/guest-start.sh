@@ -63,7 +63,7 @@ if ! dpkg-query -W -f='${Status}' chromium-l10n 2>/dev/null | grep -qx 'install 
   sudo env DEBIAN_FRONTEND=noninteractive APT_CONFIG="${CAGE_APT_CONFIG:-/dev/null}" apt-get install -y --no-install-recommends --no-remove chromium-l10n </dev/null
 fi
 # Publish per-VM control credentials for the browser process and SSH owner only.
-sudo env CAGE_DISPLAY_SCALE="${CAGE_DISPLAY_SCALE:-2}" CAGE_WORKSPACE="$PWD" CAGE_USER_HOME="$HOME" python3 - <<'PYCONTROL'
+sudo /usr/bin/env -C / CAGE_DISPLAY_SCALE="${CAGE_DISPLAY_SCALE:-2}" CAGE_WORKSPACE="$PWD" CAGE_USER_HOME="$HOME" /usr/bin/python3 -I - <<'PYCONTROL'
 import json, os, secrets, grp, tempfile
 from pathlib import Path
 def atomic_write(target, text, mode, gid=None):
@@ -109,7 +109,7 @@ d['editorPassword']=next(line.split(':',1)[1].strip() for line in yaml.read_text
 atomic_write(p, json.dumps(d), 0o640, grp.getgrnam('cage-browser').gr_gid)
 atomic_write(p.with_name('desktop-downloads.json'), json.dumps({'workspace': d['workspace']}), 0o644)
 PYCONTROL
-sudo -u cage-browser env CAGE_LANGUAGE="$CAGE_LANGUAGE" CAGE_GUEST_THEME="${CAGE_GUEST_THEME:-}" python3 - <<'PYCODE'
+sudo -u cage-browser /usr/bin/env -C / CAGE_LANGUAGE="$CAGE_LANGUAGE" CAGE_GUEST_THEME="${CAGE_GUEST_THEME:-}" /usr/bin/python3 -I - <<'PYCODE'
 import json, os
 from pathlib import Path
 p = Path.home() / "profile/Default/Preferences"
@@ -164,7 +164,7 @@ except Exception:
 PYCODE
 if [ "${CAGE_GUEST_THEME:-}" = light ] || [ "${CAGE_GUEST_THEME:-}" = dark ]; then
   # Appearance never decides whether the session starts.
-  sudo -u cage-browser env CAGE_GUEST_THEME="$CAGE_GUEST_THEME" python3 - <<'PYTHEME' || echo 'theme: browser preference not updated' >&2
+  sudo -u cage-browser /usr/bin/env -C / CAGE_GUEST_THEME="$CAGE_GUEST_THEME" /usr/bin/python3 -I - <<'PYTHEME' || echo 'theme: browser preference not updated' >&2
 import json, os, tempfile
 from pathlib import Path
 p = Path("/home/cage-browser/theme.json")
@@ -212,5 +212,5 @@ sudo systemctl restart cage-display cage-window-manager cage-browser
 if [ "${CAGE_GUEST_THEME:-}" = light ] || [ "${CAGE_GUEST_THEME:-}" = dark ]; then
   /usr/local/bin/cage-apply-theme "$CAGE_GUEST_THEME" || echo 'theme: some preferences not updated' >&2
 fi
-sudo python3 /usr/local/lib/cage-wait-services.py
+sudo /usr/bin/env -C / /usr/bin/python3 -I /usr/local/lib/cage-wait-services.py
 printf 'Cage services ready. Timezone=%s Locale=%s Browser=%s\n' "$CAGE_TZ" "$CAGE_LOCALE" "$CAGE_LANGUAGE"

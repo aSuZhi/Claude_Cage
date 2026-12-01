@@ -621,6 +621,9 @@ func (s *start) afterBoot(isNew, wasRunning, wantWritable bool) error {
 		payload = strings.TrimRight(env.Payload(s.state.Path("env"), s.dir), "\n")
 	}
 	probe := s.probe(payload, guestEnv, guestRuntime)
+	if !probe.envOK {
+		return errors.New("guest control channel could not synchronize the environment; restart the VM to provision cage-control")
+	}
 	if o.Scratch && probe.writable != "true" {
 		s.warnf("Error: %s is not writable in VM '%s'.", s.dir, s.name)
 		return errStop
@@ -666,7 +669,7 @@ func (s *start) afterBoot(isNew, wasRunning, wantWritable bool) error {
 			return errStop
 		}
 		s.recordPolicy()
-		if probe = s.probe(payload, guestEnv, guestRuntime); probe.writable != want {
+		if probe = s.probe(payload, guestEnv, guestRuntime); !probe.envOK || probe.writable != want {
 			switch {
 			case probe.writable == "lost":
 				s.warnf("Error: the project share did not mount in VM '%s':\n  %s\nLima's log: %s", s.name, s.dir, filepath.Join(LimaHome(s.state), s.name, "ha.stderr.log"))
@@ -706,7 +709,8 @@ func (s *start) afterBoot(isNew, wasRunning, wantWritable bool) error {
 	case guestRuntime != "":
 		if probe.runtimeFound {
 			fmt.Fprintln(s.io.Stdout, "Running project runtime setup...")
-			s.shellRun(nil, guest, "zsh", "-lc", `[ -f "$3" ] || exit 0; i="$(awk "$1" "$3")" && awk "$2" "$3" | "$i" -s`,
+			s.shellRun(nil, guest, "sh", "-c", `[ -f "$3" ] || exit 0; i="$(awk "$1" "$3")" || exit 1
+if [ "$i" = zsh ]; then awk "$2" "$3" | /usr/bin/zsh -f -s; else awk "$2" "$3" | "$i" -s; fi`,
 				"agent-vm", runscript.ShebangAWK, runscript.StripCRAWK, guestRuntime)
 		}
 	case projectRuntime != "" && isFile(projectRuntime):
@@ -740,8 +744,7 @@ func readRegular(p string) (string, bool) {
 }
 
 // runHostScript runs a runtime script the host reads in the VM, piped in,
-// CRs dropped, under the shell it declares, from a login zsh: the VM's PATH
-// and ~/.agent-vm.env apply.
+// CRs dropped, under the interpreter it declares, without login hooks.
 func (s *start) runHostScript(path string) {
 	b, ok := readRegular(path)
 	if !ok {
@@ -749,7 +752,11 @@ func (s *start) runHostScript(path string) {
 		return
 	}
 	interp := runscript.Interpreter(b)
-	s.shellRun(strings.NewReader(env.StripCR(b)), paths.Guest(s.dir), "zsh", "-lc", "exec "+interp+" -s")
+	args := []string{interp, "-s"}
+	if interp == "zsh" {
+		args = []string{"zsh", "-f", "-s"}
+	}
+	s.shellRun(strings.NewReader(env.StripCR(b)), paths.Guest(s.dir), args...)
 }
 
 // shellRun runs args in the VM, its output on the command's, and returns
@@ -762,7 +769,7 @@ func (s *start) shellRun(stdin io.Reader, workdir string, args ...string) (int, 
 	if stdin == nil {
 		stdin = strings.NewReader("")
 	}
-	return b.Shell(s.ctx, s.name, vm.ShellOpts{Workdir: workdir, Args: args, Stdin: stdin, Stdout: s.io.Stdout, Stderr: s.io.Stderr})
+	return b.Shell(s.ctx, s.name, vm.ShellOpts{Control: true, Workdir: workdir, Args: args, Stdin: stdin, Stdout: s.io.Stdout, Stderr: s.io.Stderr})
 }
 
 // terminfo puts the host's terminfo entry in the VM, for terminals Debian
@@ -777,7 +784,7 @@ func (s *start) terminfo() {
 		return
 	}
 	b, _ := s.backend()
-	code, err := b.Shell(s.ctx, s.name, vm.ShellOpts{Args: []string{"sudo", "tic", "-x", "-"}, Stdin: bytes.NewReader(entry), Stdout: io.Discard, Stderr: io.Discard})
+	code, err := b.Shell(s.ctx, s.name, vm.ShellOpts{Control: true, Args: []string{"sudo", "tic", "-x", "-"}, Stdin: bytes.NewReader(entry), Stdout: io.Discard, Stderr: io.Discard})
 	if err != nil || code != 0 {
 		s.warnf("Warning: failed to install '%s' terminfo inside VM.", t)
 		return

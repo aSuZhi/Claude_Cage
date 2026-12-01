@@ -262,7 +262,7 @@ func TestSetupBase(t *testing.T) {
 	if base == nil || base.Status != vm.Stopped || base.CPUs != 2 || base.Memory != 5<<30 || base.Disk != 12<<30 || len(base.Mounts) != 0 {
 		t.Fatalf("base: %+v", base)
 	}
-	if !strings.HasPrefix(te.fake.CallLog(), "delete base-building\ncreate base-building template:debian-13\nstart base-building\nshell base-building bash -l\nstop base-building\ndelete base\nclone base-building base\ndelete base-building") {
+	if !strings.HasPrefix(te.fake.CallLog(), "delete base-building\ncreate base-building template:debian-13\nstart base-building\nshell base-building bash -s\nstop base-building\ndelete base\nclone base-building base\ndelete base-building") {
 		t.Errorf("calls:\n%s", te.fake.CallLog())
 	}
 	if len(stdin) != 1 {
@@ -289,7 +289,7 @@ func TestSetupBase(t *testing.T) {
 	if te.setupBase([]string{"setup", "--preinstall=none"}) != 1 || !strings.Contains(te.out(), "Custom setup script failed") {
 		t.Errorf("failing setup.sh: %s", te.out())
 	}
-	if len(got) != 2 || got[1] != "zsh -l: echo x\n" {
+	if len(got) != 2 || got[1] != "zsh -f -s: echo x\n" {
 		t.Errorf("setup.sh: %q", got)
 	}
 	// The base from before is untouched.
@@ -324,7 +324,7 @@ func TestCageCustomSetupUsesBashRegardlessOfGuestLoginShell(t *testing.T) {
 	if result := te.setupBase([]string{"setup", "--preinstall=none"}); result != 0 {
 		t.Fatalf("%d: %s", result, te.out())
 	}
-	if len(commands) != 2 || commands[1] != "bash -l" {
+	if len(commands) != 2 || commands[1] != "bash -s" {
 		t.Fatalf("Cage script ran in the guest login shell: %v", commands)
 	}
 }

@@ -58,7 +58,7 @@ func TestGuestServiceStartStreamsScriptAndPreservesInteractiveInput(t *testing.T
 	var output, stderr bytes.Buffer
 	stdio := cli.IO{Stdin: input, Stdout: &output, Stderr: &stderr}
 	code := runGuestServiceStart(script, stdio, func(args []string, streams cli.IO) int {
-		if !slices.Equal(args, []string{"run", "bash", "-s"}) {
+		if !slices.Equal(args, []string{"control-run", "/bin/bash", "-s"}) {
 			t.Fatalf("unexpected service command: %q", args)
 		}
 		// Use a real child process to verify transport on Windows without

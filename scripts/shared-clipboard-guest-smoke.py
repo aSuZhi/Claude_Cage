@@ -12,17 +12,17 @@ import subprocess
 import threading
 import time
 
-ssh = ['ssh', '-F', os.environ['CAGE_CLIPBOARD_QA_SSH_CONFIG'], os.environ['CAGE_CLIPBOARD_QA_SSH_TARGET']]
+ssh = ['ssh', '-F', os.environ['CAGE_CLIPBOARD_QA_SSH_CONFIG'], '-l', 'cage-control', os.environ['CAGE_CLIPBOARD_QA_SSH_TARGET']]
 directory = '/tmp/cage-clipboard-ui-qa'
-helper = directory + '/shared-clipboard.py'
-bridge = subprocess.Popen(ssh + ['sudo python3 ' + helper], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+helper = '/usr/local/bin/cage-shared-clipboard'
+bridge = subprocess.Popen(ssh + ['cd / && exec sudo -n /usr/bin/python3 -I ' + helper], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 events = queue.Queue()
 threading.Thread(target=lambda: [events.put(json.loads(line)) for line in bridge.stdout], daemon=True).start()
 owners = []
 
 
 def remote(code, display=':78'):
-    return subprocess.check_output(ssh + ['env DISPLAY=' + display + ' NO_AT_BRIDGE=1 python3 -'], input=code, text=True, timeout=12)
+    return subprocess.check_output(ssh + ['/usr/bin/env -C / DISPLAY=' + display + ' NO_AT_BRIDGE=1 /usr/bin/python3 -I -'], input=code, text=True, timeout=12)
 
 
 def expect(predicate):
@@ -58,7 +58,7 @@ clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
 def owner(action, display=':78', user=None):
     code = imports + action + "\nprint('ready',flush=True)\nGLib.timeout_add_seconds(30, lambda: (Gtk.main_quit(), False)[1])\nGtk.main()\n"
     prefix = 'sudo -H -u ' + user + ' ' if user else ''
-    process = subprocess.Popen(ssh + [prefix + 'env DISPLAY=' + display + ' NO_AT_BRIDGE=1 python3 -'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    process = subprocess.Popen(ssh + [prefix + '/usr/bin/env -C / DISPLAY=' + display + ' NO_AT_BRIDGE=1 /usr/bin/python3 -I -'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     process.stdin.write(code); process.stdin.close()
     assert process.stdout.readline().strip() == 'ready'
     owners.append(process)

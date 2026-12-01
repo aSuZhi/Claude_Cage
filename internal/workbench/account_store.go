@@ -6,6 +6,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -27,7 +28,9 @@ import (
 )
 
 type accountRecord struct {
-	Recovery *accountRecovery `json:"recovery,omitempty"`
+	DesktopMigration *desktopMigration  `json:"desktop_migration,omitempty"`
+	Rekey            []accountRekeyFile `json:"rekey,omitempty"`
+	Recovery         *accountRecovery   `json:"recovery,omitempty"`
 	// MacLogin is the sealed login of the removed macOS guest. It is carried
 	// through every rewrite unread, so an existing record loses nothing.
 	MacLogin              json.RawMessage          `json:"mac_login,omitempty"`
@@ -46,6 +49,8 @@ type accountRecord struct {
 type localAccount struct {
 	mu             sync.Mutex
 	path           string
+	diskDigest     [32]byte
+	needsSync      bool
 	record         *accountRecord
 	trustedSession bool
 	key            []byte
@@ -71,33 +76,41 @@ type accountView struct {
 
 func loadLocalAccount(profile string) (*localAccount, error) {
 	a := &localAccount{path: filepath.Join(profile, "account.json")}
-	b, err := os.ReadFile(a.path)
+	err := host.WithPrivateLock(a.path+".lock", a.readRecordLocked)
+	return a, err
+}
+
+func (a *localAccount) readRecordLocked() error {
+	b, err := host.ReadPrivateBytes(a.path, accountRecordLimit)
 	if os.IsNotExist(err) {
-		return a, nil
+		a.record = nil
+		a.diskDigest = [32]byte{}
+		return nil
 	}
 	if err != nil {
-		return nil, errors.New("无法读取本地账户，请检查配置目录")
-	}
-	if err = host.CheckPrivateFile(a.path); err != nil {
-		return nil, errors.New("本地账户文件权限不安全，请恢复私有文件权限")
+		return errors.New("无法读取本地账户私有记录，请检查权限或从备份恢复")
 	}
 	var record accountRecord
-	if len(b) > 256<<10 || json.Unmarshal(b, &record) != nil || record.Version != 1 || !validTrustedID(record.TrustedDevice) || len(record.Salt) != 16 || len(record.Nonce) != 12 || len(record.SealedKey) != 48 || validAccountName(record.Username) != nil {
-		return nil, errors.New("本地账户文件损坏，请从备份恢复；已有数据未修改")
+	if json.Unmarshal(b, &record) != nil || (record.Version != 1 && record.Version != accountVersion) || !validTrustedID(record.TrustedDevice) || len(record.Salt) != 16 || len(record.Nonce) != 12 || len(record.SealedKey) != 48 || validAccountName(record.Username) != nil {
+		return errors.New("本地账户文件损坏，请从备份恢复；已有数据未修改")
 	}
 	if device := record.TrustedUnlock; device != nil && (len(device.ID) != 64 || !validTrustedID(device.ID) || len(device.Nonce) != 12 || len(device.SealedKey) != 48 || record.TrustedDevice != "") {
-		return nil, errors.New("本机信任记录损坏，请从备份恢复")
+		return errors.New("本机信任记录损坏，请从备份恢复")
 	}
-	a.record = &record
 	if record.Recovery != nil && (len(record.Recovery.Nonce) != 12 || len(record.Recovery.SealedKey) != 48) {
-		return nil, errors.New("账户恢复记录损坏，请从备份恢复；已有数据未修改")
+		return errors.New("账户恢复记录损坏，请从备份恢复；已有数据未修改")
 	}
 	for kind, device := range record.Devices {
 		if !validDeviceKind(kind) || len(device.ID) != 32 || len(device.Nonce) != 12 || len(device.SealedKey) != 48 {
-			return nil, errors.New("本地账户快捷登录记录损坏，请从备份恢复")
+			return errors.New("本地账户快捷登录记录损坏，请从备份恢复")
 		}
 	}
-	return a, nil
+	if err := validateAccountMigration(&record); err != nil {
+		return err
+	}
+	a.diskDigest = sha256.Sum256(b)
+	a.record = &record
+	return a.finishRekeyLocked()
 }
 
 func validAccountName(name string) error {
@@ -148,7 +161,7 @@ func sealAccountKey(record *accountRecord, password string, key []byte) error {
 	if _, err = rand.Read(record.Nonce); err != nil {
 		return err
 	}
-	record.SealedKey = aead.Seal(nil, record.Nonce, key, []byte("Cage local account v1"))
+	record.SealedKey = aead.Seal(nil, record.Nonce, key, accountKeyDomain(record.Version))
 	return nil
 }
 
@@ -160,7 +173,7 @@ func openAccountKey(record *accountRecord, password string) ([]byte, error) {
 	defer clear(derived)
 	block, _ := aes.NewCipher(derived)
 	aead, _ := cipher.NewGCM(block)
-	key, err := aead.Open(nil, record.Nonce, record.SealedKey, []byte("Cage local account v1"))
+	key, err := aead.Open(nil, record.Nonce, record.SealedKey, accountKeyDomain(record.Version))
 	if err != nil {
 		return nil, errors.New("密码不正确")
 	}
@@ -310,7 +323,7 @@ func (a *localAccount) createAccount(name, password, avatar string) (string, err
 		return "", err
 	}
 	defer clear(key)
-	record := &accountRecord{Version: 1, Username: name, Avatar: normalized}
+	record := &accountRecord{Version: accountVersion, Username: name, Avatar: normalized}
 	if err = sealAccountKey(record, password, key); err != nil {
 		return "", err
 	}
@@ -318,7 +331,7 @@ func (a *localAccount) createAccount(name, password, avatar string) (string, err
 	if err != nil {
 		return "", err
 	}
-	if err = writePrivate(a.path, record); err != nil {
+	if err = a.saveRecord(record); err != nil {
 		return "", errors.New("账户未能保存，请检查磁盘空间与目录权限")
 	}
 	a.record = record
@@ -327,26 +340,43 @@ func (a *localAccount) createAccount(name, password, avatar string) (string, err
 }
 
 func (a *localAccount) unlock(password string) error {
+	_, err := a.unlockWithRecovery(password)
+	return err
+}
+
+func (a *localAccount) unlockWithRecovery(password string) (string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if err := a.resumeRekey(); err != nil {
+		return "", err
+	}
 	if a.record == nil {
-		return errors.New("请先创建本地账户")
+		return "", errors.New("请先创建本地账户")
 	}
 	if time.Now().Before(a.nextAttempt) {
-		return errors.New("请稍后再试")
+		return "", errors.New("请稍后再试")
 	}
 	key, err := openAccountKey(a.record, password)
 	if err != nil {
 		a.nextAttempt = time.Now().Add(time.Second)
-		return err
+		return "", err
 	}
 	a.nextAttempt = time.Time{}
+	if a.record.Version == 1 {
+		defer clear(key)
+		fresh, recovery, err := a.rotateLegacy(key, password, false)
+		if err != nil {
+			return "", err
+		}
+		a.setKey(fresh)
+		return recovery, nil
+	}
 	if err = a.clearAuthenticationRequirement(); err != nil {
 		clear(key)
-		return err
+		return "", err
 	}
 	a.setKey(key)
-	return nil
+	return "", nil
 }
 
 func (a *localAccount) updateProfile(name, avatar string) error {
@@ -366,7 +396,7 @@ func (a *localAccount) updateProfile(name, avatar string) error {
 	record := *a.record
 	record.Username = name
 	record.Avatar = normalized
-	if err = writePrivate(a.path, record); err != nil {
+	if err = a.saveRecord(&record); err != nil {
 		return errors.New("资料未能保存，请重试")
 	}
 	a.record = &record
@@ -395,7 +425,7 @@ func (a *localAccount) changePassword(oldPassword, newPassword string) error {
 	if err != nil {
 		return err
 	}
-	if err = writePrivate(a.path, record); err != nil {
+	if err = a.saveRecord(record); err != nil {
 		return errors.New("新密码未能保存，原密码仍然有效")
 	}
 	a.record = record
@@ -411,18 +441,6 @@ func (a *localAccount) passwordRecord(key []byte, newPassword string) (*accountR
 		return nil, err
 	}
 	return &record, nil
-}
-
-func (a *localAccount) desktopKey() ([]byte, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if len(a.key) != 32 {
-		return nil, errors.New("请先登录 Cage，再打开 Claude Desktop")
-	}
-	// Base64 is accepted by the keyring without newline/encoding ambiguity.
-	encoded := make([]byte, base64.RawStdEncoding.EncodedLen(len(a.key)))
-	base64.RawStdEncoding.Encode(encoded, a.key)
-	return encoded, nil
 }
 
 func normalizeAccountAvatar(value string) (string, error) {

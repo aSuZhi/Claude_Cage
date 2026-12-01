@@ -1,4 +1,5 @@
-#!/usr/bin/env bash
+#!/bin/bash -p
+export PATH=/usr/local/bin:/usr/bin:/bin
 set -euo pipefail
 # Keep dbus-daemon and other children from announcing readiness for the app.
 if [ "${CAGE_DESKTOP_SESSION:-}" != 1 ]; then
@@ -8,7 +9,7 @@ if [ "${CAGE_DESKTOP_SESSION:-}" != 1 ]; then
 fi
 export DISPLAY=:78 XAUTHORITY=/run/cage-desktop/Xauthority
 export XDG_RUNTIME_DIR=/run/cage-desktop XDG_CURRENT_DESKTOP=Openbox
-export PATH="$HOME/.local/bin:$PATH" BROWSER=/usr/local/bin/cage-open
+export BROWSER=/usr/local/bin/cage-open
 dbus-update-activation-environment DISPLAY XAUTHORITY XDG_RUNTIME_DIR XDG_CURRENT_DESKTOP
 umask 077
 rm -f "$XDG_RUNTIME_DIR/stopping"
@@ -102,7 +103,7 @@ if command -v xsettingsd >/dev/null; then
   { printf 'Xft/DPI %s\nGdk/WindowScalingFactor 1\nGdk/UnscaledDPI %s\n' "$dpi" "$dpi"; cat "$XDG_RUNTIME_DIR/xsettings.fixed"; } > "$XDG_RUNTIME_DIR/xsettings.conf"
   xsettingsd --config="$XDG_RUNTIME_DIR/xsettings.conf" &
   printf '%s\n' "$!" > "$XDG_RUNTIME_DIR/xsettings.pid"
-  /usr/bin/python3 - <<'CAGE_DESKTOP_DPI_READY'
+  /usr/bin/python3 -I - <<'CAGE_DESKTOP_DPI_READY'
 import time
 from Xlib import display
 connection = display.Display()

@@ -23,7 +23,11 @@ type probeResult struct {
 // project's env file and runtime script (by their paths in the VM), and the
 // token the host put in the project.
 const probeScript = `
-(umask 077 && rm -f "$HOME/.agent-vm.env" && { cat; [ -z "$2" ] || [ ! -f "$2" ] || awk "{ sub(/\r\$/, \"\"); print }" "$2"; } > "$HOME/.agent-vm.env") && echo env-ok
+(umask 077; tmp=$(mktemp "$HOME/.agent-vm.env.XXXXXX") || exit 1; trap 'rm -f -- "$tmp"' EXIT
+cat > "$tmp" || exit 1
+if [ -n "$2" ] && [ -f "$2" ]; then awk '{ sub(/\r$/, ""); print }' "$2" >> "$tmp" || exit 1; fi
+mv -fT -- "$tmp" "$HOME/.agent-vm.env") || exit 1
+echo env-ok
 [ -z "$3" ] || [ ! -f "$3" ] || echo runtime-found
 [ -z "$4" ] || [ ! -f "$1/$4" ] || echo share-ok
 p="$1/.agent-vm-write-probe.$$"; touch "$p" 2>/dev/null || exit 1; rm -f "$p"`
@@ -59,8 +63,9 @@ func (s *start) probe(payload, guestEnv, guestRuntime string) probeResult {
 	code := 1
 	if err == nil {
 		code, err = b.Shell(s.ctx, s.name, vm.ShellOpts{
-			Args:  []string{"sh", "-c", probeScript, "sh", paths.Guest(s.dir), guestEnv, guestRuntime, token},
-			Stdin: strings.NewReader(in), Stdout: &out, Stderr: io.Discard,
+			Control: true,
+			Args:    []string{"sh", "-c", probeScript, "sh", paths.Guest(s.dir), guestEnv, guestRuntime, token},
+			Stdin:   strings.NewReader(in), Stdout: &out, Stderr: io.Discard,
 		})
 	}
 	r := probeResult{
@@ -73,7 +78,7 @@ func (s *start) probe(payload, guestEnv, guestRuntime string) probeResult {
 		r.writable = "lost"
 	}
 	if !r.envOK {
-		s.warnf("Warning: failed to push the env files into VM '%s'.", s.name)
+		s.warnf("Error: cage-control failed to synchronize environment files. Stop and start VM '%s'.", s.name)
 	}
 	return r
 }

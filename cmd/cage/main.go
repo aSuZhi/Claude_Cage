@@ -741,7 +741,7 @@ func run() int {
 		})
 	}
 	if args[0] == "update-tools" {
-		if result := cli.Main([]string{"run", "true"}, cli.Stdio()); result != 0 {
+		if result := cli.Main([]string{"control-run"}, cli.Stdio()); result != 0 {
 			return result
 		}
 		if err := workbench.RunMaintenanceScript(context.Background(), path, cage.ToolsUpdateScriptFor(os.Getenv(cage.InstallTLS12Env) == "1"), os.Stdout, os.Stderr); err != nil {
@@ -781,7 +781,7 @@ func containerInstallScript(kind string) (string, error) {
 // invocation a script stream; interactive login and ordinary run keep stdin.
 func runGuestServiceStart(script string, stdio cli.IO, invoke func([]string, cli.IO) int) int {
 	stdio.Stdin = strings.NewReader(script)
-	return invoke([]string{"run", "bash", "-s"}, stdio)
+	return invoke([]string{"control-run", "/bin/bash", "-s"}, stdio)
 }
 
 func startEnvironment(args []string, stdio cli.IO, invoke func([]string, cli.IO) int, startServices func() error) int {

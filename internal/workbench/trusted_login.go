@@ -172,7 +172,7 @@ func (a *localAccount) trustedLogin(action, password, devices string) error {
 		if a.record != nil {
 			return errors.New("已有账户，请使用原登录方式")
 		}
-		record := &accountRecord{Version: 1, Username: "本机用户", TrustedDevice: randomToken()}
+		record := &accountRecord{Version: accountVersion, Username: "本机用户", TrustedDevice: randomToken()}
 		secret := randomToken()
 		key := make([]byte, 32)
 		if _, err := rand.Read(key); err != nil {
@@ -188,8 +188,10 @@ func (a *localAccount) trustedLogin(action, password, devices string) error {
 		if err := writePrivate(path, secret); err != nil {
 			return errors.New("无法保存当前系统用户的信任凭据")
 		}
-		if err := writePrivate(a.path, record); err != nil {
-			_ = os.Remove(path)
+		if err := a.saveRecord(record); err != nil {
+			if a.record != record {
+				_ = os.Remove(path)
+			}
 			return errors.New("无法保存本机工作区")
 		}
 		a.record = record
@@ -223,7 +225,7 @@ func (a *localAccount) trustedLogin(action, password, devices string) error {
 		if _, err = rand.Read(device.Nonce); err != nil {
 			return err
 		}
-		device.SealedKey = aead.Seal(nil, device.Nonce, key, []byte("trusted:"+device.ID))
+		device.SealedKey = aead.Seal(nil, device.Nonce, key, grantDomain(a.record.Version, "trusted:"+device.ID))
 		record := *a.record
 		record.TrustedUnlock = &device
 		// The shared desktop grant replaces the older macOS automatic grant.
@@ -235,11 +237,13 @@ func (a *localAccount) trustedLogin(action, password, devices string) error {
 		if err = writePrivate(path, secret); err != nil {
 			return errors.New("无法保存本机信任凭据")
 		}
-		if err = writePrivate(a.path, &record); err != nil {
-			_ = os.Remove(path)
+		previous := a.record.TrustedUnlock
+		if err = a.saveRecord(&record); err != nil {
+			if a.record != &record {
+				_ = os.Remove(path)
+			}
 			return errors.New("本机信任未能保存")
 		}
-		previous := a.record.TrustedUnlock
 		a.record = &record
 		if previous != nil {
 			_ = os.Remove(filepath.Join(devices, previous.ID+".json"))
@@ -255,11 +259,14 @@ func (a *localAccount) trustedLogin(action, password, devices string) error {
 		record.TrustedUnlock = nil
 		record.Devices = maps.Clone(record.Devices)
 		delete(record.Devices, "automatic")
-		if err := writePrivate(a.path, &record); err != nil {
+		if err := a.saveRecord(&record); err != nil {
 			return errors.New("本机信任未能关闭")
 		}
 		a.record = &record
 	case "resume":
+		if err := a.resumeRekey(); err != nil {
+			return err
+		}
 		if a.record == nil || (a.record.TrustedDevice == "" && a.record.TrustedUnlock == nil) || a.record.RequireAuthentication {
 			return errors.New("请使用原有账户验证方式")
 		}
@@ -290,12 +297,23 @@ func (a *localAccount) trustedLogin(action, password, devices string) error {
 			if cipherErr != nil {
 				return cipherErr
 			}
-			key, err = aead.Open(nil, device.Nonce, device.SealedKey, []byte("trusted:"+device.ID))
+			key, err = aead.Open(nil, device.Nonce, device.SealedKey, grantDomain(a.record.Version, "trusted:"+device.ID))
 		} else {
 			key, err = openAccountKey(a.record, secret)
 		}
 		if err != nil {
 			return errors.New("信任凭据与工作区不匹配，请恢复备份")
+		}
+		if a.record.Version == 1 {
+			defer clear(key)
+			if a.record.TrustedDevice == "" {
+				return errors.New("升级本地密钥需要输入一次账户密码，再重新开启记住登录")
+			}
+			fresh, _, err := a.rotateLegacy(key, secret, false)
+			if err != nil {
+				return err
+			}
+			key = fresh
 		}
 		a.setKey(key)
 		a.trustedSession = true
@@ -311,7 +329,7 @@ func (a *localAccount) trustedLogin(action, password, devices string) error {
 		if err := sealAccountKey(&record, password, a.key); err != nil {
 			return err
 		}
-		if err := writePrivate(a.path, &record); err != nil {
+		if err := a.saveRecord(&record); err != nil {
 			return errors.New("密码未能保存，仍可使用本机登录")
 		}
 		a.record = &record

@@ -9,13 +9,40 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"al.essio.dev/pkg/shellescape"
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/Lee-xeo/Claude-Cage/internal/clipboardfiles"
+	"github.com/Lee-xeo/Claude-Cage/internal/testutil"
 )
+
+func TestClipboardBootstrapExcludesWorkHome(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, "zlib.py"), []byte("raise AssertionError('work-home module was imported')\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	command, err := compressedClipboardCommand("import os,sys,pathlib\nhome=pathlib.Path(os.environ['HOME']).resolve()\nassert sys.flags.isolated and pathlib.Path.cwd()!=home\nassert all(pathlib.Path(p).resolve()!=home for p in sys.path)\nprint('isolated')")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Replace only sudo and the guest interpreter, retaining cd, flags and the
+	// real compressed bootstrap. No elevated test process is needed.
+	const interpreter = "/usr/bin/sudo -n /usr/bin/python3"
+	if !strings.Contains(command, interpreter) {
+		t.Fatal("unexpected privileged interpreter")
+	}
+	command = strings.Replace(command, interpreter, shellescape.Quote(filepath.ToSlash(testutil.Python3(t))), 1)
+	cmd := exec.Command("bash", "--noprofile", "--norc", "-c", command)
+	cmd.Dir = home
+	cmd.Env = append(os.Environ(), "HOME="+filepath.ToSlash(home), "PYTHONPATH="+home)
+	if out, err := cmd.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "isolated" {
+		t.Fatalf("bootstrap: %v %s", err, out)
+	}
+}
 
 func TestLinuxClipboardCommandFitsWindowsProcessLimit(t *testing.T) {
 	server := testServer(t)

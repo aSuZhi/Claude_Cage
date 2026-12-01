@@ -32,7 +32,7 @@ for path in record.get("vendor_files", []): print(path)' "$record_dir/app.json")
 fi
 sudo rm -f "/etc/apt/sources.list.d/desktop-app-$app_id.list" "/usr/share/keyrings/desktop-app-$app_id.gpg" "/usr/local/share/applications/desktop-app-$app_id.desktop"
 # The browser no longer hands these links anywhere.
-sudo -H -u cage-browser python3 -I - "desktop-app-$app_id.desktop" <<'MIMEAPPS' || :
+sudo -H -u cage-browser /usr/bin/env -C / /usr/bin/python3 -I - "desktop-app-$app_id.desktop" <<'MIMEAPPS' || :
 import os, sys
 from pathlib import Path
 path = Path.home() / ".config/mimeapps.list"
@@ -45,7 +45,7 @@ if path.is_file():
         os.replace(temporary, path)
 MIMEAPPS
 sudo rm -rf "/opt/desktop-apps/$app_id" "$record_dir"
-sudo python3 -I - <<'SCHEMES'
+sudo /usr/bin/env -C / /usr/bin/python3 -I - <<'SCHEMES'
 import json, os
 from pathlib import Path
 root = Path("/usr/local/lib/desktop-apps")

@@ -122,7 +122,7 @@ exec(sys.stdin.read())
 `
 	prelude := `sudo() {
  case "$1" in
-  python3) "$TEST_PYTHON" -c "$TEST_BOOTSTRAP";;
+  /usr/bin/env) [ "$*" = "/usr/bin/env -C / /usr/bin/python3 -I -" ] || return 91; (cd / && "$TEST_PYTHON" -I -c "$TEST_BOOTSTRAP");;
   rm) rm -f "$MANIFEST_DIR/components.json";;
   *) return 91;;
  esac

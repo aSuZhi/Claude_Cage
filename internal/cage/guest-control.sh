@@ -125,6 +125,7 @@ cat > "$stage/ssh-policy" <<'CAGE_SSH_POLICY'
 Match User cage-control,cage-relay,cage-maint
     AuthorizedKeysFile %h/.ssh/authorized_keys
     AuthenticationMethods publickey
+    PubkeyAuthentication yes
     AuthorizedKeysCommand none
     PubkeyAcceptedAlgorithms -*-cert-v01@openssh.com
     PasswordAuthentication no
@@ -142,11 +143,14 @@ Match User cage-relay
     PermitTTY no
     AllowTcpForwarding no
     AllowStreamLocalForwarding remote
+    DisableForwarding no
+    PermitListen none
 Match User cage-maint
     ForceCommand maintenance
     PermitTTY no
     AllowTcpForwarding remote
     AllowStreamLocalForwarding no
+    DisableForwarding no
     PermitListen 127.0.0.1:18961
 CAGE_SSH_POLICY
 install -m 0644 "$stage/ssh-policy" /etc/ssh/cage-forwarders.conf
@@ -178,28 +182,44 @@ cat > "$stage/check-ssh-policy" <<'CAGE_CHECK_SSH'
 set -eu
 stage=$(mktemp -d /run/cage-ssh-check.XXXXXX)
 trap 'rm -rf "$stage"' EXIT
-  /usr/sbin/sshd -t
-  for role in cage-control cage-relay cage-maint; do
-    /usr/sbin/sshd -T -C "user=$role,host=localhost,addr=127.0.0.1" > "$stage/effective"
-    grep -Fxq 'authorizedkeysfile %h/.ssh/authorized_keys' "$stage/effective" ||
-      grep -Fxq "authorizedkeysfile /var/lib/$role/.ssh/authorized_keys" "$stage/effective"
-    grep -Fxq 'permituserrc no' "$stage/effective"
-    case "$role" in
-      cage-control)
-        grep -Fxq 'disableforwarding yes' "$stage/effective";;
-      cage-relay)
-        grep -Fxq 'forcecommand account-relay' "$stage/effective"
-        grep -Fxq 'permittty no' "$stage/effective"
-        grep -Fxq 'allowtcpforwarding no' "$stage/effective"
-        grep -Fxq 'allowstreamlocalforwarding remote' "$stage/effective";;
-      cage-maint)
-        grep -Fxq 'forcecommand maintenance' "$stage/effective"
-        grep -Fxq 'permittty no' "$stage/effective"
-        grep -Fxq 'allowtcpforwarding remote' "$stage/effective"
-        grep -Fxq 'allowstreamlocalforwarding no' "$stage/effective"
-        grep -Fxq 'permitlisten 127.0.0.1:18961' "$stage/effective";;
-    esac
+/usr/sbin/sshd -t
+for role in cage-control cage-relay cage-maint; do
+  for addr in 127.0.0.1 10.0.2.2 192.168.5.2 172.17.0.1; do
+    peer=$addr
+    [ "$addr" != 127.0.0.1 ] || peer=localhost
+    /usr/sbin/sshd -T -C "user=$role,host=$peer,addr=$addr" > "$stage/effective"
+    awk -v role="$role" -v addr="$addr" '
+      BEGIN {
+        want["authenticationmethods"]="publickey"; want["pubkeyauthentication"]="yes"
+        want["authorizedkeyscommand"]="none"; want["authorizedkeysfile"]="%h/.ssh/authorized_keys"
+        want["passwordauthentication"]=want["kbdinteractiveauthentication"]=want["permituserrc"]="no"
+        want["allowagentforwarding"]=want["x11forwarding"]=want["permittunnel"]=want["gatewayports"]="no"
+        want["permitopen"]="none"
+        control=(role=="cage-control"); relay=(role=="cage-relay")
+        want["disableforwarding"]=(control ? "yes" : "no")
+        want["permittty"]=(control ? "yes" : "no")
+        want["forcecommand"]=(control ? "none" : (relay ? "account-relay" : "maintenance"))
+        if (!control) {
+          want["allowtcpforwarding"]=(relay ? "no" : "remote")
+          want["allowstreamlocalforwarding"]=(relay ? "remote" : "no")
+          want["permitlisten"]=(relay ? "none" : "127.0.0.1:18961")
+        }
+      }
+      $1 in want {
+        key=$1; sub(/^[^ ]+ /, "")
+        if (key=="authorizedkeysfile" && $0=="/var/lib/" role "/.ssh/authorized_keys") $0=want[key]
+        if ($0==want[key]) ++matches[key]
+        ++seen[key]
+      }
+      END {
+        for (key in want) if (seen[key]!=1 || matches[key]!=1) {
+          print "Unsafe sshd policy for " role " from " addr ": expected " key " " want[key] > "/dev/stderr"
+          exit 1
+        }
+      }
+    ' "$stage/effective"
   done
+done
 CAGE_CHECK_SSH
 chmod 0555 "$stage/check-ssh-policy"
 mv -fT "$stage/check-ssh-policy" "$base/check-ssh-policy"

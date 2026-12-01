@@ -774,13 +774,13 @@ func (l *Lima) Start(ctx context.Context, name string, log io.Writer) error {
 	// Here, so that VMs made before it get it too; nothing is written when
 	// it is there already.
 	settings := Settings{noEphemeralPorts: true}
-	if configPath := os.Getenv(cage.ConfigEnv); configPath != "" {
-		if *inst.Config.OS == limatype.LINUX {
-			settings.controlProvision, err = limaControlProvision(ctx)
-			if err != nil {
-				return err
-			}
+	if *inst.Config.OS == limatype.LINUX {
+		settings.controlProvision, err = limaControlProvision(ctx)
+		if err != nil {
+			return err
 		}
+	}
+	if configPath := os.Getenv(cage.ConfigEnv); configPath != "" {
 		allocation, loadErr := cage.LoadResourceAllocation(configPath)
 		if loadErr != nil {
 			return loadErr
@@ -881,8 +881,30 @@ func isTerminal(v any) bool {
 	return ok && (isatty.IsTerminal(f.Fd()) || isatty.IsCygwinTerminal(f.Fd()))
 }
 
-// Shell runs o as `limactl shell` does: over ssh, by the user's login
-// shell, from o.Workdir (or fails), with a terminal when stdout is one.
+func (o ShellOpts) remoteCommand(loginShell *string) (string, error) {
+	cd := ""
+	if o.Workdir != "" {
+		cd = "cd -- " + shellescape.Quote(o.Workdir) + " || exit 1; "
+	}
+	if o.Control {
+		if len(o.Args) == 0 {
+			return "", errors.New("control command is empty")
+		}
+		return cd + "exec " + shellescape.QuoteCommand(o.Args), nil
+	}
+	shell := `"$SHELL"`
+	if loginShell != nil {
+		shell = shellescape.Quote(*loginShell)
+	}
+	command := cd + "exec " + shell + " -l"
+	if len(o.Args) > 0 {
+		command += " -c " + shellescape.Quote(shellescape.QuoteCommand(o.Args))
+	}
+	return command, nil
+}
+
+// Shell gives user sessions their login shell and lifecycle commands their
+// own non-multiplexed SSH connection to the provisioned control account.
 func (l *Lima) Shell(ctx context.Context, name string, o ShellOpts) (int, error) {
 	inst, err := l.inspect(ctx, name)
 	if err != nil {
@@ -891,41 +913,36 @@ func (l *Lima) Shell(ctx context.Context, name string, o ShellOpts) (int, error)
 	if inst.Status != limatype.StatusRunning || inst.Config == nil {
 		return 0, fmt.Errorf("VM %s is not running", name)
 	}
-	// Without a workdir, the guest user's home (limactl's fallback).
-	cd := "false"
-	if o.Workdir != "" {
-		cd = "cd " + shellescape.Quote(o.Workdir) + " || exit 1"
-	}
-	shell := `"$SHELL"`
-	if inst.Config.User.Shell != nil {
-		shell = shellescape.Quote(*inst.Config.User.Shell)
-	}
-	script := cd + " ; exec " + shell + " -l"
-	if len(o.Args) > 0 {
-		q := make([]string, len(o.Args))
-		for i, a := range o.Args {
-			q[i] = shellescape.Quote(a)
-		}
-		script += " -c " + shellescape.Quote(strings.Join(q, " "))
-	}
 	sshExe, err := sshutil.NewSSHExe()
 	if err != nil {
 		return 0, err
 	}
 	c := inst.Config
-	opts, err := sshutil.SSHOpts(ctx, sshExe, inst.Dir, *c.User.Name, *c.SSH.LoadDotSSHPubKeys,
-		*c.SSH.ForwardAgent, *c.SSH.ForwardX11, *c.SSH.ForwardX11Trusted)
+	var opts []string
+	if o.Control {
+		opts, err = sshutil.CommonOpts(ctx, sshExe, false)
+		opts = append(opts, "User=cage-control", "ControlPath=none", "ClearAllForwardings=yes",
+			"ForwardAgent=no", "IdentityAgent=none", "ForwardX11=no", "PermitLocalCommand=no")
+	} else {
+		opts, err = sshutil.SSHOpts(ctx, sshExe, inst.Dir, *c.User.Name, *c.SSH.LoadDotSSHPubKeys,
+			*c.SSH.ForwardAgent, *c.SSH.ForwardX11, *c.SSH.ForwardX11Trusted)
+		if runtime.GOOS == "windows" {
+			opts = sshutil.SSHOptsRemovingControlPath(opts)
+		}
+	}
 	if err != nil {
 		return 0, err
 	}
-	if runtime.GOOS == "windows" {
-		// Cygwin-based ssh clients do not multiplex commands (as limactl shell).
-		opts = sshutil.SSHOptsRemovingControlPath(opts)
+	script, err := o.remoteCommand(c.User.Shell)
+	if err != nil {
+		return 0, err
 	}
 	args := append(append([]string{}, sshExe.Args...), sshutil.SSHArgsFromOpts(opts)...)
 	// A terminal when stdout is one, as limactl shell does, or when asked
 	// for and stdin is one.
-	if isTerminal(o.Stdout) || o.Interactive && isTerminal(o.Stdin) {
+	if o.Control {
+		args = append(args, "-T")
+	} else if isTerminal(o.Stdout) || o.Interactive && isTerminal(o.Stdin) {
 		args = append(args, "-t")
 	}
 	if _, ok := os.LookupEnv("COLORTERM"); ok {

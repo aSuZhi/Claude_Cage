@@ -108,7 +108,7 @@ for target,source in [(d/"desktop-codex.py",connector),(p.with_suffix(".terminal
 func (s *Server) installCLIChannel(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, cliChannelTimeout)
 	defer cancel()
-	script := cliChannelEnvironment + "exec " + cliChannelInstallCommand()
+	script := cliChannelEnvironment + "cd / && exec " + cliChannelInstallCommand()
 	bundle := cliChannelBundle()
 	reply, sent, err := s.link().shared(ctx, script, bundle, 64<<10)
 	if sent && err == nil && reply.code != 0 {

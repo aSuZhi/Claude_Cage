@@ -26,6 +26,11 @@ import (
 //go:embed linux-app-desktop.sh
 var linuxAppDesktop string
 
+//go:embed linux-app-session.sh
+var linuxAppSession string
+
+const appDesktopLauncher = "/usr/local/lib/desktop-app-start.sh"
+
 //go:embed linux-app-install.sh
 var linuxAppInstall string
 
@@ -140,7 +145,7 @@ func desktopAppInstallScript(t desktopAppTarget) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	archive := "cage_install_archive() {\n  /usr/bin/sudo /usr/bin/python3 -I -c " + shellescape.Quote(desktopArchiveInstaller) + " \"$@\"\n}\n"
+	archive := "cage_install_archive() {\n  /usr/bin/sudo /usr/bin/env -C / /usr/bin/python3 -I -c " + shellescape.Quote(desktopArchiveInstaller) + " \"$@\"\n}\n"
 	return cage.ToolInstallPrelude() + cage.DesktopAppSupportScript() + variables + archive + linuxAppInstall, nil
 }
 
@@ -552,7 +557,7 @@ func (s *Server) runDesktopAppSession(ctx context.Context, t desktopAppTarget, a
 		if err := s.runDesktopAppSupport(ctx, t); err != nil {
 			return err
 		}
-		key, err := s.account.desktopKey()
+		key, err := s.desktopPassword(ctx, "app:"+t.id)
 		if err != nil {
 			return err
 		}
@@ -572,7 +577,9 @@ func (s *Server) runDesktopAppSupport(ctx context.Context, t desktopAppTarget) e
 	if err != nil {
 		return err
 	}
-	script, err := s.linuxTemplate(cage.DesktopAppSupportScript())
+	programs := cage.DesktopProgram("/usr/local/lib/desktop-app-session.sh", linuxAppSession) +
+		cage.DesktopProgram(appDesktopLauncher, linuxAppDesktop)
+	script, err := s.linuxTemplate(cage.DesktopAppSupportScript() + programs)
 	if err != nil {
 		return err
 	}
@@ -595,9 +602,16 @@ func (s *Server) runDesktopAppSupport(ctx context.Context, t desktopAppTarget) e
 func (s *Server) runDesktopApp(ctx context.Context, t desktopAppTarget, action string, key []byte) error {
 	ctx, cancel := context.WithTimeout(ctx, 100*time.Second)
 	defer cancel()
-	command := fmt.Sprintf("exec /bin/bash -c %s -- %s %s", shellescape.Quote(linuxAppDesktop), t.id, action)
+	entry := "-s --"
+	if action == "start" {
+		entry = appDesktopLauncher
+	}
+	command := fmt.Sprintf("exec /bin/bash --noprofile --norc -p %s %s %s", entry, t.id, action)
 	cmd := s.link().Command(ctx, command)
-	cmd.Stdin = bytes.NewReader(key)
+	cmd.Stdin = strings.NewReader(linuxAppDesktop)
+	if action == "start" {
+		cmd.Stdin = bytes.NewReader(key)
+	}
 	var output bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &output, &output
 	if err := cmd.Run(); err != nil {

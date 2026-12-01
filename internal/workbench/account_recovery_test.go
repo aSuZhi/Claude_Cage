@@ -111,7 +111,7 @@ func TestRecoveryEnrollmentLegacyValidationAndWriteFailure(t *testing.T) {
 	a := newTestAccount(t)
 	// A version-1 account created before this feature has no recovery field.
 	a.record.Recovery = nil
-	if err := writePrivate(a.path, a.record); err != nil {
+	if err := a.saveRecord(a.record); err != nil {
 		t.Fatal(err)
 	}
 	if a.view().RecoveryReady {

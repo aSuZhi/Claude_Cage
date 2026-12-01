@@ -155,7 +155,7 @@ func TestGuestRuntimeLink(t *testing.T) {
 	inVM := false
 	for _, c := range *ran {
 		last := c[len(c)-1]
-		if last == filepath.Join(se.proj, ".agent-vm.runtime.sh") && c[1] == "zsh" {
+		if last == filepath.Join(se.proj, ".agent-vm.runtime.sh") && c[1] == "sh" {
 			inVM = true
 		}
 		if strings.Contains(strings.Join(c, " "), " -s") && strings.HasPrefix(c[len(c)-1], "exec ") {

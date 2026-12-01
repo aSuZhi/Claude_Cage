@@ -382,7 +382,7 @@ fi
 cat /var/lib/rootfs-resize/done
 grep -qx 'NONCE=%s' /var/lib/rootfs-resize/done
 grep -qx 'STATUS=ok' /var/lib/rootfs-resize/done
-sudo python3 - "/dev/%s" "%d" <<'GPT_EOF'
+sudo /usr/bin/env -C / /usr/bin/python3 -I - "/dev/%s" "%d" <<'GPT_EOF'
 import struct, sys, zlib
 
 dev_path = sys.argv[1]

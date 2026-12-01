@@ -359,7 +359,7 @@ func (e *app) buildBase(ctx context.Context, in install, disk, memory, cpus int)
 	// installs the default set.
 	fmt.Fprintln(e.io.Stdout, "Installing packages inside VM...")
 	if !windowed(func(w io.Writer) error {
-		code, err := b.Shell(ctx, building, vm.ShellOpts{Args: []string{"bash", "-l"},
+		code, err := b.Shell(ctx, building, vm.ShellOpts{Control: true, Args: []string{"bash", "-s"},
 			Stdin: strings.NewReader(cageInstallEnv() + in.exports() + agentvm.SetupScript), Stdout: w, Stderr: w})
 		if err == nil && code != 0 {
 			err = fmt.Errorf("exit status %d", code)
@@ -373,13 +373,13 @@ func (e *app) buildBase(ctx context.Context, in install, disk, memory, cpus int)
 
 	if user, ok := readRegular(e.state.Path("setup.sh")); ok {
 		fmt.Fprintf(e.io.Stdout, "Running custom setup from %s...\n", e.state.Path("setup.sh"))
-		shell := "zsh"
+		args := []string{"zsh", "-f", "-s"}
 		if os.Getenv(cage.ConfigEnv) != "" {
 			// Cage owns this script and its Bash functions. A guest's default
 			// login shell must not change their syntax or reserved variables.
-			shell = "bash"
+			args = []string{"bash", "-s"}
 		}
-		code, err := b.Shell(ctx, building, vm.ShellOpts{Args: []string{shell, "-l"},
+		code, err := b.Shell(ctx, building, vm.ShellOpts{Control: true, Args: args,
 			Stdin: strings.NewReader(env.StripCR(user)), Stdout: e.io.Stdout, Stderr: e.io.Stderr})
 		if err != nil || code != 0 {
 			fmt.Fprintln(e.io.Stderr, "Error: Custom setup script failed.")

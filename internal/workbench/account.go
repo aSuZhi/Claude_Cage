@@ -80,7 +80,7 @@ func (s *Server) accountAction(w http.ResponseWriter, r *http.Request) {
 		}
 		recoveryKey, err = s.account.resetPassword(input.RecoveryKey, input.Password)
 	case "unlock":
-		err = s.account.unlock(input.Password)
+		recoveryKey, err = s.account.unlockWithRecovery(input.Password)
 	case "profile":
 		err = s.account.updateProfile(input.Username, input.Avatar)
 	case "password":

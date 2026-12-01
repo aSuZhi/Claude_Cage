@@ -17,7 +17,7 @@ func TestDeviceLoginRespectsPersistentManualLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	original, _ := a.desktopKey()
+	original, _ := a.desktopKey(t.Context(), "default", nil)
 	defer clear(original)
 	data, _ := os.ReadFile(a.path)
 	if bytes.Contains(data, []byte(automatic.Secret)) || bytes.Contains(data, original) {
@@ -49,7 +49,7 @@ func TestDeviceLoginRespectsPersistentManualLock(t *testing.T) {
 	if err = locked.unlockDevice("biometric", biometric); err != nil {
 		t.Fatal(err)
 	}
-	after, _ := locked.desktopKey()
+	after, _ := locked.desktopKey(t.Context(), "default", nil)
 	defer clear(after)
 	if !bytes.Equal(after, original) {
 		t.Fatal("device unlock changed guest key")

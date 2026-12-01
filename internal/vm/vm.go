@@ -118,6 +118,9 @@ var guestOnlyPorts = [][2]int{{16080, 16080}, {18080, 18080}}
 
 // ShellOpts is a command run in a running VM.
 type ShellOpts struct {
+	// Control runs lifecycle commands through the provisioned cage-control
+	// account, without a PTY, a login shell or a work-account SSH master.
+	Control bool
 	// Workdir is where the command runs; it fails when it cannot cd there.
 	Workdir string
 	// Args is the command, run by the user's login shell; empty for the
