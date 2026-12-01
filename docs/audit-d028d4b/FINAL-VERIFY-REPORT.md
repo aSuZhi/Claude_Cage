@@ -1,3 +1,39 @@
+# Claude Cage 最终修复与放行复审 · f4ec67c7 · 2026-12-02
+
+**[PASS - 源码与锁版本联编放行]** 本次签字适用于 `security-hardening@f4ec67c79b9b3c20943fb49e38ac1545ce3fa306`。上轮 X1–X7 的四项 BLOCKER 和三项 MAJOR 均已修复并复核。旧容器归档、交换提交、丢失删除回执、Windows 断点续删及存储恢复交互均有对应回归。本次源码范围内没有仍阻止放行的已确认问题。
+
+## 放行对象与历史
+
+修复依据是 `37e87fe665be38757d175d89327914775b320e28` 的 BLOCK 签字。开始开发时，工作树唯一改动是该轮已经交付的复审报告。先以 `6e34a374` 原样归档，再提交代码、界面及回归修复 `f4ec67c7`。本章节以下的 **249,200 字节**与归档逐字节相同，SHA-256 为 `249d15e86a2a74ac499394d809ac852832f200e6c735e062a4837055008a800d`。`go.mod`、`go.sum`、`internal/cage/tool-versions.env` 均与上轮候选逐字节一致。
+
+## X1–X7 闭合证据
+
+| 发现 | 修复、对照与复核结果 |
+| --- | --- |
+| **X1 · 已登记的原容器改名** | **闭合。** 删除要求完整不可变 ID。原名缺席、删除回执丢失或引擎报告成功后，都按原 ID 查询整个引擎，查询覆盖停止及改名对象。原对象仍在、名称由其他 ID 占用或查询失败时保留清单及迁移凭据。正反用例同时检查实际传给引擎的删除 ID。 `internal/containerenv/reset.go:348`、`internal/containerenv/reset.go:369`、`internal/containerenv/identity_test.go:113`。 |
+| **X2 · 旧归档没有引擎 ID** | **闭合。** 未绑定旧清单只能诊断，不能凭当前占名者删除、交换或证明密钥可以退役。受信任的原生窗口可输入从原始记录取得的完整容器 ID。后端在生命周期锁内核实名字、profile 身份、停止状态及预期 ID 后才保存绑定，并清除旧的库存证明。新增入口也受网关和 Agent 的原生权限检查。桌面编译产物覆盖未绑定时禁用操作、提交 ID、重新加载状态再开放操作。Linux 专用用例还覆盖错误 ID、普通会话及重试，该测试二进制已交叉编译。 `internal/containerenv/reset.go:270`、`internal/workbench/device_reset.go:1561`、`internal/workbench/device_reset.go:1600`、`internal/workbench/device_reset_archive.go:452`、`internal/workbench/remote_gateway.go:256`、`ui/src/environment-device-reset.jsx:575`。 |
+| **X3 · 交换期间活动名或归档名变化** | **闭合。** 停机前固定原活动 ID，移交启动时携带目标 ID。在发布、消费和反向补偿时，生命周期锁内核验活动容器、交换归档及已移走的源名称。宿主清单写入之后、消费源记录之前再核对一次。测试覆盖成功、启动失败、仅配置归档及多个时点的身份变化，冲突分支保留现场，不清除原归档依据。 `internal/containerenv/reset.go:219`、`internal/containerenv/reset.go:236`、`internal/workbench/device_reset_archive.go:348`、`internal/workbench/device_reset_archive.go:414`、`internal/workbench/device_reset_archive.go:425`。 |
+| **X4 · 续删清掉后来出现的同名文件** | **闭合。** 首次删除持久记录授权对象清单的摘要和长度，按固定目录句柄及载荷身份核对后移除。删除原载荷后另行持久标记 `RootOnly`，此阶段只允许原空根收尾。原名字下出现新 `state`、新本地条目、替换文件或保留 mtime 的原地改写均被保留。多名硬链接另有内容校验，普通虚拟磁盘只读元数据。真实 Windows 句柄回归覆盖正常重试、出现新数据、部分删除及清单发布中断。旧删除记录缺少子项证明时保留无法核实的内容。 `internal/cage/storage_removal.go:32`、`internal/cage/storage_removal.go:137`、`internal/cage/storage_history.go:897`、`internal/cage/storage_history.go:962`、`internal/cage/storage_history_test.go:420`。 |
+| **X5 · 终态回执和活动索引之间中断** | **闭合。** 在继续迁移或将活动存储脱离之前，按原 Key 补齐已持久结算的索引更新。先核实所有同路径登记，再统一清理对应映射。测试令物理删除、终态回执成功而活动索引写回失败，随后分别执行正式路径复用和存储脱离。已删除的记录不再重现，旧 Key 重试也保留新的路径代际。 `internal/cage/storage.go:596`、`internal/cage/storage.go:929`、`internal/cage/storage_history.go:805`、`internal/cage/storage_history_test.go:683`。 |
+| **X6 · 存储恢复和续删互相阻塞** | **闭合。** 恢复模式保留原有接口权限。显式本机重建将未完成删除的原 Key 预先持久写入其活动索引，随该索引脱离。恢复读取时核对重新计算的原 Key、路径和账本动作，成功后可通过原生窗口继续同一操作。用真实 Windows 目录占用中断删除，再引入原管理助手不可用的迁移日志，经工作台正式重建入口解除恢复状态。原 Key 随后可完成续删、重试并清除对应列表行。 `internal/cage/storage.go:938`、`internal/cage/storage_history.go:433`、`internal/workbench/environment_storage_windows_test.go:44`。 |
+| **X7 · 不可逆删除已提交但回执丢失** | **闭合。** 发出删除命令前写入 `deleting`、原 A、预期替代容器及需要移除的宿主配置摘要。按 ID 核实 A 已消失且替代 ID 正确后，继续结算。无法确认时保留意图，用户可在原生界面重试。回归覆盖回执丢失、引擎暂时不可用、删除假成功、宿主收尾中断及配置被替换。 `internal/workbench/device_reset.go:1683`、`internal/workbench/device_reset.go:1695`、`internal/workbench/device_reset_transaction_test.go:233`、`ui/src/environment-device-reset.jsx:590`。 |
+
+## 离线联编与全包回归
+
+| 验收项 | 本轮结果 |
+| --- | --- |
+| 完整和浅检出的 Go 测试 | 从本机 `file://` 创建深度一独立检出，核验同一候选 SHA、仅一个物理提交对象、无 alternates，补齐已核验的同版本忽略资产。正式 `TestDeviceResetPythonScript` 在浅仓独立通过。两处分别执行 `go test -mod=readonly -count=1 . ./cmd/... ./internal/... ./www/support`，附加 `-json` 仅供计数。完整和浅检出均首轮退出 0，均为 **49 个包通过、8 个包无测试文件、0 失败**。顶层用例分别为 1,653 通过、121 跳过和 1,652 通过、122 跳过。差异仅为浅仓的 `TestRunningRecordRejectsUnreadableStartTime` 因已退出子进程的 PID 被复用而跳过。浅仓单独复跑仍触发该条件，完整检出该项通过。浅仓末态仍干净且只有一个提交对象。 |
+| Windows 控制器与交叉编译 | Go 1.27.4，Windows/amd64 主模块、命令及内部包编译通过。按正式版本、标签、trimpath 及链接参数生成的 `cage.exe` 内含完整候选 SHA、`vcs.modified=false`，两项资产自检均退出 0。Windows/arm64 全包以及 Darwin/arm64 的 `internal/cage`、`internal/containerenv` 均编译通过。Linux/amd64 的 cage、containerenv、workbench 测试二进制交叉编译通过。 |
+| 嵌入 Linux 程序与模板 | 按 Windows 打包脚本相同的架构、CGO、trimpath 及链接参数重编，三个嵌入 gzip 的解压字节均与对应程序相同。Lima guestagent/amd64 的 SHA-256 为 `3432b29b173cbb81507ff15a0681ed5ededc540c6c42b438b64acb60b2a80992`，tailnet/amd64 为 `f7103622f4c4705e8a9a86fc43862cb6e761ca908d697f81a1c4286d960cb16b`，tailnet/arm64 为 `25968771f3d8698928da53decef1d3f563f02570ad2ad6f5f6454efe6f17844b`。完整及浅检出均核对 127 份模板，包含 24 个按目标内容核验的链接。 |
+| UI 与浏览器 | `npm --prefix ui test` **320/320 通过**。独立副本按锁离线安装并重建，36 份 Web 资源及清单一致。因 PATH 缺少 uv，使用本机 Python 执行同一 noVNC 补丁。清单 SHA-256 为 `63cbcfc4898a681cf23643c6a907924a298a9a4ce45d140f686137986782647b`。编译产物在本机 Chromium 的归档身份绑定、删除重试、存储副本按 Key 操作冒烟中通过，外部页面请求为 0。 |
+| Python、C# 和补充检查 | 两套 Python 专项合计 **27 通过、4 项按平台或权限跳过**。Windows C# 壳使用 .NET SDK 10.0.404，以 Release、win-x64、`--no-restore`、`-t:Rebuild` 重建，**0 警告、0 错误**。WebView2 1.0.4314.35、ILLink 10.0.15 的版本和还原图摘要与锁文件相同。修复涉及的三个 Go 包通过 `go vet`，候选控制器额外通过移动端本机回环集成用例。 |
+
+**签字边界。** 本次为源码与锁版本联编放行。容器故障注入使用一次性宿主文件、测试引擎及真实事务代码，Windows 句柄行为在本机实测。实际 Podman/Docker、真实 Debian 13 冷启动、宿主掉电及 NSIS 安装包仍属部署验收。缺少可信原始容器 ID 的旧归档会保留，操作员取得原始记录后才能在原生窗口绑定。审查全程使用离线工具与锁定缓存，临时检出、测试资料和验证进程均已清理。
+
+以下逐字节保留 `6e34a374` 归档的 249,200 字节历史报告。
+
+---
+
 # Claude Cage 最终签字复审 · 37e87fe6 · 2026-12-02
 
 **[BLOCK] 暂缓源码与锁版本联编放行。** W1、W2、W4 的原故障已闭合。W3 的整机重建已绑定原容器 A 和新建容器 N，W5 的同路径异卷正常结算、W6 的空目录正常续删也已通过。相邻的归档、续删和恢复分支仍有 **4 项 BLOCKER、3 项 MAJOR**。最严重的实测结果包括误删另一容器、原容器仍存在时退役其解密凭据，以及删除意图创建后才出现的新文件。
