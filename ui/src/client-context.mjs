@@ -7,6 +7,21 @@ export function setClientContext(value) {
 export const getClientContext = () => current;
 export const isRemoteClient = () => current.mode === "remote";
 
+export function recoveryUpgradeMessage(context = current) {
+  return context.mode === "remote"
+    ? "远程服务不支持恢复密钥保存确认。请升级远程主机上的 Cage 服务后重新连接。"
+    : "当前后台不支持恢复密钥保存确认。请停止旧版后台服务并重新打开新版 Cage 应用。";
+}
+
+export function supportsRecoveryConfirmation(account, context = current) {
+  const manifest = context.connection?.manifest;
+  return (manifest == null || manifest.capabilities?.recovery_confirm === true)
+    && (account == null ? manifest?.capabilities?.recovery_confirm === true : account.recovery_confirm === true);
+}
+
+export const validRecoveryGeneration = (value) =>
+  typeof value === "string" && value.length === 64 && !/[^0-9a-f]/.test(value);
+
 export function assertConnection(connectionID) {
   if (current.connection_id !== connectionID) {
     const error = new Error("工作环境已切换，请在当前环境重新操作。");

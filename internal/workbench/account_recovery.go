@@ -102,6 +102,15 @@ func (a *localAccount) issueRecovery(record *accountRecord, key []byte) (string,
 }
 
 func (a *localAccount) resetPassword(code, password string) (string, error) {
+	var next string
+	err := a.withLegacyHistory(func() (err error) {
+		next, err = a.resetRecoveryPassword(code, password)
+		return err
+	})
+	return next, err
+}
+
+func (a *localAccount) resetRecoveryPassword(code, password string) (string, error) {
 	if err := validAccountPassword(password); err != nil {
 		return "", err
 	}

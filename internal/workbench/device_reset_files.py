@@ -32,6 +32,28 @@ def rename_unused(src, name, dst, target):
 class Directory:
     def __init__(self, fd, parent=None, name=None):
         self.fd, self.parent, self.name = fd, parent, name
+        self.mount = parent.mount if parent is not None else None
+
+    def authorize_mount(self):
+        self.mount = (os.fstat(self.fd).st_dev, mount_id(self.fd))
+        return self
+
+    def check_mount(self, fd, st):
+        if self.mount is not None and (st.st_dev, mount_id(fd)) != self.mount:
+            raise Refused("mounted_profile_entry")
+
+    @contextmanager
+    def regular(self, name, expected):
+        flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(component(name), flags, dir_fd=self.fd)
+        try:
+            pinned = os.fstat(fd)
+            self.check_mount(fd, pinned)
+            if not stat.S_ISREG(pinned.st_mode) or not os.path.samestat(expected, pinned):
+                raise Refused("changed_profile_entry")
+            yield fd
+        finally:
+            os.close(fd)
 
     def verify(self):
         if self.parent is not None:
@@ -71,6 +93,7 @@ class Directory:
             child = Directory(fd, self, name)
             child.verify()
             st = os.fstat(fd)
+            self.check_mount(fd, st)
             if created and uid != st.st_uid:
                 # Never chown an object substituted in a writable parent.
                 raise Refused("unsafe_created_owner")
@@ -87,6 +110,7 @@ class Directory:
         fd = os.open("manifest.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.fd)
         with os.fdopen(fd, "rb") as f:
             before = os.fstat(fd)
+            self.check_mount(fd, before)
             if not stat.S_ISREG(before.st_mode) or before.st_uid != owner or before.st_nlink != 1 or before.st_mode & 0o077 or before.st_size > MANIFEST_LIMIT:
                 raise Refused("unsafe_manifest")
             raw = f.read(MANIFEST_LIMIT + 1)
@@ -160,7 +184,8 @@ def anchored(path, uid, ancestor_uid, *, create=False, private=False, gid=None):
             parent = stack.enter_context(parent.child(name, ancestor_uid))
             if os.fstat(parent.fd).st_mode & 0o022:
                 raise Refused("writable_root_ancestor")
-        yield stack.enter_context(parent.child(path.name, uid, private=private, create=create, gid=gid))
+        root = stack.enter_context(parent.child(path.name, uid, private=private, create=create, gid=gid))
+        yield root.authorize_mount()
 
 
 @contextmanager
@@ -175,19 +200,28 @@ def relative_parent(base, parts, uid, *, create=False):
         yield parent, component(parts[-1])
 
 
+def check_payload(st, owner):
+    if st.st_uid != owner or not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode) and st.st_nlink == 1):
+        raise Refused("foreign_or_linked_recovery_payload")
+
+
 def move_entry(src, name, dst, target, owner):
     before = src.stat(name)
+    check_payload(before, owner)
     for _ in walk_entry(src, name, owner=owner):
         pass
     dst.verify()
     rename_unused(src.fd, name, dst.fd, target)
     moved = dst.stat(target)
     try:
+        check_payload(moved, owner)
         if not os.path.samestat(before, moved):
             raise Refused("moved_entry_changed")
         for _ in walk_entry(dst, target, owner=owner):
             pass
-        if not os.path.samestat(moved, dst.stat(target)):
+        current = dst.stat(target)
+        check_payload(current, owner)
+        if not os.path.samestat(moved, current):
             raise Refused("moved_entry_changed")
     except BaseException:
         # A replaced/nested entry cannot be published as a successful
@@ -207,7 +241,7 @@ def mount_id(fd):
         return next(int(line.split()[1]) for line in info if line.startswith("mnt_id:"))
 
 
-def walk_entry(parent, name, *, remove=False, owner=None, device=None, budget=None):
+def walk_entry(parent, name, *, remove=False, owner=None, budget=None):
     # Directory traversal and unlink/rmdir never follow symlinks. Reject
     # mounted subtrees before descending or deleting their contents.
     if budget is None:
@@ -216,28 +250,33 @@ def walk_entry(parent, name, *, remove=False, owner=None, device=None, budget=No
     if budget[0] < 0:
         raise Refused("tree_too_large")
     st = parent.stat(name)
-    if device is None:
-        device = os.fstat(parent.fd).st_dev
-    if owner is not None and (st.st_uid != owner or not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode))):
-        raise Refused("foreign_or_linked_recovery_payload")
-    if st.st_dev != device:
+    if owner is not None:
+        check_payload(st, owner)
+    if parent.mount is None or st.st_dev != parent.mount[0]:
         raise Refused("mounted_profile_entry")
     if stat.S_ISDIR(st.st_mode):
         with parent.child(name, st.st_uid) as child:
-            if mount_id(parent.fd) != mount_id(child.fd):
-                raise Refused("mounted_profile_entry")
+            if not os.path.samestat(st, os.fstat(child.fd)):
+                raise Refused("changed_profile_entry")
             yield st
             for item in child.names():
-                yield from walk_entry(child, item, remove=remove, owner=owner, device=device, budget=budget)
+                yield from walk_entry(child, item, remove=remove, owner=owner, budget=budget)
             child.verify()
         if remove:
             os.rmdir(name, dir_fd=parent.fd)
-    else:
-        yield st
+    elif stat.S_ISREG(st.st_mode):
+        with parent.regular(name, st) as fd:
+            pinned = os.fstat(fd)
+            if owner is not None:
+                check_payload(pinned, owner)
+            yield pinned
         if remove:
-            if not os.path.samestat(st, parent.stat(name)):
+            current = parent.stat(name)
+            if not os.path.samestat(pinned, current) or current.st_nlink != 1:
                 raise Refused("discard_entry_changed")
             os.unlink(name, dir_fd=parent.fd)
+    else:
+        yield st
 
 
 def discard(parent, name, owner):

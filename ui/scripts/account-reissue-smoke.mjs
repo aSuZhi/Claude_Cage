@@ -34,6 +34,7 @@ try {
       browser = page.context().browser();
       await page.route("**/*", localOnly);
       state.account.recovery_reissue_required = true;
+      delete state.account.recovery_confirm;
     },
   });
   const { page, state, errors } = fixture;
@@ -48,9 +49,12 @@ try {
   // confirmation must keep the only on-screen copy available for a retry.
   const generation = "42".repeat(32);
   const fixtureCode = Array(8).fill("0000ABCD").join("-");
+  let issueCount = 0;
+  let includeGeneration = false;
   await page.route("**/api/account/recovery-generate", route => {
+    issueCount++;
     state.account.recovery_delivery_pending = true;
-    return route.fulfill({ json: { ...state.account, recovery_key: fixtureCode, recovery_generation: generation } });
+    return route.fulfill({ json: { ...state.account, recovery_key: fixtureCode, ...(includeGeneration ? { recovery_generation: generation } : {}) } });
   });
   let confirms = 0;
   await page.route("**/api/account/recovery-confirm", route => {
@@ -59,6 +63,27 @@ try {
     Object.assign(state.account, { recovery_ready: true, recovery_reissue_required: false, recovery_delivery_pending: false });
     return route.fulfill({ json: state.account });
   });
+  const generate = async () => {
+    await page.getByLabel("生成密钥前验证账户密码").fill("fixture-password");
+    await page.getByRole("button", { name: "生成恢复密钥", exact: true }).click();
+  };
+  // A legacy /account response is enough to block issuance before any mutation.
+  await generate();
+  await page.getByText(/停止旧版后台服务/).waitFor();
+  assert.equal(issueCount, 0);
+  state.account.recovery_confirm = true;
+  const nextStatus = page.waitForResponse(r => new URL(r.url()).pathname === "/api/account");
+  await nextStatus;
+  await generate();
+  const screen = page.getByRole("region", {name: "保存恢复密钥"});
+  await screen.getByRole("alert").filter({hasText:/停止旧版后台服务/}).waitFor();
+  assert.equal(await screen.getByRole("button",{name:"继续使用 Cage"}).isDisabled(),true);
+  assert.equal(confirms,0);
+  assert.equal(issueCount,1);
+  includeGeneration = true;
+  await page.reload();
+  await menu.click();
+  await page.getByRole("menuitem", {name:"设置",exact:true}).click();
   await page.getByLabel("生成密钥前验证账户密码").fill("fixture-password");
   await page.getByRole("button", { name: "生成恢复密钥", exact: true }).click();
   const proceed = page.getByRole("button", { name: "继续使用 Cage" });
@@ -94,7 +119,7 @@ try {
   await mobile.waitForFunction(() => document.documentElement.lang === "ru" && document.querySelector("#root")?.childElementCount > 0);
   assert.deepEqual(errors, []);
   assert.deepEqual(outside, []);
-  console.log("Passed compiled recovery reminder, saved-generation confirmation and retry, French catalog and Russian mobile entry. External page requests: 0.");
+  console.log("Passed legacy pre-issuance refusal, missing-generation handling, confirmed-generation retry, French catalog and Russian mobile entry. External page requests: 0.");
 } finally {
   await browser?.close();
   server.closeAllConnections();

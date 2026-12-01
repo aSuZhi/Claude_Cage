@@ -63,6 +63,7 @@ type localAccount struct {
 }
 
 type accountView struct {
+	RecoveryConfirm         bool              `json:"recovery_confirm,omitempty"`
 	RecoveryDeliveryPending bool              `json:"recovery_delivery_pending,omitempty"`
 	RecoveryReissueRequired bool              `json:"recovery_reissue_required,omitempty"`
 	RecoveryReady           bool              `json:"recovery_ready"`
@@ -205,11 +206,11 @@ func (a *localAccount) view() accountView { return a.viewFor(true) }
 
 func (a *localAccount) viewFor(desktop bool) accountView {
 	if a == nil {
-		return accountView{}
+		return accountView{RecoveryConfirm: true}
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	v := accountView{Exists: a.record != nil, Unlocked: len(a.key) == 32 && (!a.trustedSession || desktop)}
+	v := accountView{RecoveryConfirm: true, Exists: a.record != nil, Unlocked: len(a.key) == 32 && (!a.trustedSession || desktop)}
 	v.DeviceBinding = fmtAccountBinding(a.path)
 	if a.record != nil {
 		v.RecoveryDeliveryPending = a.record.RecoveryReissueRequired && a.record.Recovery != nil && a.record.Recovery.Generation != ""
@@ -359,6 +360,10 @@ func (a *localAccount) createAccount(name, password, avatar string) (string, err
 }
 
 func (a *localAccount) unlock(password string) error {
+	return a.withLegacyHistory(func() error { return a.unlockAccount(password) })
+}
+
+func (a *localAccount) unlockAccount(password string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if err := a.resumeRekey(); err != nil {

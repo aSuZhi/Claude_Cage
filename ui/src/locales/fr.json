@@ -2088,6 +2088,8 @@
   "重新检查快捷登录": "Revérifier la connexion rapide",
   "重新检测": "Remesurer",
   "尚未确认恢复密钥已保存。请在 Cage 桌面窗口的「设置 → 账户」验证密码并重新生成恢复密钥。": "L’enregistrement de votre clé de récupération reste à confirmer. Dans la fenêtre de bureau Cage, ouvrez Paramètres → Compte, vérifiez votre mot de passe et générez une nouvelle clé.",
+  "远程服务不支持恢复密钥保存确认。请升级远程主机上的 Cage 服务后重新连接。": "Le service distant ne permet pas de confirmer l’enregistrement de la clé de récupération. Mettez à jour le service Cage sur l’hôte distant, puis reconnectez-vous.",
+  "当前后台不支持恢复密钥保存确认。请停止旧版后台服务并重新打开新版 Cage 应用。": "Le service en arrière-plan ne permet pas de confirmer l’enregistrement de la clé de récupération. Arrêtez l’ancien service et rouvrez la nouvelle version de Cage.",
   "账户密钥已升级，旧恢复密钥已失效。请在 Cage 桌面窗口的「设置 → 账户」验证密码并生成新的恢复密钥。": "La clé du compte a été mise à niveau. L’ancienne clé de récupération a expiré. Dans la fenêtre de bureau Cage, ouvrez Réglages → Compte, confirmez votre mot de passe et générez une nouvelle clé de récupération.",
   "重新生成恢复密钥": "Régénérer la clé de récupération",
   "重新盘点": "Refaire l'inventaire",

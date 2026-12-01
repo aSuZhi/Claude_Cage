@@ -165,6 +165,13 @@ func (s *Server) localTrustedLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *localAccount) trustedLogin(action, password, devices string) error {
+	if action == "resume" {
+		return a.withLegacyHistory(func() error { return a.trustedLoginAction(action, password, devices) })
+	}
+	return a.trustedLoginAction(action, password, devices)
+}
+
+func (a *localAccount) trustedLoginAction(action, password, devices string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	switch action {

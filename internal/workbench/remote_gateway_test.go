@@ -2,12 +2,14 @@ package workbench
 
 import (
 	"encoding/json"
+	"github.com/Lee-xeo/Claude-Cage/internal/remotehost"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -157,5 +159,74 @@ func TestRemoteDownloadsAreScopedToPersistentInstance(t *testing.T) {
 	}
 	if _, err := clientDownloadProfile(profile, ClientContext{Mode: "remote", InstanceID: "../../private"}); err == nil {
 		t.Fatal("invalid instance path accepted")
+	}
+}
+
+func TestRecoveryCapabilityNegotiatedBeforeForwarding(t *testing.T) {
+	for _, mode := range []string{"local", "remote"} {
+		t.Run(mode, func(t *testing.T) {
+			var calls atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"unlocked":true}`))
+			}))
+			defer upstream.Close()
+			s := testServer(t)
+			s.remote = newDesktopGateway(s.profile, &gatewayLocalFixture{endpoint: upstream})
+			defer s.remote.close()
+			d := s.remote.desktop
+			gen := chooseLocal(t, d, d.context().ConnectionID)
+			d.mu.Lock()
+			d.active.mode = mode
+			session := d.active.session
+			d.mu.Unlock()
+			post := func(action string, native bool) *httptest.ResponseRecorder {
+				req := httptest.NewRequest("POST", s.origin+"/api/account/"+action, strings.NewReader("{}"))
+				req.Header.Set("Origin", s.origin)
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set(connectionHeader, gen)
+				req.AddCookie(&http.Cookie{Name: s.cookieName(), Value: s.session})
+				if native {
+					req.AddCookie(&http.Cookie{Name: s.cookieName() + "-desktop", Value: trustedViewProof(s.token)})
+				}
+				w := httptest.NewRecorder()
+				s.handler().ServeHTTP(w, req)
+				return w
+			}
+			for _, action := range []string{"create", "recovery-generate", "recovery-reset", "recovery-confirm"} {
+				if w := post(action, false); w.Code != 403 {
+					t.Fatal("caller boundary", w.Code)
+				}
+				w := post(action, true)
+				if w.Code != 409 || !strings.Contains(w.Body.String(), map[string]string{"local": "停止旧版后台服务", "remote": "升级远程主机"}[mode]) {
+					t.Fatal(action, w.Code, w.Body.String())
+				}
+			}
+			if calls.Load() != 0 {
+				t.Fatal("mixed-version request reached issuer")
+			}
+			if w := post("unlock", false); w.Code != 200 || calls.Load() != 1 {
+				t.Fatal("ordinary unlock", w.Code, calls.Load())
+			}
+			if mode == "local" {
+				session.Manifest.Capabilities = map[string]bool{remotehost.RecoveryConfirmCapability: true}
+				if w := post("recovery-confirm", true); w.Code != 200 || calls.Load() != 2 {
+					t.Fatal("supported confirmation", w.Code)
+				}
+			}
+		})
+	}
+	s := testServer(t)
+	r := httptest.NewRequest("GET", s.origin+"/api/remote/manifest", nil)
+	w := httptest.NewRecorder()
+	s.remoteManifest(w, r)
+	var m remotehost.ServerManifest
+	if json.Unmarshal(w.Body.Bytes(), &m) != nil || !m.Public().Capabilities[remotehost.RecoveryConfirmCapability] {
+		t.Fatal("workload manifest lacks recovery confirmation")
+	}
+	s.account = nil
+	if !s.account.view().RecoveryConfirm {
+		t.Fatal("empty account status lacks confirmation capability")
 	}
 }

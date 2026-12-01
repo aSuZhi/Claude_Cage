@@ -18,7 +18,7 @@ import {
   Settings,
 } from "lucide-react";
 import { api, native, nativeAvailable, writeClipboard } from "./api";
-import { getClientContext, isRemoteClient } from "./client-context.mjs";
+import { getClientContext, isRemoteClient, recoveryUpgradeMessage, supportsRecoveryConfirmation, validRecoveryGeneration } from "./client-context.mjs";
 import logo from "./logo.png";
 import "./account.css";
 import { Modal } from "./modal";
@@ -63,14 +63,22 @@ export function AccountProvider({ children }) {
     }
   };
   const act = async (action, input = {}) => {
+    const issuer = ["create", "recovery-generate", "recovery-reset"].includes(action);
+    if ((issuer || action === "recovery-confirm") && !supportsRecoveryConfirmation(account)) {
+      throw new Error(translate(recoveryUpgradeMessage()));
+    }
+    if (action === "recovery-confirm" && !validRecoveryGeneration(input.recovery_generation)) {
+      throw new Error(translate(recoveryUpgradeMessage()));
+    }
     const current = ++sequence.current;
     const value = await api(`/account/${action}`, input);
     const { recovery_key: recoveryKey, recovery_generation: generation, ...view } = value;
-    if (recoveryKey && ["create", "recovery-generate", "recovery-reset"].includes(action)) {
+    if (issuer && !recoveryKey) throw new Error(translate(recoveryUpgradeMessage()));
+    if (issuer) {
       // A status read started during this write must not replace its result or
       // discard the only response containing the newly generated secret.
       ++sequence.current;
-      setRecovery({ key: recoveryKey, generation, binding: view.device_binding, username: view.username, reset: action === "recovery-reset" });
+      setRecovery({ key: recoveryKey, generation, protocolError: validRecoveryGeneration(generation) ? "" : recoveryUpgradeMessage(), binding: view.device_binding, username: view.username, reset: action === "recovery-reset" });
       setAccount(view);
     } else if (action !== "logout" && sequence.current === current) setAccount(view);
     return view;
@@ -452,8 +460,9 @@ function RecoveryKeyScreen() {
       </div>
       {notice && <p className="field-help" role="status">{tr(notice)}</p>}
       <p className="field-help">{tr("完整密钥仅在此处显示。关闭或刷新后，可验证账户密码重新生成；重新生成后旧密钥失效。")}{recovery.reset && tr("原来的资料和 Claude 登录状态已保留，Cage 的记住我和快捷解锁已关闭，请用新密码登录后重新设置。")}</p>
-      <label className="account-device-option check-line"><input type="checkbox" checked={saved} onChange={(event) => setSaved(event.target.checked)} /><span>{tr("我已安全保存完整恢复密钥")}</span></label>
-      <button className="primary account-submit" disabled={!saved || confirming} onClick={async () => {
+      {recovery.protocolError && <p role="alert" className="account-error">{tr(recovery.protocolError)}</p>}
+      <label className="account-device-option check-line"><input type="checkbox" disabled={Boolean(recovery.protocolError)} checked={saved} onChange={(event) => setSaved(event.target.checked)} /><span>{tr("我已安全保存完整恢复密钥")}</span></label>
+      <button className="primary account-submit" disabled={!saved || confirming || Boolean(recovery.protocolError)} onClick={async () => {
         setConfirming(true);
         try { await confirmRecovery(recovery.generation); }
         catch (err) { setNotice(err.message); }

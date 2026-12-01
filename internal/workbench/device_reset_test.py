@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 import tempfile
+import stat
 import unittest
 from unittest import mock
 
@@ -31,7 +32,8 @@ def fixture_anchor(tmp):
             parent = MOD.Directory(fd)
             for name in parts[:-1]:
                 parent = stack.enter_context(parent.child(name, ancestor_uid))
-            yield stack.enter_context(parent.child(parts[-1], uid, create=create, private=private, gid=gid))
+            authorized = stack.enter_context(parent.child(parts[-1], uid, create=create, private=private, gid=gid))
+            yield authorized.authorize_mount()
     return anchor
 
 
@@ -106,6 +108,152 @@ class DeviceResetTest(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def legacy_category(self, batch_id, mode, data=b"old keyring"):
+        # The v1 writer used mkdir(parents=True) with umask 0022 for the
+        # category, inside two private directories. It stored original UIDs.
+        legacy = self.resetter.legacy_root
+        batch = legacy / batch_id
+        bucket = batch / "claude_desktop"
+        legacy.mkdir(mode=0o700, exist_ok=True)
+        batch.mkdir(mode=0o700)
+        bucket.mkdir(mode=mode)
+        if os.name == "nt":
+            MOD.os.modes[bucket.stat().st_ino] = mode
+        else:
+            bucket.chmod(mode)
+        collection = bucket / "4"
+        collection.mkdir(mode=0o700)
+        (collection / "login.keyring").write_bytes(data)
+        st = collection.stat()
+        original = self.work_home / ".local/share/keyrings"
+        manifest = {"version":1, "created_at":1, "previous_hostname":"old", "item_ids":["claude_desktop"],
+                    "entries":[{"item_id":"claude_desktop","stored":"claude_desktop/4","original":str(original),
+                                "root":"work","uid":st.st_uid,"gid":st.st_gid}]}
+        path = batch / "manifest.json"
+        path.write_text(MOD.json.dumps(manifest), encoding="utf-8")
+        path.chmod(0o600)
+        return bucket
+
+    def test_v1_category_adoption_and_normalization(self):
+        r = self.resetter
+        one, two = "1"*32, "2"*32
+        self.legacy_category(one,0o755)
+        self.legacy_category(two,0o750)
+        self.assertEqual(len(r.inspect()["batches"]),2)
+        self.assertEqual(r.history({"generation":"0"*64})["scopes"],["default"])
+        self.assertEqual(r.restore(one)["status"],"partial")  # active sample is preserved
+        imported, = r.recovery_root.glob(".legacy-*")
+        for batch in (one,two):
+            self.assertEqual(stat.S_IMODE(MOD.os.stat(imported/batch/"claude_desktop").st_mode),0o700)
+        r.reset({"items":["claude_desktop"],"irreversible":True})
+        self.assertEqual(r.restore(one)["status"],"ok")
+        self.assertEqual((self.work_home/".local/share/keyrings/login.keyring").read_bytes(),b"old keyring")
+        self.assertEqual(r.delete_batch(two)["status"],"ok")
+        self.assertEqual(r.history({"generation":"0"*64})["scopes"],[])
+
+    def test_rejects_writable_legacy_and_nonprivate_new_categories(self):
+        bucket = self.legacy_category("1"*32,0o777)
+        with self.assertRaises(MOD.Refused):
+            self.resetter.list_batches()
+        bucket.chmod(0o700)
+        if os.name=="nt": MOD.os.modes[bucket.stat().st_ino]=0o700
+        self.resetter.legacy_root.rename(self.resetter.recovery_root)
+        bucket=self.resetter.recovery_root/("1"*32)/"claude_desktop"
+        bucket.chmod(0o755)
+        if os.name=="nt": MOD.os.modes[bucket.stat().st_ino]=0o755
+        with self.assertRaises(MOD.Refused):
+            self.resetter.list_batches()
+
+    def test_pinned_intermediate_and_file_mount_block_entire_preflight(self):
+        r = self.resetter
+        for mount in [self.work_home/".local", self.work_home/".claude.json"]:
+            ino = mount.stat().st_ino
+            owner_ino = self.work_home.stat().st_ino
+            def mount_id(fd):
+                st = MOD.os.fstat(fd)
+                return 72 if st.st_ino==ino else 15
+            with self.subTest(path=mount.name), mock.patch.object(MOD,"mount_id",side_effect=mount_id):
+                with self.assertRaisesRegex(MOD.Refused,"mounted_profile_entry"):
+                    r.reset({"items":["browser_profile","claude_code","claude_desktop"],"irreversible":True})
+                self.assertTrue((self.browser_home/"profile/Default/Cookies").is_file())
+                self.assertTrue((self.work_home/".claude.json").is_file())
+            # The boundary starts at the authorized HOME, even if its
+            # parent belongs to a different mount.
+            with mock.patch.object(MOD,"mount_id",side_effect=lambda fd: 15 if MOD.os.fstat(fd).st_ino==owner_ino else 72):
+                with r.home(self.work_home) as home:
+                    self.assertEqual(home.mount[1],15)
+
+    def test_hardlinked_payload_blocks_inventory_preflight_and_publication(self):
+        r = self.resetter
+        file = self.work_home/".claude.json"
+        alias = Path(self.tmp.name)/"outside-link"
+        os.link(file,alias)
+        with self.assertRaises(MOD.Refused):
+            r.reset({"items":["browser_profile","claude_code"],"irreversible":True})
+        self.assertTrue((self.browser_home/"profile").is_dir())
+        alias.unlink()
+        bucket = self.legacy_category("1"*32,0o755)
+        stored = bucket/"4/login.keyring"
+        os.link(stored,alias)
+        with self.assertRaises(MOD.Refused):
+            r.inspect()
+        with r.home(self.work_home) as work, work.child(r.legacy_root.name,r.root_uid,private=True) as legacy:
+            with self.assertRaises(MOD.Refused):
+                r.adopt_legacy(legacy,work)
+        self.assertTrue(stored.is_file())
+        alias.unlink()
+        # Inject a second name immediately after rename. The destination
+        # validation must roll the move back without overwriting either name.
+        original = MOD.rename_unused
+        def linked_after(src, name, dest, target):
+            original(src,name,dest,target)
+            if target=="moved":
+                os.link(self.work_home/"moved",alias)
+        with r.home(self.work_home) as home, mock.patch.object(MOD,"rename_unused",side_effect=linked_after):
+            with self.assertRaises(MOD.Refused):
+                MOD.move_entry(home,".claude.json",home,"moved",r.owners[self.work_home])
+        self.assertTrue(file.is_file())
+        self.assertFalse((self.work_home/"moved").exists())
+        self.assertTrue(alias.samefile(file))
+
+    def test_crash_before_first_publish_does_not_block_other_batches(self):
+        import subprocess,sys
+        r = self.resetter
+        prior = r.reset({"items":["editor_state"]})["batch_id"]
+        root = Path(self.tmp.name)
+        driver = """import os,sys
+from pathlib import Path
+from device_reset_test import MOD, fixture_anchor
+root=Path(sys.argv[1])
+MOD.anchored=fixture_anchor(root)
+r=MOD.DeviceResetter(root/'home/alex42',root/'home/robin19',dbus_dir=root/'var/lib/dbus',etc_dir=root/'etc',live_system=False)
+MOD.os.replace=lambda *args,**kwargs: os._exit(73)
+r.reset({'items':['claude_code']})"""
+        child = subprocess.run([sys.executable,"-B","-c",driver,str(root)],cwd=here)
+        self.assertEqual(child.returncode,73)
+        stage, = r.recovery_root.glob(".stage-*")
+        self.assertEqual(len(list(stage.glob(".manifest-*"))),1)
+        self.assertTrue((self.work_home/".claude.json").exists())
+        # An older release could expose identical pre-publication bytes under
+        # the final ID. Both forms must leave other batches available.
+        abandoned = r.recovery_root/("c"*32)
+        abandoned.mkdir(mode=0o700)
+        leftover = abandoned/(".manifest-"+"d"*32)
+        leftover.write_bytes(b"{}")
+        leftover.chmod(0o600)
+        self.assertEqual([b["id"] for b in r.inspect()["batches"]],[prior])
+        self.assertEqual(r.history({"generation":"0"*64})["scopes"],[])
+        self.assertEqual(r.restore(prior)["status"],"ok")
+        next_id=r.reset({"items":["claude_code"]})["batch_id"]
+        self.assertFalse(stage.exists())
+        self.assertFalse(abandoned.exists())
+        abandoned.mkdir(mode=0o700)
+        leftover.write_bytes(b"{}")
+        leftover.chmod(0o600)
+        self.assertEqual(r.delete_batch(next_id)["status"],"ok")
+        self.assertFalse(abandoned.exists())
+
 
     def test_inspect_and_recoverable_reset_and_restore(self):
         inv = self.resetter.inspect()

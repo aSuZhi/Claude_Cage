@@ -12,6 +12,7 @@ import (
 
 	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"github.com/Lee-xeo/Claude-Cage/internal/loopback"
+	"github.com/Lee-xeo/Claude-Cage/internal/remotehost"
 	"github.com/Lee-xeo/Claude-Cage/internal/version"
 )
 
@@ -65,16 +66,17 @@ func (s *Server) remoteManifest(w http.ResponseWriter, r *http.Request) {
 	jsonReply(w, RemoteEntry{APIProtocol: remoteAPIProtocol, InstanceID: s.instanceID,
 		Version: version.Version, Platform: runtime.GOOS, Runtime: kind, Origin: s.origin,
 		Capabilities: map[string]bool{
-			"projects_browse":      true,
-			"client_project_share": runtime.GOOS == "linux" && kind == "container",
-			"remote_plugins":       true,
-			"remote_approvals":     true,
-			"client_plugin_bridge": true,
-			"terminal":             true,
-			"browser":              true,
-			"desktop":              true,
-			"audio":                true,
-			"audio_input":          true,
+			remotehost.RecoveryConfirmCapability: true,
+			"projects_browse":                    true,
+			"client_project_share":               runtime.GOOS == "linux" && kind == "container",
+			"remote_plugins":                     true,
+			"remote_approvals":                   true,
+			"client_plugin_bridge":               true,
+			"terminal":                           true,
+			"browser":                            true,
+			"desktop":                            true,
+			"audio":                              true,
+			"audio_input":                        true,
 		}})
 }
 

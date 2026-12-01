@@ -62,6 +62,9 @@ class WindowsFDs:
     def fstat(self, fd):
         return self.stat(self.handles[fd]) if fd in self.handles else self.info(os.fstat(fd))
 
+    def fchmod(self, fd, mode):
+        self.modes[self.fstat(fd).st_ino] = mode
+
     def fsync(self, fd):
         if fd not in self.handles:
             os.fsync(fd)

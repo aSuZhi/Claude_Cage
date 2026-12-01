@@ -125,6 +125,8 @@ for (const platform of ["windows", "darwin", "linux"]) {
     await page.getByLabel("确认密码", { exact: true }).fill("fixture-password");
     const createdTrust = trustReply();
     await page.getByRole("button", { name: "创建本地账户", exact: true }).click();
+    await page.getByRole("checkbox", { name: "我已安全保存完整恢复密钥" }).check();
+    await page.getByRole("button", { name: "继续使用 Cage" }).click();
     await (await createdTrust).finished();
     assert.equal(state.account.trusted_login, true);
     await menu().click();

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { api, native } from "./api.js";
-import { clientKeyboard, clientStorageKey, runtimeURL, setClientContext } from "./client-context.mjs";
+import { clientKeyboard, clientStorageKey, runtimeURL, setClientContext, supportsRecoveryConfirmation, validRecoveryGeneration, recoveryUpgradeMessage } from "./client-context.mjs";
 
 function environment(t) {
   const saved = { fetch: globalThis.fetch, window: globalThis.window, location: globalThis.location };
@@ -193,4 +193,25 @@ test("remote plugin sync and bridge endpoints bind to the active connection head
     ["/api/client/plugins/sync", "first"],
     ["/api/client/plugins/bridge", "first"],
   ]);
+});
+
+test("recovery issuance requires affirmative capabilities from each available peer view", () => {
+  const capable = {recovery_confirm: true};
+  const current = {mode:"remote", connection:{manifest:{capabilities:capable}}};
+  const old = {mode:"local", connection:{manifest:{capabilities:{}}}};
+  assert.equal(supportsRecoveryConfirmation(capable,current),true);
+  assert.equal(supportsRecoveryConfirmation({},current),false);
+  assert.equal(supportsRecoveryConfirmation(capable,old),false);
+  assert.equal(supportsRecoveryConfirmation(null,old),false);
+  assert.equal(supportsRecoveryConfirmation(capable,{}),true);
+  assert.equal(supportsRecoveryConfirmation(null,{}),false);
+  assert.match(recoveryUpgradeMessage(old),/停止旧版后台服务/);
+  assert.match(recoveryUpgradeMessage(current),/升级远程主机/);
+});
+
+test("recovery confirmation requires a complete lower-case hex generation", () => {
+  assert.equal(validRecoveryGeneration("af".repeat(32)),true);
+  for (const value of [null,undefined,0,{}, "", "f".repeat(63), "f".repeat(63)+"\n", "G".repeat(64), "A".repeat(64), "f".repeat(65)]) {
+    assert.equal(validRecoveryGeneration(value),false);
+  }
 });

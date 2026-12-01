@@ -343,8 +343,17 @@ func (s *Server) routeRemote(w http.ResponseWriter, r *http.Request) bool {
 		http.Error(w, "请在虚拟机所在电脑上调整环境存储", http.StatusForbidden)
 		return true
 	}
-	if err != nil {
+	if err != nil || session == nil {
 		http.Error(w, "连接不可用或已切换，请重新选择工作环境", 409)
+		return true
+	}
+	action, accountPath := strings.CutPrefix(path, "/api/account/")
+	if accountPath && r.Method == http.MethodPost && nativeRecoveryAction(action) && !session.Manifest.Capabilities[remotehost.RecoveryConfirmCapability] {
+		message := "当前后台不支持恢复密钥保存确认。请停止旧版后台服务并重新打开新版 Cage 应用。"
+		if remote {
+			message = "远程服务不支持恢复密钥保存确认。请升级远程主机上的 Cage 服务后重新连接。"
+		}
+		http.Error(w, message, http.StatusConflict)
 		return true
 	}
 	if remote && session != nil && s.hasNativeControlView(r) {

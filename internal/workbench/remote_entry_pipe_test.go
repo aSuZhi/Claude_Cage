@@ -53,7 +53,7 @@ func TestRemoteEntryDeliversAudienceProofOnPipe(t *testing.T) {
 		var result RemoteEntry
 		decodeErr := json.NewDecoder(r).Decode(&result)
 		_ = r.Close()
-		if err != nil || decodeErr != nil || result.Origin != s.origin || result.ExchangeProof != loopback.Proof(s.token, loopback.Remote, result.Ticket) {
+		if err != nil || decodeErr != nil || !result.Capabilities["recovery_confirm"] || result.Origin != s.origin || result.ExchangeProof != loopback.Proof(s.token, loopback.Remote, result.Ticket) {
 			t.Fatal("private remote entry failed", err, decodeErr)
 		}
 	}

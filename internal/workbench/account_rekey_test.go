@@ -28,7 +28,11 @@ const keyringVector = "476e6f6d654b657972696e670a0d000a00000000000000054c6f67696
 
 func legacyProfile(t *testing.T) (*localAccount, []byte, string) {
 	t.Helper()
-	dir := t.TempDir()
+	return legacyProfileAt(t, t.TempDir())
+}
+
+func legacyProfileAt(t *testing.T, dir string) (*localAccount, []byte, string) {
+	t.Helper()
 	key := make([]byte, 32)
 	rand.Read(key)
 	r := &accountRecord{Version: 1, Username: "fixture"}

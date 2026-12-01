@@ -238,6 +238,10 @@ func TestTrustedLocalDesktopEntryAndWorkload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !session.Manifest.Capabilities["recovery_confirm"] {
+		t.Fatal("local workload lost recovery capability")
+	}
+
 	defer session.Close()
 	gateway := testServer(t)
 	gateway.remote = newDesktopGateway(gateway.profile, local)

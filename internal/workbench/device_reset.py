@@ -18,7 +18,7 @@ import uuid
 # The shipped isolated interpreter receives device_reset_files inline. Local
 # test and maintenance imports can also load the adjacent source module.
 if "Directory" not in globals():
-    from device_reset_files import Directory, Refused, anchored, discard, move_entry, relative_parent, rename_unused, walk_entry
+    from device_reset_files import Directory, Refused, anchored, check_payload, discard, move_entry, relative_parent, rename_unused, walk_entry
 
 BATCH_RE = re.compile(r"^[0-9a-f]{32}\Z")
 HOST_RE = re.compile(r"^[A-Za-z](?:[A-Za-z0-9-]{0,13}[A-Za-z0-9])?\Z")
@@ -207,11 +207,14 @@ class DeviceResetter:
     def adopt_legacy(self, legacy, protected):
         # Old sudo releases left root-private controls under a renameable
         # HOME. Take custody only after full manifest validation and quiescence.
+        if legacy.name.startswith(".legacy-"):
+            self.normalize_buckets(legacy)
+            return
         if legacy.name != self.legacy_root.name:
             return
         ids = set()
         for st in walk_entry(legacy.parent, legacy.name):
-            if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+            if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode) and st.st_nlink == 1):
                 raise Refused("linked_legacy_tree")
             ids.add((st.st_dev, st.st_ino))
         self.check_writers([str(self.legacy_root)], ids)
@@ -220,17 +223,41 @@ class DeviceResetter:
         legacy.verify()
         rename_unused(work.fd, name, protected.fd, imported)
         legacy.parent, legacy.name = protected, imported
+        protected.check_mount(legacy.fd, os.fstat(legacy.fd))
+        legacy.mount = protected.mount
         legacy.verify()
         protected.sync()
         work.sync()
-        with ExitStack() as check:
-            self.batches(check, [(legacy, os.fstat(legacy.fd).st_uid, True)])
+        self.normalize_buckets(legacy)
 
     def control_owner(self, parent, name, legacy):
         uid = parent.stat(name).st_uid
         if uid != self.root_uid and not (legacy and uid == self.owners[self.work_home]):
             raise Refused("foreign_recovery_metadata")
         return uid
+
+    @contextmanager
+    def bucket(self, batch, kind, legacy, *, normalize=False):
+        uid = self.control_owner(batch, kind, legacy)
+        with batch.child(kind, uid, private=not legacy) as directory:
+            mode = stat.S_IMODE(os.fstat(directory.fd).st_mode)
+            if legacy and (mode & 0o700 != 0o700 or mode & ~0o755):
+                raise Refused("unsafe_directory_owner_or_mode")
+            if normalize and mode != 0o700:
+                with file_identity(uid):
+                    os.fchmod(directory.fd, 0o700)
+                directory.sync()
+                if stat.S_IMODE(os.fstat(directory.fd).st_mode) != 0o700:
+                    raise Refused("unsafe_directory_owner_or_mode")
+            yield directory
+
+    def normalize_buckets(self, root):
+        with ExitStack() as stack:
+            batches = self.batches(stack, [(root, os.fstat(root.fd).st_uid, True)])
+            for _, batch, _, _ in batches.values():
+                for kind in set(batch.names()) & TARGET_IDS:
+                    with self.bucket(batch, kind, True, normalize=True):
+                        pass
 
     def manifest(self, batch, owner, legacy):
         data = batch.read_manifest(self.control_owner(batch, "manifest.json", legacy))
@@ -250,8 +277,7 @@ class DeviceResetter:
                 raise Refused("duplicate_restore_target")
             # Validate the entire payload, including hard-to-see nested
             # entries. Privileged restore never takes ownership from a manifest.
-            bucket_owner = self.control_owner(batch, kind, legacy)
-            with batch.child(kind, bucket_owner, private=True) as bucket:
+            with self.bucket(batch, kind, legacy) as bucket:
                 index = key.split("/")[1]
                 try:
                     bucket.stat(index)
@@ -271,7 +297,7 @@ class DeviceResetter:
                 continue
             if name not in TARGET_IDS:
                 raise Refused("unlisted_batch_data")
-            with batch.child(name, self.control_owner(batch, name, legacy), private=True) as bucket:
+            with self.bucket(batch, name, legacy) as bucket:
                 if any(name + "/" + item not in stored for item in bucket.names()):
                     raise Refused("unlisted_batch_payload")
         if legacy or data["version"] == 1:
@@ -282,23 +308,69 @@ class DeviceResetter:
         return data
 
     def validate_payload(self, parent, name, owner):
-        for st in walk_entry(parent, name):
-            if st.st_uid != owner or not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
-                raise Refused("foreign_or_linked_recovery_payload")
+        for _ in walk_entry(parent, name, owner=owner):
+            pass
 
-    def batches(self, stack, roots):
+    def initialization_files(self, batch, allow_manifest):
+        # Only the empty first journal (and its private temporary files) may
+        # be discarded. Never descend into an uncommitted directory to clean it.
+        files = {}
+        for name in batch.names():
+            if not (allow_manifest and name == "manifest.json" or re.fullmatch(r"\.manifest-[0-9a-f]{32}", name)):
+                return None
+            st = batch.stat(name)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != self.root_uid or st.st_nlink != 1 or st.st_mode & 0o077:
+                if allow_manifest:
+                    return None
+                raise Refused("unsafe_manifest_stage")
+            with batch.regular(name, st) as fd:
+                files[name] = os.fstat(fd)
+            if name == "manifest.json":
+                try:
+                    journal = batch.read_manifest(self.root_uid)
+                except ValueError:
+                    return None
+                if not isinstance(journal, dict) or journal.get("entries") != [] or journal.get("item_ids") != []:
+                    return None
+        return files
+
+    def clear_initialization(self, batch, files):
+        for name, st in files.items():
+            current = batch.stat(name)
+            if not os.path.samestat(st, current) or current.st_ctime_ns != st.st_ctime_ns:
+                raise Refused("manifest_stage_changed")
+            os.unlink(name, dir_fd=batch.fd)
+        batch.sync()
+        batch.verify()
+        os.rmdir(batch.name, dir_fd=batch.parent.fd)
+        batch.parent.sync()
+
+    def batches(self, stack, roots, *, cleanup=False):
         found = {}
         for root, owner, legacy in roots:
             for name in root.names():
                 if not legacy and re.fullmatch(r"\.legacy-[0-9a-f]{32}", name):
                     continue
+                if not legacy and re.fullmatch(r"\.stage-[0-9a-f]{32}", name):
+                    with root.child(name, self.root_uid, private=True) as stage:
+                        if cleanup:
+                            files = self.initialization_files(stage, allow_manifest=True)
+                            if files is not None:
+                                self.clear_initialization(stage, files)
+                    continue
                 if not BATCH_RE.fullmatch(name) or name in found:
                     raise Refused("ambiguous_recovery_batch")
                 batch_owner = self.control_owner(root, name, legacy)
                 batch = stack.enter_context(root.child(name, batch_owner, private=True))
-                if not batch.names():
-                    batch.sync()
-                    continue
+                names = batch.names()
+                if "manifest.json" not in names:
+                    files = self.initialization_files(batch, allow_manifest=False) if not legacy else None
+                    if files is not None or not names:
+                        if cleanup and not legacy:
+                            self.clear_initialization(batch, files)
+                        else:
+                            batch.sync()
+                        continue
                 data = self.manifest(batch, batch_owner, legacy)
                 found[name] = (root, batch, batch_owner, data)
         return found
@@ -382,7 +454,7 @@ class DeviceResetter:
             if path.name not in ("keyrings", "desktop-profiles"):
                 continue
             kind, index = entry["stored"].split("/")
-            with batch.child(kind, self.control_owner(batch, kind, data.get("version") == 1 or "key_generation" not in data), private=True) as bucket:
+            with self.bucket(batch, kind, batch.parent.name != self.recovery_root.name) as bucket:
                 try:
                     with bucket.child(index, self.owners[self.work_home]) as contents:
                         if path.name == "keyrings":
@@ -625,9 +697,8 @@ class DeviceResetter:
                             raise Refused("unsafe_restore_target")
                         skipped[kind] = "目标目录或文件的身份不安全"
                         continue
-                    for st in walk_entry(parent, leaf):
-                        if st.st_uid != uid or not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
-                            raise Refused("foreign_or_linked_profile_payload")
+                    check_payload(original, uid)
+                    for st in walk_entry(parent, leaf, owner=uid):
                         identities.add((st.st_dev, st.st_ino))
                 if stored is not None:
                     bucket, source, display = stored[str(path)]
@@ -640,11 +711,8 @@ class DeviceResetter:
                         bucket.sync()
                         parent.sync()
                         continue
-                    if source_stat.st_uid != uid or not (stat.S_ISREG(source_stat.st_mode) or stat.S_ISDIR(source_stat.st_mode)):
-                        raise Refused("unsafe_recovery_data_owner")
-                    for st in walk_entry(bucket, source):
-                        if st.st_uid != uid or not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
-                            raise Refused("foreign_or_linked_recovery_payload")
+                    check_payload(source_stat, uid)
+                    for st in walk_entry(bucket, source, owner=uid):
                         identities.add((st.st_dev, st.st_ino))
                 elif original is None:
                     continue
@@ -672,15 +740,21 @@ class DeviceResetter:
             batch_id, batch = "", None
             data = dict(version=2, created_at=int(time.time()), previous_hostname=read_text_safe(self.etc_dir/"hostname"),
                         item_ids=[], entries=[], key_generation=generation, clean_scopes=clean)
-            if plans and not irreversible:
-                roots = stack.enter_context(self.stores(create=True))
+            publish = bool(plans) and not irreversible
+            roots = stack.enter_context(self.stores(create=publish))
+            self.batches(stack, roots, cleanup=True)
+            if publish:
                 root = next(r for r, _, legacy in roots if not legacy)
-                # Reject ambiguous or damaged previous batches before publishing another.
-                self.batches(stack, roots)
                 batch_id = uuid.uuid4().hex
-                os.mkdir(batch_id, 0o700, dir_fd=root.fd)
-                batch = stack.enter_context(root.child(batch_id, self.root_uid, private=True))
+                stage = ".stage-" + batch_id
+                os.mkdir(stage, 0o700, dir_fd=root.fd)
+                batch = stack.enter_context(root.child(stage, self.root_uid, private=True))
                 batch.write_manifest(data, self.root_uid)
+                batch.verify()
+                rename_unused(root.fd, stage, root.fd, batch_id)
+                batch.name = batch_id
+                batch.verify()
+                root.sync()
             moved = set()
             for kind, index, _, home, path, parts, parent, original in plans:
                 if not os.path.samestat(original, parent.stat(parts[-1])):
@@ -729,13 +803,13 @@ class DeviceResetter:
             by_path, stored = {}, {}
             for entry in data["entries"]:
                 kind, index = entry["stored"].split("/")
-                bucket = stack.enter_context(batch.child(kind, self.control_owner(batch, kind, root.name != self.recovery_root.name), private=True))
+                bucket = stack.enter_context(self.bucket(batch, kind, root.name != self.recovery_root.name))
                 by_path[entry["original"]] = entry
                 display = (self.legacy_root if root.name == self.legacy_root.name else
                            self.recovery_root/root.name if root.name.startswith(".legacy-") else self.recovery_root)
                 stored[entry["original"]] = (bucket, index, str(display/batch_id/kind/index))
             plans, _ = self.preflight(data["item_ids"], stack, stored=stored)
-            if root.name == self.legacy_root.name:
+            if root.name != self.recovery_root.name:
                 self.adopt_legacy(root, roots[0][0])
                 if data != self.manifest(batch, owner, True):
                     raise Refused("legacy_manifest_changed")
@@ -781,17 +855,17 @@ class DeviceResetter:
         if not isinstance(batch_id, str) or not BATCH_RE.fullmatch(batch_id):
             raise Refused("invalid_batch")
         with self.bulk_lock(), self.stores(create=True) as roots, ExitStack() as stack:
-            batches = self.batches(stack, roots)
+            batches = self.batches(stack, roots, cleanup=True)
             if batch_id in batches:
                 root, batch, owner, data = batches[batch_id]
-                if root.name == self.legacy_root.name:
+                if root.name != self.recovery_root.name:
                     self.adopt_legacy(root, roots[0][0])
                     if data != self.manifest(batch, owner, True):
                         raise Refused("legacy_manifest_changed")
                 for entry in list(data["entries"]):
                     kind, index = entry["stored"].split("/")
                     home = self.browser_home if entry["root"] == "browser" else self.work_home
-                    with batch.child(kind, self.control_owner(batch, kind, root.name != self.recovery_root.name), private=True) as bucket:
+                    with self.bucket(batch, kind, root.name != self.recovery_root.name) as bucket:
                         try:
                             bucket.stat(index)
                         except FileNotFoundError:

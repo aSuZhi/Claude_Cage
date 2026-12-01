@@ -10,6 +10,8 @@ import (
 
 const APIProtocol = 1
 
+const RecoveryConfirmCapability = "recovery_confirm"
+
 type AuthConfig struct {
 	Kind         string `json:"kind"`
 	IdentityFile string `json:"identity_file,omitempty"`

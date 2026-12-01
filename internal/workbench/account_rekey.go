@@ -187,10 +187,11 @@ type accountRekeyFile struct {
 }
 
 type desktopMigration struct {
-	InventoryVersion int           `json:"inventory_version,omitempty"`
-	Retired          vaultEnvelope `json:"retired"`
-	Pending          []string      `json:"pending"`
-	Known            []string      `json:"known,omitempty"`
+	ActiveCleanGeneration string        `json:"active_clean_generation,omitempty"`
+	InventoryVersion      int           `json:"inventory_version,omitempty"`
+	Retired               vaultEnvelope `json:"retired"`
+	Pending               []string      `json:"pending"`
+	Known                 []string      `json:"known,omitempty"`
 }
 
 func validateAccountMigration(r *accountRecord) error {
@@ -205,6 +206,9 @@ func validateAccountMigration(r *accountRecord) error {
 		seen[file.Name] = true
 	}
 	if m := r.DesktopMigration; m != nil {
+		if m.ActiveCleanGeneration != "" && (!validClaudeSubject(m.ActiveCleanGeneration) || len(m.Pending) != 0) {
+			return errors.New("Desktop 活动代际记录无效")
+		}
 		if m.InventoryVersion < 0 || m.InventoryVersion > 1 || m.Retired.Version != 1 || len(m.Retired.Nonce) != 12 || len(m.Retired.Data) != base64.RawStdEncoding.EncodedLen(32)+16 {
 			return errors.New("Desktop 密钥环迁移记录无效")
 		}
@@ -354,6 +358,16 @@ func legacyPluginScopes(plugins string) ([]string, error) {
 		return nil, errors.New("插件目录在密钥轮换期间发生变化，请重试")
 	}
 	return scopes, nil
+}
+
+func (a *localAccount) withLegacyHistory(fn func() error) error {
+	a.mu.Lock()
+	legacy := a.record != nil && a.record.Version == 1
+	a.mu.Unlock()
+	if legacy {
+		return host.WithPrivateLock(a.path+".desktop-history.lock", fn)
+	}
+	return fn()
 }
 
 // Publish the sealed new generation only after authenticating both old stores

@@ -43,12 +43,14 @@ try {
   await page.getByLabel('设置密码',{exact:true}).fill('fixture-password');
   await page.getByLabel('确认密码',{exact:true}).fill('fixture-password');
   await page.getByRole('button',{name:'创建本地账户',exact:true}).click();
+  await page.getByRole("checkbox", { name: "我已安全保存完整恢复密钥" }).check();
+  await page.getByRole("button", { name: "继续使用 Cage" }).click();
   await accountMenu().waitFor();
   await checkMenuLayout();
   await accountMenu().press('Enter');
   await page.screenshot({path:output+'menu.png'});
   await page.keyboard.press('Enter');
-  await page.getByRole('heading',{name:'账户',exact:true}).waitFor();
+  await page.getByLabel('用户名',{exact:true}).waitFor();
   const groups = page.getByRole('navigation',{name:'设置分组'});
   await groups.getByRole('button',{name:'通用',exact:true}).click();
   await page.getByRole('heading',{name:'键盘习惯',exact:true}).waitFor();
@@ -78,7 +80,9 @@ try {
   await page.waitForFunction(()=>getComputedStyle(document.querySelector('.account-avatar-overlay')).opacity==='1');
   await page.getByRole('button',{name:'修改密码',exact:true}).click();
   const passwordDialog=page.getByRole('dialog',{name:'修改密码',exact:true});
-  assert.equal(await passwordDialog.evaluate(el=>el.contains(document.activeElement)),true);
+  assert.equal(await page.getByLabel('当前密码',{exact:true}).evaluate(el=>el===document.activeElement),true);
+  await page.keyboard.press('Shift+Tab');
+  assert.equal(await passwordDialog.getByRole('button',{name:'关闭面板'}).evaluate(el=>el===document.activeElement),true);
   await page.keyboard.press('Tab');
   assert.equal(await page.getByLabel('当前密码',{exact:true}).evaluate(el=>el===document.activeElement),true);
   await page.keyboard.press('Escape');

@@ -1,0 +1,119 @@
+package workbench
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Lee-xeo/Claude-Cage/internal/containerenv"
+	"github.com/Lee-xeo/Claude-Cage/internal/guestprofile"
+	"github.com/Lee-xeo/Claude-Cage/internal/testutil"
+)
+
+// Exercise the real container rename/restore transaction and Linux runtime
+// lock. The disposable engine only supports inspection, rename and deletion.
+func TestContainerArchiveCertifiesSwapEvenWithoutOldIdentityLabel(t *testing.T) {
+	s := testServer(t)
+	a, _, _ := legacyProfileAt(t, s.profile)
+	s.account = a
+	fixture := t.TempDir()
+	program := filepath.Join(fixture, "podman")
+	const engine = `
+import json, sys
+from pathlib import Path
+here = Path(__file__).parent
+names = here / "names.json"
+state = json.loads(names.read_text())
+args = sys.argv[1:]
+if args[:2] == ["container","ls"]:
+    print(" ".join(state.values()))
+elif args[:2] == ["container","inspect"]:
+    entries = []
+    for target in args[2:]:
+        selected = next(((k,v) for k,v in state.items() if target in (k,v)), None)
+        if not selected:
+            sys.exit("no such container")
+        name, identity = selected
+        label = name.split("-archive-")[0].removeprefix("cage-")
+        entries.append({"Id":identity, "Name":name,"Config":{"Labels":{"cn.cage.profile":label}}})
+    print(json.dumps(entries))
+elif args[:1] == ["rename"]:
+    assert args[2] not in state
+    state[args[2]] = state.pop(args[1])
+    names.write_text(json.dumps(state))
+elif args[:2] == ["rm","--"]:
+    state.pop(args[2])
+    names.write_text(json.dumps(state))
+elif args[:1] == ["info"] and "Rootless" in args[-1]:
+    profile = Path((here/"profile").read_text())
+    catalog = profile/"state/device-reset-archives"
+    staging = [json.loads(p.read_text()) for p in catalog.glob("*/manifest.json") if json.loads(p.read_text())["state"]=="staging"]
+    (here/"staging.json").write_text(json.dumps(staging))
+    sys.exit("stop fixture before creating any guest")
+elif args[:1] == ["info"]:
+    print(here)
+else:
+    sys.exit("unexpected fixture operation")
+`
+	if err := os.WriteFile(program, []byte("#!"+testutil.Python3(t)+" -I\n"+engine), 0700); err != nil {
+		t.Fatal(err)
+	}
+	r, err := containerenv.Configure(s.profile, containerenv.Config{Engine: "podman", Executable: program, Image: "sha256:" + strings.Repeat("e", 64), CPUs: 2, MemoryBytes: 1 << 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.MkdirAll(r.InstanceDir(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	id := strings.Repeat("d", 16)
+	dir := filepath.Join(s.deviceResetArchivesRoot(), id)
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err = saveArchiveManifest(dir, deviceResetArchive{ID: id, State: "ready", RuntimeKind: "container", ContainerArchiveID: id}); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(map[string]string{r.Name(): "active-fixture", r.Name() + "-archive-" + id: "retired-fixture"})
+	if err = os.WriteFile(filepath.Join(fixture, "names.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(fixture, "profile"), []byte(s.profile), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.deviceReset.stopEnv = func() error { return nil }
+	s.deviceReset.startEnv = func(bool) error { return nil }
+	if err = a.unlock(legacyTestPassword); err != nil {
+		t.Fatal(err)
+	}
+	var writes int
+	if _, err = a.desktopKey(t.Context(), "default", fixtureCollection(filepath.Join(fixture, "absent"), &writes), emptyKeyringHistory); err != nil {
+		t.Fatal(err)
+	}
+	gen := a.batchGenerationLocked()
+	if err = s.executeRebuildDeviceReset(guestprofile.Options{}, false); err == nil {
+		t.Fatal("fixture should stop before guest creation")
+	}
+	var staged []deviceResetArchive
+	b, err := os.ReadFile(filepath.Join(fixture, "staging.json"))
+	if err != nil || json.Unmarshal(b, &staged) != nil || len(staged) != 1 || !staged[0].CleanKeyrings || staged[0].KeyGeneration != gen {
+		t.Fatal("container rebuild lost generation", err, staged)
+	}
+	if err = s.restoreDeviceArchive(id); err != nil {
+		t.Fatal(err)
+	}
+	left := s.listDeviceResetArchives()
+	if len(left) != 1 || !left[0].cleanFor(gen) {
+		t.Fatal("container swap lost its proof", left)
+	}
+	b, err = os.ReadFile(filepath.Join(fixture, "names.json"))
+	var names map[string]string
+	if err != nil || json.Unmarshal(b, &names) != nil || names[r.Name()] != "retired-fixture" || names[r.Name()+"-archive-"+left[0].ID] != "active-fixture" {
+		t.Fatal("identity-less active container was discarded")
+	}
+	if err = s.deleteDeviceArchive(context.Background(), left[0].ID); err != nil {
+		t.Fatal(err)
+	}
+}

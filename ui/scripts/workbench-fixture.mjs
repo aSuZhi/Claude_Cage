@@ -1,4 +1,5 @@
 // Isolated browser fixture. No request from this page reaches the running Cage service.
+import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
 import { defaultAppearance, presets } from "../src/appearance-state.mjs";
 const require = createRequire(import.meta.url);
@@ -53,7 +54,7 @@ export async function createWorkbench({
     requests: [],
     terminalConnections: 0,
     initialization: structuredClone(initialization),
-    account: { exists: true, unlocked: true, username: "林间工作室", avatar: "" },
+    account: { recovery_confirm: true, exists: true, unlocked: true, username: "林间工作室", avatar: "" },
     accountPassword: "fixture-password",
     failAccountSave: false,
     settings: {
@@ -130,6 +131,15 @@ export async function createWorkbench({
         if (state.account.exists || !body.username?.trim() || body.password?.length < 8 || body.password !== body.confirm_password) return route.fulfill({ status: 400, body: "账户信息无效" });
         Object.assign(state.account, { exists: true, unlocked: true, username: body.username.trim(), avatar: body.avatar || "" });
         state.accountPassword = body.password;
+        state.recoveryGeneration = randomBytes(32).toString("hex");
+        state.account.recovery_reissue_required = true;
+        return route.fulfill({ json: { ...accountView(), recovery_generation: state.recoveryGeneration,
+          recovery_key: randomBytes(32).toString("hex").toUpperCase().match(/.{8}/g).join("-") } });
+      } else if (action === "recovery-confirm") {
+        if (!state.recoveryGeneration || body.recovery_generation !== state.recoveryGeneration) {
+          return route.fulfill({ status: 409, body: "恢复密钥已更新" });
+        }
+        Object.assign(state.account, { recovery_ready: true, recovery_reissue_required: false });
       } else if (action === "unlock") {
         if (body.password !== state.accountPassword) return route.fulfill({ status: 400, contentType: "text/plain; charset=utf-8", body: "密码不正确" });
         state.account.unlocked = true;

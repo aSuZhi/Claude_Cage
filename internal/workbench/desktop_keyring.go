@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -345,15 +346,25 @@ func (a *localAccount) settleDesktopScope(ctx, epoch context.Context, scope stri
 	pending := slices.DeleteFunc(slices.Clone(m.Pending), func(v string) bool { return v == scope })
 	generation := a.batchGenerationLocked()
 	a.mu.Unlock()
-	var archived []string
+	var catalogErr error
+	retire := false
 	if len(pending) == 0 {
-		if history == nil {
+		activeClean := m.ActiveCleanGeneration == generation
+		if history != nil {
+			archived, err := history(ctx, generation, "")
+			if err != nil {
+				return err
+			}
+			activeClean = len(archived) == 0
+		} else if !activeClean {
 			return errors.New("未确认历史恢复批次，已保留迁移凭据")
 		}
-		var err error
-		archived, err = history(ctx, generation, "")
-		if err != nil {
-			return err
+		m.ActiveCleanGeneration = ""
+		if activeClean {
+			// This proof concerns the active guest only. Preserve it even
+			// when a damaged host catalog prevents retirement and delivery.
+			m.ActiveCleanGeneration = generation
+			retire, catalogErr = hostArchivesClean(filepath.Dir(a.path), generation)
 		}
 	}
 	a.mu.Lock()
@@ -367,10 +378,10 @@ func (a *localAccount) settleDesktopScope(ctx, epoch context.Context, scope stri
 	m.Known = slices.Compact(m.Known)
 	m.Pending = pending
 	r.DesktopMigration = &m
-	if len(pending) == 0 && len(archived) == 0 {
+	if retire {
 		r.DesktopMigration = nil
-	} else if slices.Equal(a.record.DesktopMigration.Pending, pending) {
-		return nil
+	} else if a.record.DesktopMigration.ActiveCleanGeneration == m.ActiveCleanGeneration && slices.Equal(a.record.DesktopMigration.Pending, pending) {
+		return catalogErr
 	}
-	return a.saveRecord(&r)
+	return errors.Join(a.saveRecord(&r), catalogErr)
 }
