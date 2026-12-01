@@ -1,5 +1,72 @@
 # Claude Cage 最终增量安全复审与编译放行报告
 
+## 最终签字复审 · 505ab202 · 2026-12-01
+
+**[BLOCK] 暂缓源码与锁版本联编放行。** 指定的 Windows Go、UI、C# 构建和全包测试均通过。R1 的插件重装、R3 的停服失败处理、R4 的锁目录隔离，以及 R5 的同版本恢复码确认已有对应证据。仍有 **3 项 BLOCKER、3 项 MAJOR**。其中最严重的已验证结果是整机归档可以成功恢复原密文，但宿主已经销毁了唯一能打开它的旧口令。
+
+### Git 与归档完整性
+
+审查开始时 `git status --short` 输出为空。候选是 `security-hardening@505ab202ec01674ed2f0ba3c9646cada216b699f`，其直接父提交为 `2206b7a498ab501ee0df1555bbc8dffefde7f993`。该父提交相对 `1e0339c5` 只改动本报告。用上轮实际交付的签字章节与原有历史重新组装后，与归档 **145,869 字节逐字节相同**，归档 SHA-256 为 `12034bcd3a97586adb11498926d2a7c2e887f895ac0ab06f126349786514f1e9`。本次修复提交涉及 45 个路径，新增 2,069 行、删除 611 行。以下源码行号均指候选提交，旧版本证据另行标明。
+
+| 受保护文件 | `1e0339c5`、候选提交与审查工作树相同的 Git blob |
+| --- | --- |
+| `go.mod` | `060fcbc4949af97b97e054221ff2fad2594cad13` |
+| `go.sum` | `1ba6536289df56d5a65cbbbde10632ab4542a376` |
+| `internal/cage/tool-versions.env` | `512ee56afa5e8b145df1ed512cb80d23d4bbb3bc` |
+
+### R1–R6 逐项核对
+
+| 上轮发现 | 签字核对结果 | 源码及运行证据 |
+| --- | --- | --- |
+| R1 · 已移除插件 | **已闭合。** 活动与已移除目录均按元数据枚举。 | 固定目录及子目录句柄，核对身份和修改时间，限长读取清单，验证归档名由插件名和合法时间后缀组成。移除改名与轮换清单共用账户文件锁，共享冲突在 500 ms 窗口内重试。已运行真实 Windows 共享冲突测试，以及相同插件和应用 ID 重装后解开原 GNOME 条目的回归。 `internal/hostbridge/external.go:120`、`internal/workbench/account_rekey.go:229`、`internal/workbench/account_rekey.go:277`、`internal/workbench/account_rekey.go:328`、`internal/workbench/host_tools_api.go:300`、`internal/workbench/desktop_history_test.go:78`。 |
+| R2 · 历史密钥环退役与还原 | **当前 Guest 内可读批次的原例已修，整体仍未闭合。** | `.desktop-history.lock` 覆盖活动集合换密、批次变更和退役判定。还原前先持久记录旧作用域，再由 Guest 重算将返回的作用域集合。对照实测中，陈旧的批准集合触发 `restore_generation_changed`，未移动文件。与实际清单相符的批准集合能恢复原样本。宿主整机归档遗漏见 S1，真实旧批次目录格式见 S2。 `internal/workbench/desktop_keyring.go:206`、`internal/workbench/device_reset_keyrings.go:50`、`internal/workbench/device_reset_keyrings.go:86`、`internal/workbench/device_reset_keyrings.go:113`、`internal/workbench/device_reset.py:408`、`internal/workbench/device_reset.py:723`、`internal/workbench/desktop_history_test.go:112`。 |
+| R3 · 停服失败后继续移动 | **原问题已闭合。** | 枚举和停止错误、超时、仍有主进程或写入者均在移动前中止。代码核对加载状态、活动状态、MainPID、ControlPID 和非空 cgroup 的 `populated`。独立只读对照中，`populated 1` 被判为未静默。历史批次独有的实例也进入排他锁集合。 `internal/workbench/device_reset.py:433`、`internal/workbench/device_reset.py:445`、`internal/workbench/device_reset.py:505`、`internal/workbench/device_reset.py:530`、`internal/workbench/device_reset_test.py:312`、`internal/workbench/device_reset_test.py:339`。 |
+| R4 · 无关 UID 占用生命周期锁 | **源码与权限模型闭合。** | 配置阶段拒绝与其他非 root 账号共用的工作组。锁根及锁对象要求 root 所有、工作 GID、模式 `0750`。Shell 和 Python 校验已打开的描述符与命名对象一致后取锁。Windows 上的组别、模式及身份夹具通过，真实 Linux 跨 UID 访问测试列入部署清单。 `internal/cage/guest-control.sh:27`、`internal/cage/desktop-lifecycle.sh:15`、`internal/cage/desktop-lifecycle.sh:23`、`internal/workbench/desktop-keyring.py:40`、`internal/workbench/device_reset.py:483`、`internal/workbench/desktop-keyring.test.py:303`。 |
+| R5 · 恢复码丢包和确认 | **同版本已闭合，跨版本交互有 S6。** | 签发时持久保留重领提示。当前代际摘要与原生控制视图校验均通过后才清除提示。过期确认失败，当代确认可重试。零字节响应、重启、Agent 命名及通用 HTTP 拒绝、旧工作负载解锁响应过滤均有回归。无头浏览器还核实确认失败时保留屏幕上的码，重试成功才离开。 `internal/workbench/account_recovery.go:49`、`internal/workbench/account_recovery.go:54`、`internal/workbench/account_recovery.go:97`、`internal/workbench/account.go:55`、`internal/workbench/agent_transport.go:195`、`internal/workbench/remote_gateway.go:251`、`internal/workbench/account_reissue_test.go:105`、`ui/src/account.jsx:455`。 |
+| R6 · 特权备份与旧区接管 | **原备份根随 HOME 名称替换的问题已修，完整边界仍未闭合。** | 新区使用 root:root `0700`，目录链以 `O_DIRECTORY | O_NOFOLLOW` 打开并复核身份。旧根检查属主和权限，预检后改名至保护区并复验。创建工作用户子目录和写特定旧清单时切换并回读 FSUID/FSGID。最终改名和删除仍依赖 root 下的句柄边界，`file_identity` 不重置补充组。S2–S5 说明兼容性、挂载、链接及崩溃恢复的剩余缺口。 `internal/workbench/device_reset.py:130`、`internal/workbench/device_reset.py:161`、`internal/workbench/device_reset.py:177`、`internal/workbench/device_reset.py:207`、`internal/workbench/device_reset_files.py:59`、`internal/workbench/device_reset_files.py:130`、`internal/workbench/device_reset_files.py:178`。 |
+
+### 阻止签字的问题与修复落点
+
+**S1 · BLOCKER　整机归档中的旧密钥环没有参与退役判定。** 宿主的还原接口分别接受 `batch` 和 `archive`。只有前者查询当前 Guest 的历史批次并重记待迁作用域。整机归档留在宿主，当前 Guest 可以合法返回空清单，触发最后一个退役信封删除。独立夹具建立了可被宿主列为 `ready` 的 Lima 归档，成功迁移当前实例的密钥环，再调用正式整机归档还原函数。还原文件与原密文逐字节相同，后续取钥未触发换密，仅旧口令可解。宿主换密、历史查询和目录交换逻辑均实际执行，VM 启停与 SSH 使用替身。应在退役前核对宿主可还原环境及其密钥代际，将整机切换纳入同一事务，直到依赖旧代际的归档已迁移或经用户明确删除。 `internal/workbench/desktop_keyring.go:349`、`internal/workbench/desktop_keyring.go:370`、`internal/workbench/device_reset_keyrings.go:24`、`internal/workbench/device_reset.go:1153`、`internal/workbench/device_reset.go:1178`、`internal/workbench/device_reset.go:1246`、`internal/workbench/device_reset.go:1300`。
+
+**S2 · BLOCKER　上版合法生成的 `0755` 分类子目录会阻断旧批次升级。** 上版写入器把恢复根和批次目录设为 `0700`，创建批次内部的分类目录时使用 `mkdir` 默认模式。采用 `umask 0022` 时，该分类目录是 `0755`，其上层仍是 root 私有目录。本轮独立运行上版写入器生成真实 v1 清单和载荷，在 Windows 文件系统夹具中提供这组 POSIX 元数据。候选的历史扫描和还原均返回 `unsafe_directory_owner_or_mode`。只把分类目录模式改为 `0700`，同一清单立即可读、同一载荷还原成功。当前仓内兼容测试主要把新写入器生成的目录改名为旧目录，因此遗漏了旧模式。应在已固定并验证的私有父目录内识别只读开放、无组写及其他人写权限的合法旧分类目录，安全接管后归一化，继续拒绝不可信属主和链接。旧版写入见 `1e0339c5:internal/workbench/device_reset.py:463`。候选证据位于 `internal/workbench/device_reset.py:254`、`internal/workbench/device_reset.py:274`、`internal/workbench/device_reset_files.py:77`、`internal/workbench/desktop_history_test.go:167`。
+
+**S3 · BLOCKER　清理目标的中间路径可以跨挂载边界而通过预检。** `relative_parent` 打开 HOME 到目标父目录的组件时未比对挂载 ID。递归遍历从已经打开的目标父目录取 `st_dev`，只在向下进入目录时比对 `mnt_id`。只读预检夹具给 HOME 和中间的 `.local` 指定不同挂载 ID 15、72，所有者和路径均合法。预检仍把密钥环纳入计划，实际比较只看到了 72。不可逆重置随后会递归清理已选中的目录，可能影响另一个挂载卷上的文件。此检查未实际挂载或删除数据。应从授权 HOME 或备份根保存挂载身份，逐组件和叶对象使用固定句柄验证，整份计划通过后才允许移动或删除。 `internal/workbench/device_reset_files.py:167`、`internal/workbench/device_reset_files.py:219`、`internal/workbench/device_reset_files.py:227`、`internal/workbench/device_reset.py:618`、`internal/workbench/device_reset.py:628`、`internal/workbench/device_reset.py:688`。
+
+**S4 · MAJOR　载荷普通文件的硬链接计数未校验。** 清单和清单暂存文件要求 `st_nlink == 1`，载荷只检查普通文件或目录、属主及设备。在只读元数据夹具中，同属主的普通文件报告 `st_nlink=2`，生产载荷校验仍成功。若另一个名字留在受保护区外，后续写入会改变备份所指的同一文件。应在接管、移动前及移动后对每个普通文件检查链接计数，或按产品约定生成经验证的独立副本。 `internal/workbench/device_reset.py:261`、`internal/workbench/device_reset.py:284`、`internal/workbench/device_reset_files.py:90`、`internal/workbench/device_reset_files.py:180`、`internal/workbench/device_reset_files.py:221`。
+
+**S5 · MAJOR　首份清单提交前中断会阻塞整个 Guest 的批次管理。** 新批次先以最终名称可见，再通过临时文件发布第一份 `manifest.json`。在临时样本中，将写入进程停在首份清单文件同步之后、改名之前。原业务文件尚未移动，重启后的检查、历史查询、重试重置及删除该未完成批次，四项都因缺少 `manifest.json` 失败。枚举会验证所有非空批次，因此其他正常批次也会受到这个残留目录影响。应在独立暂存目录完成并同步首份清单后再发布批次名，或为可证明尚无载荷的初始化状态提供幂等恢复。 `internal/workbench/device_reset_files.py:107`、`internal/workbench/device_reset_files.py:117`、`internal/workbench/device_reset_files.py:120`、`internal/workbench/device_reset.py:299`、`internal/workbench/device_reset.py:681`、`internal/workbench/device_reset.py:784`。
+
+**S6 · MAJOR　新桌面连接仍受支持的旧协议工作负载后，保存恢复码页面无法正常完成。** 新 UI 无条件发送 `recovery-confirm`。上版合法签发响应含恢复码但无代际字段，其服务端也没有确认路由。新旧两端均声明远程协议版本 1。用当前编译后的 UI 和上版响应格式在本地浏览器验证，用户勾选已保存后连续两次确认均为 HTTP 404，页面继续显示恢复码。此项是混合版本交互回归，同版本的确认与 Agent 保密边界通过。应在签发前协商确认能力，对不兼容的端给出可执行的升级提示，保留新协议严格的代际确认。 `internal/remotehost/connector.go:63`、`internal/remotehost/types.go:11`、`ui/src/account.jsx:73`、`ui/src/account.jsx:140`、`ui/src/account.jsx:455`。旧版路由和响应分别见 `1e0339c5:internal/workbench/account.go:51`、`1e0339c5:internal/workbench/account.go:157`。
+
+### 锁版本离线构建与回归记录
+
+| 验收项 | 本次实测 |
+| --- | --- |
+| Go 编译与测试 | Windows/amd64，Go 1.27.4。`go build -mod=readonly . ./cmd/... ./internal/...` 退出 0。指定全包测试使用 `-mod=readonly -count=1`，另加仅用于统计的 `-json`，首轮退出 0。**49 个包通过、8 个包无测试文件、0 失败**。顶层用例 1,603 通过、122 跳过。另启用临时控制器运行默认跳过的移动回环集成测试，通过。Linux/amd64 同范围生产包及 cage、workbench 平台测试二进制交叉编译通过。 |
+| 资产校验入口 | Git 树及工作树均无 `./scripts/verify-vm-assets`、`./scripts/verify-web-assets`。按正式打包脚本，实际运行临时 `cage.exe verify-vm-assets` 与 `cage.exe verify-web-assets`，两项均退出 0。控制器内嵌完整候选提交及 `vcs.modified=false`。127 个 Lima 模板逐一匹配 Git 内容，含 24 个按目标内容核验的链接。 `cmd/cage/main.go:171`、`cmd/cage/main.go:188`、`scripts/build-windows.ps1:124`。 |
+| UI | Node 24.13.0。原样 `npm --prefix ui test` **318/318 通过，0 跳过**。库外临时副本按锁离线安装并重建，36 个实际资源的名称、SHA-256 均与嵌入目录及两份清单相符。PATH 缺少 uv，使用本机 Python 执行同一 noVNC 补丁。编译后的桌面恢复码确认、失败重试、法语提示和俄语手机入口均通过，外部页面请求 0。 |
+| Windows 原生壳 | `dotnet build desktop/windows/Cage.Windows.csproj -c Release -r win-x64 --no-restore -p:EnableWindowsTargeting=true -t:Rebuild` 退出 0，**0 警告、0 错误**。SDK 10.0.404。以 NuGet 读取器核实 WebView2 1.0.4314.35、ILLink 10.0.15，缓存包内容摘要及实际还原图与锁文件一致。 |
+| 平台与夹具边界 | 变更的 2 个 Shell、7 个 Python 和 14 个 JSON 文件通过语法核验。密钥环 Python 套件在 Windows 上 7 项通过、3 项按 Linux 平台跳过，包括真实多 UID、flock 和 procfs 测试。上文分别标明生产函数实测、POSIX 元数据夹具、浏览器兼容性夹具及真机待验事项。 |
+
+| 嵌入 Linux 程序 | 解压后的 SHA-256 | 来源 |
+| --- | --- | --- |
+| Lima guestagent · amd64 | `3432b29b173cbb81507ff15a0681ed5ededc540c6c42b438b64acb60b2a80992` | 从干净候选按正式参数重建，逐字节匹配控制器内的实际 gzip 解压结果。该依赖模块命令自身无 VCS 标记。 |
+| tailnet · amd64 | `c42005e48b7b25d264667c0971bce2459c1180d1aa7f3083f6e9b4c180ba8dc2` | 重建一致，内嵌完整候选提交及 `vcs.modified=false`。 |
+| tailnet · arm64 | `f1c34084a73fdb8c527781ac60d5648dcc24339a3f634364d4d3d021a4ec9ef6` | 重建一致，内嵌完整候选提交及 `vcs.modified=false`。 |
+
+宿主换密与设备批次操作先取得历史锁，随后取账户互斥锁及磁盘锁。正常 Guest 回执等待期间已释放账户互斥锁，历史锁继续串行化变更。本次未确认这些调用之间存在锁序循环。生产重置助手嵌入正式文件操作与写入者检查源码，Windows 文件描述符适配器由测试加载。增量中未发现新增生产测试授权开关或非预期公网地址。 `internal/workbench/desktop_keyring.go:213`、`internal/workbench/desktop_keyring.go:233`、`internal/workbench/device_reset_keyrings.go:50`、`internal/workbench/device_reset.go:295`。
+
+### 外部打包与部署前检查清单
+
+- [ ] 在 Windows 构建副本物化 26 个 Git 链接，准备 MSYS2 UCRT64、7-Zip、QEMU 源码及依赖、NSIS 和 WebView2 Runtime，运行 `build-windows.ps1`、`package-windows.ps1` 及安装、并存启动、卸载自检。
+- [ ] 在真实 Debian 13 Lima 与 rootless 容器分别冷启动新装及旧环境。验证工作用户和 `cage-browser` 的实际主组、补充组与锁访问权限，检查 procfs 可见性、cgroup.events、读租约、真实文件系统的挂载 ID 及目录同步行为。
+- [ ] 用真实 GNOME 集合覆盖旧版写入器产生的批次、主机整机归档、分挂载 HOME，以及保存和还原中断后的处理。核实恢复后的历史条目仍可解密，并验证同版本与兼容旧版本原生窗口的恢复码交付。
+
+本轮使用本机锁定缓存、`GOTOOLCHAIN=local`、`GOPROXY=off`、`GOSUMDB=off`、`GOVCS=*:off`，Git Bash 优先于 System32，三个临时目录变量均指向 AppData 外的无空格短路径。全程无公网请求，未使用真实账户凭据。本次 BLOCK 由上述源码问题决定，外部封装和真实 Debian 冷启动单独验收。仓库仅更新本报告，未创建 Git 提交。以下保留上轮归档原文。
+
+---
+
 ## 最终签字复审 · 1e0339c5 · 2026-12-01
 
 **[BLOCK] 源码暂缓签字。** 指定的锁版本编译、资产校验和全包回归全部通过。普通 Agent 解锁已停止返回恢复码，noVNC 特权解释器与 SSH 公钥算法自检均已修复。仍有 **2 项 BLOCKER、4 项 MAJOR**。宿主以活动密钥环的迁移结果决定何时销毁退役密钥，遗漏了已移除插件和可还原批次仍依赖的旧口令。两条路径均在一次性样本上确认。
