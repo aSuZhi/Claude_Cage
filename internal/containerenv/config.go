@@ -24,6 +24,8 @@ type RebuildTarget struct {
 	ActiveID  string `json:"active_id"`
 	ArchiveID string `json:"archive_id"`
 	OldID     string `json:"old_id"`
+	// SwapSource must stay vacant after its archived container becomes active.
+	SwapSource string `json:"swap_source,omitempty"`
 }
 
 type Config struct {
@@ -102,7 +104,9 @@ func Load(profile string) (*Runtime, error) {
 	if raw := os.Getenv(RebuildTargetEnv); raw != "" {
 		var target RebuildTarget
 		if json.Unmarshal([]byte(raw), &target) != nil || !archiveIDPattern.MatchString(target.ArchiveID) ||
-			target.ActiveID == "" || target.OldID == "" || target.OldID == target.ActiveID {
+			target.ActiveID == "" || target.OldID == target.ActiveID ||
+			target.SwapSource == "" && target.OldID == "" ||
+			target.SwapSource != "" && (!archiveIDPattern.MatchString(target.SwapSource) || target.SwapSource == target.ArchiveID) {
 			return nil, errors.New("容器重建身份记录无效")
 		}
 		r.rebuild = &target

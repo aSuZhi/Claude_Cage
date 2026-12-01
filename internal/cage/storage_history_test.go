@@ -445,9 +445,6 @@ func TestWindowsColdBackupContinuesAfterFinalSharingViolation(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(backup, storageMarker)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("did not reach final directory removal", err)
 	}
-	if err := ResetBrokenStorageForRebuild(profile); err == nil || !strings.Contains(err.Error(), backup) {
-		t.Fatal("reset detached an incomplete deletion from its original key", err)
-	}
 	if err := WithStorageHistory(profile, func(backups []StorageBackup) error {
 		for _, b := range backups {
 			if b.Key == key && b.receipt.Action == "deleting" && b.receipt.Identity.complete() && b.CleanGeneration == "" {
@@ -460,6 +457,17 @@ func TestWindowsColdBackupContinuesAfterFinalSharingViolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The previous operation has emptied this root. Even the formerly
+	// approved external name must not authorize deleting newly restored data.
+	refilled := filepath.Join(backup, "state", "restored")
+	writeStorageFixture(t, refilled, []byte("new external payload"))
+	if err := DeleteStorageBackup(profile, backup, key); err == nil {
+		t.Fatal("retried an empty-root deletion against a new state directory")
+	}
+	assertStorageFile(t, refilled, []byte("new external payload"))
+	if err := os.RemoveAll(filepath.Dir(refilled)); err != nil {
 		t.Fatal(err)
 	}
 	extra := filepath.Join(backup, "unexpected")
@@ -504,6 +512,15 @@ func TestWindowsColdBackupContinuesAfterFinalSharingViolation(t *testing.T) {
 		t.Fatal("expected interrupted local removal")
 	}
 	if err := hold.Close(); err != nil {
+		t.Fatal(err)
+	}
+	refilled = filepath.Join(local.Directory, "data")
+	writeStorageFixture(t, refilled, []byte("new local payload"))
+	if err := DeleteStorageBackup(profile, local.Directory, local.Key); err == nil {
+		t.Fatal("removed new file under a previously authorized local name")
+	}
+	assertStorageFile(t, refilled, []byte("new local payload"))
+	if err := os.Remove(refilled); err != nil {
 		t.Fatal(err)
 	}
 	extra = filepath.Join(local.Directory, "new-after-deletion")
@@ -552,6 +569,252 @@ func TestWindowsColdBackupContinuesAfterFinalSharingViolation(t *testing.T) {
 	}
 	if err = DeleteStorageBackup(profile, detached, detachedKey); err != nil {
 		t.Fatal("reset lost the immutable detached receipt", err)
+	}
+}
+
+func TestPartialBackupDeletionChecksEveryRemainingObject(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("exercises a Windows delete-sharing failure")
+	}
+	profile, root := newStorageFixture(t)
+	for _, name := range []string{"a-first", "m-locked", "z-last"} {
+		writeStorageFixture(t, filepath.Join(storageAnchor(profile), "payload", name), []byte(name))
+	}
+	loc, err := MoveStorage(t.Context(), profile, filepath.Join(root, "active"), storageExpectation(t, profile), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := loc.BackupCopies[0]
+	dir := filepath.Join(b.Directory, "payload")
+	locked := filepath.Join(dir, "m-locked")
+	f, err := os.Open(locked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	remove := func() error { return DeleteStorageBackup(profile, b.Directory, b.Key) }
+	if err := remove(); err == nil {
+		t.Fatal("shared file did not interrupt deletion")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "a-first")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("fault did not occur inside a partially removed subtree", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	last := filepath.Join(dir, "z-last")
+	st, err := os.Stat(last)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeStorageFixture(t, last, []byte("retain"))
+	if err := os.Chtimes(last, st.ModTime(), st.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := remove(); err == nil {
+		t.Fatal("removed an in-place modification with the original mtime and size")
+	}
+	assertStorageFile(t, last, []byte("retain"))
+	assertStorageFile(t, locked, []byte("m-locked"))
+	// Allocate the replacement before removing the original so its file ID
+	// is necessarily different, even when its length and timestamp match.
+	replacement := filepath.Join(root, "replacement")
+	writeStorageFixture(t, replacement, []byte("retain"))
+	if err := os.Chtimes(replacement, st.ModTime(), st.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, last); err != nil {
+		t.Fatal(err)
+	}
+	if err := remove(); err == nil {
+		t.Fatal("removed a replacement inside the original subtree")
+	}
+	assertStorageFile(t, last, []byte("retain"))
+	assertStorageFile(t, locked, []byte("m-locked"))
+	if err := os.Rename(last, replacement); err != nil {
+		t.Fatal(err)
+	}
+	if err := remove(); err != nil {
+		t.Fatal(err)
+	}
+	assertStorageFile(t, replacement, []byte("retain"))
+}
+
+func TestColdPlanHardLinks(t *testing.T) {
+	profile, root := newStorageFixture(t)
+	st := storageAnchor(profile)
+	writeStorageFixture(t, filepath.Join(st, "a"), []byte("linked"))
+	if err := os.Link(filepath.Join(st, "a"), filepath.Join(st, "b")); err != nil {
+		t.Fatal(err)
+	}
+	writeStorageFixture(t, filepath.Join(st, "disk"), []byte("ordinary disk"))
+	loc, err := MoveStorage(t.Context(), profile, filepath.Join(root, "active"), storageExpectation(t, profile), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := loc.BackupCopies[0]
+	backup, err := os.OpenRoot(row.Directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backup.Close()
+	_, mount, err := storageIDsAt(backup, ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := make(coldPlan)
+	for _, name := range []string{"a", "b", "disk"} {
+		if err := plan.walk(backup, name, name, mount, true, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := plan.bindAliases(backup); err != nil {
+		t.Fatal(err)
+	}
+	if plan["a"].Digest == "" || plan["a"].Digest != plan["b"].Digest || plan["disk"].Digest != "" {
+		t.Fatal("incorrect multi-link evidence", plan)
+	}
+	backup.Close()
+	if err := DeleteStorageBackup(profile, row.Directory, row.Key); err != nil {
+		t.Fatal("first unlink invalidated authorization of the second link", err)
+	}
+}
+
+func TestTerminalBackupReceiptRepairedBeforeMoveOrDetach(t *testing.T) {
+	for _, mode := range []string{"move", "detach"} {
+		t.Run(mode, func(t *testing.T) {
+			profile, root := newStorageFixture(t)
+			move := func(dir string) StorageLocation {
+				t.Helper()
+				next, err := MoveStorage(t.Context(), profile, dir, storageExpectation(t, profile), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return next
+			}
+			x := filepath.Join(root, "reused")
+			move(x)
+			writeStorageFixture(t, filepath.Join(x, "state", "saved"), []byte("first"))
+			b := move(filepath.Join(root, "middle")).BackupCopies[0]
+			if b.Directory != x {
+				t.Fatal(b)
+			}
+			index := filepath.Join(profile, locationFile)
+			previous, err := os.ReadFile(index)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if runtime.GOOS == "windows" {
+				f, err := os.Open(index)
+				if err != nil {
+					t.Fatal(err)
+				}
+				deletion := DeleteStorageBackup(profile, x, b.Key)
+				if err := f.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if deletion == nil {
+					t.Fatal("expected active-index publication failure")
+				}
+			} else {
+				// Reconstruct the same durable state immediately before index pruning.
+				if err := DeleteStorageBackup(profile, x, b.Key); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(index, previous, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			old, err := readStorageRecord(profile)
+			if err != nil || !slices.Contains(old.Backups, x) {
+				t.Fatal("missing unpruned source record", old, err)
+			}
+			copies, ledger, err := storageHistoryLocked(profile)
+			if err != nil || ledger.Receipts[b.Key].Action != "delete" {
+				t.Fatal("missing terminal receipt", copies, err)
+			}
+			if mode == "detach" {
+				if err := ResetBrokenStorageForRebuild(profile); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				move(x)
+				writeStorageFixture(t, filepath.Join(x, "state", "new-only"), []byte("second"))
+				next := move(filepath.Join(root, "third")).BackupCopies[0]
+				if next.Key == b.Key || next.Directory != x {
+					t.Fatal(next)
+				}
+				if err := DeleteStorageBackup(profile, x, b.Key); err != nil {
+					t.Fatal(err)
+				}
+				assertStorageFile(t, filepath.Join(x, "state", "new-only"), []byte("second"))
+				if err := DeleteStorageBackup(profile, x, next.Key); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, row := range storageExpectation(t, profile).BackupCopies {
+				if row.Directory == x {
+					t.Fatalf("settled copy resurrected after %s: %+v", mode, row)
+				}
+			}
+		})
+	}
+}
+
+func TestColdPlanPublicationRecovery(t *testing.T) {
+	for _, mode := range []string{"matching", "changed", "older-intent"} {
+		t.Run(mode, func(t *testing.T) {
+			profile, root := newStorageFixture(t)
+			writeStorageFixture(t, filepath.Join(storageAnchor(profile), "data"), []byte("original"))
+			loc, err := MoveStorage(t.Context(), profile, filepath.Join(root, "active"), storageExpectation(t, profile), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			row := loc.BackupCopies[0]
+			identity, err := identifyStorageBackup(row.Directory)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt := storageReceipt{Action: "deleting", Active: true, Group: row.Key, Identity: identity, Directory: row.Directory}
+			if mode != "older-intent" {
+				dir, err := os.OpenRoot(row.Directory)
+				if err != nil {
+					t.Fatal(err)
+				}
+				plan := make(coldPlan)
+				err = plan.walk(dir, "data", "data", identity.MountID, true, false)
+				dir.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw, hash, err := plan.encode()
+				if err != nil {
+					t.Fatal(err)
+				}
+				receipt.PlanHash, receipt.PlanSize = hash, int64(len(raw))
+			}
+			ledger := storageSettlements{Receipts: map[string]storageReceipt{row.Key: receipt}}
+			if err := writeStorageJSON(filepath.Join(profile, settledStorageFile), ledger); err != nil {
+				t.Fatal(err)
+			}
+			payload := filepath.Join(row.Directory, "data")
+			if mode != "matching" {
+				writeStorageFixture(t, payload, []byte("replacement bytes"))
+				if err := DeleteStorageBackup(profile, row.Directory, row.Key); err == nil {
+					t.Fatal("incomplete inventory accepted different payload")
+				}
+				assertStorageFile(t, payload, []byte("replacement bytes"))
+				if err := os.Remove(payload); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := DeleteStorageBackup(profile, row.Directory, row.Key); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(profile, coldPlanName(row.Key))); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("settled operation left its inventory", err)
+			}
+		})
 	}
 }
 

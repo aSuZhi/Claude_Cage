@@ -41,6 +41,89 @@ func TestColdStorageInterruptedDirectoryDeleteRetainsKey(t *testing.T) {
 	})
 }
 
+func TestStorageRecoveryRebuildKeepsInterruptedBackupDelete(t *testing.T) {
+	s := storageRecoveryServer(t)
+	loc, err := cage.GetStorageLocation(s.profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(loc.Directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(loc.Directory, "sample"), []byte("retained data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	loc, err = cage.MoveStorage(t.Context(), s.profile, filepath.Join(t.TempDir(), "active"), loc, nil)
+	if err != nil || len(loc.BackupCopies) != 1 {
+		t.Fatal(loc, err)
+	}
+	b := loc.BackupCopies[0]
+	body, _ := json.Marshal(map[string]string{"backup": b.Directory, "key": b.Key})
+	const endpoint = "/api/environment/storage/delete-backups"
+	release := holdColdBackupDirectory(t, b.Directory, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE)
+	remove := func() Job {
+		t.Helper()
+		w := desktopRequestForTest(s, "POST", endpoint, body)
+		if w.Code != 200 {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		return awaitJobIdle(t, &s.jobs)
+	}
+	if remove().Error == "" {
+		t.Fatal("directory should be held open")
+	}
+	release()
+	storageRecoveryJournal(t, s)
+	err = cage.RecoverStorage(t.Context(), s.profile, nil)
+	if !errors.Is(err, cage.ErrStorageRuntimeRecovery) {
+		t.Fatal(err)
+	}
+	s.failStorageRecovery(err)
+	s.deviceReset.stopEnv = func() error { return nil }
+	s.deviceReset.startEnv = func(bool) error { return nil }
+	w := desktopRequestForTest(s, "POST", "/api/environment/device-reset/execute", []byte(`{"mode":"rebuild","items":[]}`))
+	if w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if job := waitDeviceResetJob(t, s); job.Error != "" {
+		t.Fatal(job.Error)
+	}
+	if s.storageRecoveryStatus().Required {
+		t.Fatal("rebuild did not detach the broken journal")
+	}
+	loc, err = cage.GetStorageLocation(s.profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, copy := range loc.BackupCopies {
+		if copy.Key == b.Key && copy.Directory == b.Directory && copy.Detached && copy.CanDelete {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("detached delete not resumable by original key: %+v", loc.BackupCopies)
+	}
+	if job := remove(); job.Error != "" {
+		t.Fatal(job.Error)
+	}
+	if _, err := os.Lstat(b.Directory); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("original cold root survived", err)
+	}
+	loc, err = cage.GetStorageLocation(s.profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, copy := range loc.BackupCopies {
+		if copy.Directory == b.Directory {
+			t.Fatalf("completed cold copy reappeared: %+v", copy)
+		}
+	}
+	if job := remove(); job.Error != "" {
+		t.Fatal("lost reply retry", job.Error)
+	}
+}
+
 func TestColdStorageSiblingSharingConflictRetainsRegistration(t *testing.T) {
 	s := testServer(t)
 	loc, err := cage.GetStorageLocation(s.profile)

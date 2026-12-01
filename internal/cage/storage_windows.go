@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -17,6 +18,30 @@ func storageDirectoryID(f *os.File) (string, error) {
 		return "", err
 	}
 	return fmt.Sprintf("%x:%08x%08x", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow), nil
+}
+
+func coldEntryStamp(root *os.Root, name string, before os.FileInfo) (string, int64, error) {
+	f, err := root.OpenFile(name, os.O_RDONLY|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !os.SameFile(info, before) {
+		return "", 0, errors.Join(errors.New("备份载荷身份发生变化"), err)
+	}
+	// FILE_BASIC_INFO contains four signed timestamps followed by attributes.
+	var basic struct {
+		Created, Accessed, Written, Changed int64
+		Attributes, Padding                 uint32
+	}
+	if info.Mode().IsRegular() {
+		if err := windows.GetFileInformationByHandleEx(windows.Handle(f.Fd()), windows.FileBasicInfo, (*byte)(unsafe.Pointer(&basic)), uint32(unsafe.Sizeof(basic))); err != nil {
+			return "", 0, err
+		}
+	}
+	id, err := storageDirectoryID(f)
+	return id, basic.Changed, err
 }
 
 func lockStorageFile(f *os.File, exclusive bool) (bool, error) {

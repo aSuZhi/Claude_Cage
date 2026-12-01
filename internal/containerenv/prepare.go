@@ -144,6 +144,12 @@ func (r *Runtime) recordStorage(ctx context.Context, containerID string) error {
 }
 
 func (r *Runtime) checkRebuildStart(ctx context.Context) error {
+	if source := r.rebuild.SwapSource; source != "" {
+		id, err := r.ArchiveContainerID(ctx, source)
+		if err != nil || id != "" {
+			return errors.Join(errors.New("原归档名已变化，已停止启动"), err)
+		}
+	}
 	archivedID, err := r.ArchiveContainerID(ctx, r.rebuild.ArchiveID)
 	if err != nil || archivedID != r.rebuild.OldID {
 		return errors.Join(errors.New("归档容器与本次重建身份不符"), err)

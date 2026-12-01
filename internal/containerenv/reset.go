@@ -213,30 +213,84 @@ func restoreStoppedArchive(ctx context.Context, engine restoreEngine, source, ac
 	return nil
 }
 
+// WithArchiveSwap pins the three engine names through the host commit.
+// An empty active or outgoing ID represents the explicitly vacant slot of a
+// profile-only swap. The source name must be vacant after the source is moved.
+func (r *Runtime) WithArchiveSwap(ctx context.Context, sourceID, swapID, targetID, outgoingID string, commit func(recheck func() error) error) error {
+	if sourceID == swapID || targetID != "" && targetID == outgoingID {
+		return errors.New("交换归档的身份重复")
+	}
+	unlock, err := lockRuntime(ctx, filepath.Join(r.InstanceDir(), "lifecycle.lock"))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	recheck := func() error { return r.checkArchiveSwap(ctx, sourceID, swapID, targetID, outgoingID) }
+	if err = recheck(); err != nil || commit == nil {
+		return err
+	}
+	return commit(recheck)
+}
+
+// Caller holds lifecycle.lock for validation, manifest publication and source consumption.
+func (r *Runtime) checkArchiveSwap(ctx context.Context, sourceID, swapID, targetID, outgoingID string) error {
+	active, err := r.inspectNamed(ctx, r.Name())
+	if err != nil || (active == nil) != (targetID == "") || active != nil && active.ID != targetID {
+		return errors.Join(errors.New("交换后的活动容器身份已变化，已保留归档"), err)
+	}
+	src, err := r.ArchiveContainerID(ctx, sourceID)
+	if err != nil || src != "" {
+		return errors.Join(errors.New("原归档名未确认空置，已保留归档"), err)
+	}
+	saved, err := r.ArchiveContainerID(ctx, swapID)
+	if err != nil || saved != outgoingID {
+		return errors.Join(errors.New("交换归档身份已变化，已保留归档"), err)
+	}
+	return nil
+}
+
 // WithRebuildPair verifies both names under lifecycle.lock. A reversible
 // rebuild publishes its ready manifest before releasing the same lock.
 func (r *Runtime) WithRebuildPair(ctx context.Context, archiveID, oldID, newID string, publish func() error) error {
 	if newID == "" {
 		return errors.New("缺少本次新建容器身份")
 	}
-	return r.withCheckedArchive(ctx, archiveID, oldID, newID, func(string) error {
-		if publish != nil {
+	return r.withArchiveLock(ctx, archiveID, func(target string) error {
+		return r.commitCheckedArchive(ctx, target, oldID, newID, func(string) error {
+			if publish != nil {
+				return publish()
+			}
+			return nil
+		})
+	})
+}
+
+// WithVerifiedArchive binds a trusted historical ID only while the expected
+// stopped object is present at this archive name and the lifecycle lock is held.
+func (r *Runtime) WithVerifiedArchive(ctx context.Context, archiveID, expectedEngineID string, publish func() error) error {
+	if !fullEngineID(expectedEngineID) || publish == nil {
+		return errors.New("绑定旧归档需要完整的原始容器 ID 和持久化回执")
+	}
+	return r.withArchiveLock(ctx, archiveID, func(target string) error {
+		return r.commitCheckedArchive(ctx, target, expectedEngineID, "", func(string) error {
 			return publish()
-		}
-		return nil
+		})
 	})
 }
 
-// DeleteArchiveIf accepts an absent archive only for an explicit deletion.
-// A rebuild must prove both immutable IDs before removing the original.
+func fullEngineID(id string) bool {
+	return len(id) == 64 && strings.Trim(id, "0123456789abcdef") == ""
+}
+
+// A missing archive name can mean a rename or a lost removal acknowledgement.
+// Only engine-wide absence of the immutable ID proves that removal finished.
 func (r *Runtime) DeleteArchiveIf(ctx context.Context, archiveID, oldID, newID string) error {
-	return r.withCheckedArchive(ctx, archiveID, oldID, newID, func(id string) error {
-		_, err := r.output(ctx, "rm", "--", id)
-		return err
+	return r.withArchiveLock(ctx, archiveID, func(target string) error {
+		return r.deleteCheckedArchive(ctx, target, oldID, newID)
 	})
 }
 
-func (r *Runtime) withCheckedArchive(ctx context.Context, archiveID, oldID, newID string, commit func(string) error) error {
+func (r *Runtime) withArchiveLock(ctx context.Context, archiveID string, fn func(string) error) error {
 	target, err := r.archiveContainerName(archiveID)
 	if err != nil {
 		return err
@@ -246,13 +300,17 @@ func (r *Runtime) withCheckedArchive(ctx context.Context, archiveID, oldID, newI
 		return err
 	}
 	defer unlock()
-	return r.commitCheckedArchive(ctx, target, oldID, newID, commit)
+	return fn(target)
 }
 
-// Called with the lifecycle lock held.
-func (r *Runtime) commitCheckedArchive(ctx context.Context, target, oldID, newID string, commit func(string) error) error {
+var errArchiveNameMissing = errors.New("原归档名称缺失")
+
+func (r *Runtime) checkArchiveActive(ctx context.Context, oldID, newID string) error {
+	if oldID == "" {
+		return errors.New("旧归档未记录不可变容器 ID，请保留归档并在原引擎中核验其文件系统")
+	}
 	if newID != "" {
-		if oldID == "" || oldID == newID {
+		if oldID == newID {
 			return errors.New("新旧容器身份未确认")
 		}
 		active, err := r.inspectNamed(ctx, r.Name())
@@ -263,23 +321,59 @@ func (r *Runtime) commitCheckedArchive(ctx context.Context, target, oldID, newID
 			return errors.New("活动容器与本次新建容器身份不符，已保留归档")
 		}
 	}
+	return nil
+}
+
+// Called with the lifecycle lock held.
+func (r *Runtime) commitCheckedArchive(ctx context.Context, target, oldID, newID string, commit func(string) error) error {
+	if err := r.checkArchiveActive(ctx, oldID, newID); err != nil {
+		return err
+	}
 	archived, err := r.inspectNamed(ctx, target)
 	if err != nil {
 		return err
 	}
 	if archived == nil {
-		if newID != "" {
-			return errors.New("本次归档容器缺失，已保留归档记录")
-		}
-		return nil
+		return errArchiveNameMissing
 	}
-	if oldID != "" && archived.ID != oldID {
+	if archived.ID != oldID {
 		return errors.New("归档容器身份已变化，已保留归档")
 	}
 	if archived.State.Running {
 		return errors.New("归档容器仍在运行，已保留归档")
 	}
 	return commit(archived.ID)
+}
+
+func (r *Runtime) deleteCheckedArchive(ctx context.Context, target, oldID, newID string) error {
+	if !fullEngineID(oldID) {
+		return errors.New("删除归档需要可信的完整原容器 ID")
+	}
+	attempted := false
+	err := r.commitCheckedArchive(ctx, target, oldID, newID, func(id string) error {
+		attempted = true
+		_, err := r.output(ctx, "rm", "--", id)
+		return err
+	})
+	if !attempted && !errors.Is(err, errArchiveNameMissing) {
+		return err
+	}
+
+	// The engine may have committed rm before the client timed out. Query
+	// every name, including stopped and renamed containers, on a fresh deadline.
+	check, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if e := r.checkArchiveActive(check, oldID, newID); e != nil {
+		return errors.Join(err, e)
+	}
+	ids, e := r.output(check, "container", "ls", "--all", "--no-trunc", "--filter", "id="+oldID, "--format", "{{.ID}}")
+	if e != nil {
+		return errors.Join(err, e)
+	}
+	if strings.TrimSpace(string(ids)) != "" {
+		return errors.Join(err, errors.New("原引擎容器仍存在，请核对归档名称后重试"))
+	}
+	return nil
 }
 
 // PrepareFresh creates a brand-new stopped container using the supplied

@@ -35,22 +35,27 @@ func TestContainerArchiveIgnoreAndValidation(t *testing.T) {
 	idJSON := fmt.Sprintf(`{"hostname":%q,"uuid":%q,"macAddress":%q,"gatewayMacAddress":%q}`, id.Hostname, id.UUID, id.MACAddress, id.GatewayMACAddress)
 	activeName := "/" + r.Name()
 	archiveName := "/" + r.Name() + "-archive-deadbeef1234"
+	archiveEngineID := strings.Repeat("b", 64)
 	inspectBoth := fmt.Sprintf(
 		`[{"Id":"c-active","Name":%q,"State":{"Running":false},"Config":{"Hostname":%q,"Labels":{%q:%q,%q:%q}}},`+
-			`{"Id":"c-arch","Name":%q,"State":{"Running":false},"Config":{"Hostname":%q,"Labels":{%q:%q,%q:%q}}}]`,
+			`{"Id":%q,"Name":%q,"State":{"Running":false},"Config":{"Hostname":%q,"Labels":{%q:%q,%q:%q}}}]`,
 		activeName, id.Hostname, profileLabel, r.identity, guestIdentityLabel, idJSON,
-		archiveName, id.Hostname, profileLabel, r.identity, guestIdentityLabel, idJSON,
+		archiveEngineID, archiveName, id.Hostname, profileLabel, r.identity, guestIdentityLabel, idJSON,
 	)
 	inspectArchive := fmt.Sprintf(
-		`[{"Id":"c-arch","Name":%q,"State":{"Running":false},"Config":{"Hostname":%q,"Labels":{%q:%q,%q:%q}}}]`,
-		archiveName, id.Hostname, profileLabel, r.identity, guestIdentityLabel, idJSON,
+		`[{"Id":%q,"Name":%q,"State":{"Running":false},"Config":{"Hostname":%q,"Labels":{%q:%q,%q:%q}}}]`,
+		archiveEngineID, archiveName, id.Hostname, profileLabel, r.identity, guestIdentityLabel, idJSON,
 	)
 	body := fmt.Sprintf(`#!/bin/sh
 echo "$@" >> %q
 if [ "$1" = "container" ] && [ "$2" = "ls" ]; then
-  printf 'c-active\nc-arch\n'
+  case "$*" in
+    *"--filter id="*) test -f %q || echo '%s';;
+    *) printf 'c-active\n%s\n';;
+  esac
   exit 0
 fi
+if [ "$1" = "rm" ]; then : > %q; exit 0; fi
 if [ "$1" = "container" ] && [ "$2" = "inspect" ]; then
   if [ "$3" = "%s-archive-deadbeef1234" ]; then
     printf '%%s\n' '%s'
@@ -60,7 +65,7 @@ if [ "$1" = "container" ] && [ "$2" = "inspect" ]; then
   exit 0
 fi
 exit 0
-`, logFile, r.Name(), inspectArchive, inspectBoth)
+`, logFile, logFile+".removed", archiveEngineID, archiveEngineID, logFile+".removed", r.Name(), inspectArchive, inspectBoth)
 	if err := os.WriteFile(script, []byte(body), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -90,14 +95,14 @@ exit 0
 	if archived != r.Name()+"-archive-deadbeef1234" {
 		t.Fatalf("archived name = %q", archived)
 	}
-	if err := r.DeleteArchiveIf(t.Context(), "deadbeef1234", "c-arch", ""); err != nil {
+	if err := r.DeleteArchiveIf(t.Context(), "deadbeef1234", archiveEngineID, ""); err != nil {
 		t.Fatalf("DeleteArchive: %v", err)
 	}
 	calls, _ := os.ReadFile(logFile)
 	if !strings.Contains(string(calls), "rename c-active "+r.Name()+"-archive-deadbeef1234") {
 		t.Fatalf("missing rename call in log:\n%s", string(calls))
 	}
-	if !strings.Contains(string(calls), "rm -- c-arch") {
+	if !strings.Contains(string(calls), "rm -- "+archiveEngineID) {
 		t.Fatalf("missing rm call in log:\n%s", string(calls))
 	}
 }

@@ -204,6 +204,84 @@ func TestArchiveManifestEngineID(t *testing.T) {
 	}
 }
 
+type lostDeletionReply struct {
+	*lostRebuildReceipt
+	t       *testing.T
+	s       *Server
+	offline bool
+}
+
+func (r *lostDeletionReply) DeleteArchiveIf(ctx context.Context, archive, original, replacement string) error {
+	r.t.Helper()
+	journal, err := r.s.hostArchive(archive)
+	if err != nil || journal.State != "deleting" || journal.ContainerEngineID != original || journal.DeleteReplacementID != replacement {
+		r.t.Fatalf("missing durable removal intent: %+v, %v", journal, err)
+	}
+	if original != "A" || replacement != "N" || r.active != replacement {
+		return errors.New("unexpected identity")
+	}
+	if r.names[archive] == original {
+		delete(r.names, archive)
+		r.removed = append(r.removed, original)
+	}
+	if r.offline {
+		return errors.New("removal committed, cannot reach engine to confirm")
+	}
+	return nil
+}
+
+func TestIrreversibleContainerRemovalResumesAfterLostReply(t *testing.T) {
+	s := testServer(t)
+	p, err := guestprofile.Create(s.profile, guestprofile.Options{Hostname: "ORIGINAL"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := "aabbccdd"
+	env := &lostDeletionReply{lostRebuildReceipt: &lostRebuildReceipt{memoryArchiveRuntime: memoryArchiveRuntime{
+		active: "A", names: map[string]string{}, mode: "create-commit",
+	}}, t: t, s: s, offline: true}
+	s.deviceReset.startEnv = func(bool) error { return nil }
+	m := deviceResetArchive{ID: id, State: "staging", RuntimeKind: "container"}
+	err = s.executeContainerRebuild(t.Context(), env, p, deviceResetSummary{}, m, true)
+	if err == nil || env.active != "N" || !slices.Equal(env.removed, []string{"A"}) {
+		t.Fatal("unexpected unconfirmed removal", err, env.active, env.removed)
+	}
+	reopened := &Server{profile: s.profile}
+	rows := reopened.listDeviceResetArchives()
+	if len(rows) != 1 || rows[0].State != "deleting" || rows[0].DiagnosticError == "" {
+		t.Fatal("interrupted removal is invisible or not resumable", rows)
+	}
+	m, err = reopened.hostArchive(id)
+	if err != nil || m.cleanFor("generation") {
+		t.Fatal("unconfirmed archive treated as clean", m, err)
+	}
+	env.offline = false
+	dir := filepath.Join(reopened.deviceResetArchivesRoot(), id)
+	profilePath := filepath.Join(dir, guestprofile.Filename)
+	original, err := os.ReadFile(profilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(profilePath, []byte("new profile data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = completeContainerArchiveDeletion(t.Context(), env, dir, m); err == nil {
+		t.Fatal("a deletion retry accepted replacement payload")
+	}
+	if got, err := os.ReadFile(profilePath); err != nil || string(got) != "new profile data" {
+		t.Fatal("replacement payload was not preserved", err)
+	}
+	if err = os.WriteFile(profilePath, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = completeContainerArchiveDeletion(t.Context(), env, dir, m); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(env.removed, []string{"A"}) || env.active != "N" || len(reopened.listDeviceResetArchives()) != 0 {
+		t.Fatal("recovery repeated the removal or stranded its intent")
+	}
+}
+
 func TestContainerRebuildVerifiesLostRenameReceipt(t *testing.T) {
 	const id = "ab123456"
 	for _, mode := range []string{"compensate", "state-failure", "archive-failure", "false-success", "profile-sync", "occupied", "create-storage", "create-occupied", "create-running"} {
@@ -283,6 +361,7 @@ func TestContainerArchiveProfileOnlyRoundTrip(t *testing.T) {
 	for _, action := range []string{"restore", "delete", "profile-sync"} {
 		t.Run(action, func(t *testing.T) {
 			s := testServer(t)
+			s.deviceReset.startEnv = func(bool) error { return nil }
 			e := &memoryArchiveRuntime{names: map[string]string{src: "B"}}
 			root := s.deviceResetArchivesRoot()
 			archivedDir := filepath.Join(root, src)
@@ -294,13 +373,13 @@ func TestContainerArchiveProfileOnlyRoundTrip(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			m := deviceResetArchive{ID: src, State: "ready", RuntimeKind: "container", ContainerArchiveID: src, HasGuestProfile: true}
+			m := deviceResetArchive{ID: src, State: "ready", RuntimeKind: "container", ContainerArchiveID: src, ContainerEngineID: "B", HasGuestProfile: true}
 			if err := saveArchiveManifest(archivedDir, m); err != nil {
 				t.Fatal(err)
 			}
 			stamp := deviceResetArchive{KeyGeneration: gen, LegacyScopes: []string{"default"}}
 			swap := func(m deviceResetArchive, id string) error {
-				return s.withArchiveHistory(func() error { return s.swapContainerArchive(t.Context(), e, m, stamp, id) })
+				return s.withArchiveHistory(func() error { return s.swapContainerArchive(t.Context(), e, m, stamp, id, e.active) })
 			}
 			if action == "profile-sync" {
 				syncDir := durable.SyncDir
@@ -358,6 +437,133 @@ func TestContainerArchiveProfileOnlyRoundTrip(t *testing.T) {
 	}
 }
 
+func (r *memoryArchiveRuntime) StopIfCurrent(_ context.Context, expected string) error {
+	if r.active != expected || expected == "" {
+		return errors.New("unexpected stop target")
+	}
+	return nil
+}
+
+func (r *memoryArchiveRuntime) WithArchiveSwap(_ context.Context, source, swap, targetID, outgoingID string, commit func(recheck func() error) error) error {
+	recheck := func() error {
+		if r.active != targetID || r.names[source] != "" || r.names[swap] != outgoingID {
+			return errors.New("archive or active identity changed")
+		}
+		return nil
+	}
+	if err := recheck(); err != nil || commit == nil {
+		return err
+	}
+	return commit(recheck)
+}
+
+func TestContainerRestoreRechecksIdentitiesAtStartupAndCommit(t *testing.T) {
+	const src, swap = "12345678", "87654321"
+	for _, step := range []string{"legacy", "before-start", "after-start", "changed-outgoing", "reused-source", "during-publication", "during-compensation", "start-failed", "matched"} {
+		t.Run(step, func(t *testing.T) {
+			s := testServer(t)
+			engine := &memoryArchiveRuntime{active: "A", names: map[string]string{src: "B"}}
+			root := s.deviceResetArchivesRoot()
+			dir := filepath.Join(root, src)
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			m := deviceResetArchive{ID: src, RuntimeKind: "container", ContainerArchiveID: src, ContainerEngineID: "B", HasGuestProfile: true, State: "ready"}
+			if step == "legacy" {
+				m.ContainerEngineID = ""
+			}
+			if err := saveArchiveManifest(dir, m); err != nil {
+				t.Fatal(err)
+			}
+			oldProfile := filepath.Join(dir, guestprofile.Filename)
+			if err := os.WriteFile(oldProfile, []byte("profile B"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			activeProfile := filepath.Join(s.profile, guestprofile.Filename)
+			if err := os.WriteFile(activeProfile, []byte("profile A"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if step == "before-start" {
+				rename := renameForDeviceReset
+				renameForDeviceReset = func(from, to string) error {
+					err := rename(from, to)
+					if err == nil && from == oldProfile {
+						engine.active = "C"
+						engine.names["retained-B"] = "B"
+					}
+					return err
+				}
+				t.Cleanup(func() { renameForDeviceReset = rename })
+			}
+			starts := 0
+			if step == "during-publication" || step == "during-compensation" {
+				syncDir := durable.SyncDir
+				durable.SyncDir = func(path string) error {
+					if step == "during-compensation" && starts != 0 && path == s.profile && engine.active == "A" {
+						engine.active = "C"
+						engine.names["retained-A"] = "A"
+					}
+					if step == "during-publication" && path == filepath.Join(root, swap) && engine.active == "B" {
+						engine.active = "C"
+						engine.names["retained-B"] = "B"
+					}
+					return syncDir(path)
+				}
+				t.Cleanup(func() { durable.SyncDir = syncDir })
+			}
+			s.deviceReset.startEnv = func(bool) error {
+				starts++
+				switch step {
+				case "start-failed", "during-compensation":
+					return errors.New("start failed")
+				case "after-start":
+					engine.active = "C"
+					engine.names["retained-B"] = "B"
+				case "changed-outgoing":
+					engine.names[swap] = "C"
+					engine.names["retained-A"] = "A"
+				case "reused-source":
+					engine.names[src] = "C"
+				}
+				return nil
+			}
+			err := s.withArchiveHistory(func() error { return s.swapContainerArchive(t.Context(), engine, m, deviceResetArchive{}, swap, "A") })
+			if (err == nil) != (step == "matched") {
+				t.Fatal(step, err)
+			}
+			wantStarts := 1
+			if step == "before-start" || step == "legacy" {
+				wantStarts = 0
+			}
+			if starts != wantStarts {
+				t.Fatal("wrong start count", starts)
+			}
+			if step == "matched" {
+				if _, e := os.Stat(dir); !os.IsNotExist(e) {
+					t.Fatal("source survived successful commit", e)
+				}
+				ready, e := s.hostArchive(swap)
+				if e != nil || ready.State != "ready" || ready.ContainerEngineID != "A" {
+					t.Fatal(ready, e)
+				}
+				return
+			}
+			if _, e := os.Stat(filepath.Join(dir, "manifest.json")); e != nil {
+				t.Fatal("source evidence lost", e)
+			}
+			if step == "legacy" || step == "start-failed" {
+				if engine.active != "A" || engine.names[src] != "B" {
+					t.Fatal("legacy names changed", engine)
+				}
+				return
+			}
+			if staged, e := s.hostArchive(swap); e != nil || staged.State != "staging" {
+				t.Fatal("missing held intent", staged, e)
+			}
+		})
+	}
+}
+
 func (r *memoryArchiveRuntime) State(context.Context) (containerenv.State, error) {
 	if r.mode == "offline" {
 		return containerenv.State{}, errors.New("engine unavailable")
@@ -401,7 +607,7 @@ func TestDeviceResetContainerSwapPreservesBothIdentities(t *testing.T) {
 			if err := os.MkdirAll(src, 0700); err != nil {
 				t.Fatal(err)
 			}
-			m := deviceResetArchive{ID: target, RuntimeKind: "container", ContainerArchiveID: target, State: "ready", HasGuestProfile: true}
+			m := deviceResetArchive{ID: target, RuntimeKind: "container", ContainerArchiveID: target, ContainerEngineID: "B", State: "ready", HasGuestProfile: true}
 			if mode == "changed-engine-id" {
 				m.ContainerEngineID = "original-B"
 			}
@@ -426,7 +632,7 @@ func TestDeviceResetContainerSwapPreservesBothIdentities(t *testing.T) {
 				}
 				t.Cleanup(func() { renameForDeviceReset = previous })
 			}
-			err := s.withArchiveHistory(func() error { return s.swapContainerArchive(t.Context(), r, m, deviceResetArchive{}, swap) })
+			err := s.withArchiveHistory(func() error { return s.swapContainerArchive(t.Context(), r, m, deviceResetArchive{}, swap, r.active) })
 			if err == nil {
 				t.Fatal("expected injected failure")
 			}

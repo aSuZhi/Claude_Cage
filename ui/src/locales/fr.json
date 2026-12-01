@@ -3547,5 +3547,7 @@
   "向上拆分": "Scinder vers le haut",
   "向下拆分": "Scinder vers le bas",
   "调整终端窗格宽度": "Ajuster la largeur des terminaux",
-  "调整终端窗格高度": "Ajuster la hauteur des terminaux"
+  "调整终端窗格高度": "Ajuster la hauteur des terminaux",
+  "输入原始归档记录中的完整容器 ID": "Saisissez l’identifiant complet du conteneur figurant dans le registre d’archive d’origine",
+  "核验并绑定": "Vérifier et associer"
 }

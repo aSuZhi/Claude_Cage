@@ -55,7 +55,7 @@ func TestBoundContainerStartupAndArchiveCommit(t *testing.T) {
 		{"missing-archive", newID, "", false, true, false},
 		{"running-archive", newID, oldID, true, true, false},
 		{"explicit-other", "", "other", false, false, false},
-		{"explicit-missing", "", "", false, false, true},
+		{"explicit-missing", "", "", false, false, false},
 		{"explicit-matched", "", oldID, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -107,6 +107,176 @@ func TestBoundContainerStartupAndArchiveCommit(t *testing.T) {
 	}
 	if err := r.checkRebuildStart(t.Context()); err == nil {
 		t.Fatal("startup accepted a lost archive")
+	}
+}
+
+func TestArchiveDeleteRequiresIdentityAndProvenAbsence(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldID, newID := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	for _, mode := range []string{"normal", "legacy", "replaced", "renamed", "absent", "lookup-error", "lost-removal-reply", "false-success", "removal-refused", "wrong-active"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Chdir(dir)
+			r := &Runtime{profile: dir, identity: "test", config: Config{Engine: "podman", Executable: bash}}
+			target := r.Name() + "-archive-12345678"
+			write := func(name, value string) {
+				t.Helper()
+				if err := os.WriteFile(name, []byte(value), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			set := func(name, id string) {
+				obj := engineContainer{ID: id, Name: name}
+				obj.Config.Labels = map[string]string{profileLabel: r.identity}
+				raw, err := json.Marshal([]engineContainer{obj})
+				if err != nil {
+					t.Fatal(err)
+				}
+				write(name, string(raw))
+			}
+			write("container", `case "$1" in
+inspect) if test -s "$2"; then cat "$2"; else echo 'no such container' >&2; exit 1; fi;;
+ls) test "$2 $3 $4 $5 $6" = "--all --no-trunc --filter id=$OLD --format" || { echo "unexpected inventory arguments: $*" >&2; exit 2; }
+    test ! -f offline || exit 1
+    test ! -s original || cat original;;
+*) exit 2;;
+esac`)
+			write("rm", `test "$1" = "--" && test "$2" = "$OLD" || exit 2
+echo "$2" >> removed
+test ! -f refuse || exit 1
+test ! -f false-success || exit 0
+: > original
+: > "$TARGET"
+test ! -f lost`)
+			t.Setenv("OLD", oldID)
+			t.Setenv("TARGET", target)
+			expected, active := oldID, ""
+			switch mode {
+			case "normal", "lost-removal-reply", "removal-refused", "false-success":
+				set(target, oldID)
+				write("original", oldID)
+				active = newID
+				set(r.Name(), newID)
+				if mode == "lost-removal-reply" {
+					write("lost", "1")
+				}
+				if mode == "removal-refused" {
+					write("refuse", "1")
+				}
+				if mode == "false-success" {
+					write("false-success", "1")
+				}
+			case "legacy":
+				expected = ""
+				set(target, oldID)
+			case "replaced":
+				set(target, newID)
+			case "renamed":
+				write("original", oldID)
+			case "lookup-error":
+				write("offline", "1")
+			case "wrong-active":
+				active = newID
+				set(r.Name(), oldID)
+			}
+			err := r.deleteCheckedArchive(t.Context(), target, expected, active)
+			wantSuccess := mode == "normal" || mode == "absent" || mode == "lost-removal-reply"
+			if (err == nil) != wantSuccess {
+				t.Fatalf("unexpected removal result: %v", err)
+			}
+			removed, _ := os.ReadFile("removed")
+			wantRM := mode == "normal" || mode == "removal-refused" || mode == "lost-removal-reply" || mode == "false-success"
+			if wantRM && strings.TrimSpace(string(removed)) != oldID || !wantRM && len(removed) != 0 {
+				t.Fatalf("unexpected rm arguments: %q", removed)
+			}
+		})
+	}
+}
+
+func TestArchiveSwapChecksBothSlotsAndConsumedName(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := fixtureConfig()
+	c.Engine, c.Socket, c.Executable = "podman", "", bash
+	r, err := Configure(dir, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const src, swap = "12345678", "87654321"
+	sourceName, err := r.archiveContainerName(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	swapName, err := r.archiveContainerName(swap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := "test \"$1\" = inspect || exit 2\nif test -f \"$2\"; then cat \"$2\"; else echo 'no such container' >&2; exit 1; fi\n"
+	if err = os.WriteFile("container", []byte(script), 0600); err != nil {
+		t.Fatal(err)
+	}
+	set := func(name, id string) {
+		t.Helper()
+		if id == "" {
+			if err := os.Remove(name); err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			return
+		}
+		cell := engineContainer{Name: name, ID: id}
+		cell.Config.Labels = map[string]string{profileLabel: r.identity}
+		raw, err := json.Marshal(cell)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(name, append(append([]byte("["), raw...), ']'), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		title, active, source, outgoing, wantActive, wantOutgoing string
+		ok                                                        bool
+	}{
+		{"matched", "B", "", "A", "B", "A", true}, {"active-mismatch", "C", "", "A", "B", "A", false},
+		{"outgoing-mismatch", "B", "", "C", "B", "A", false}, {"source-reused", "B", "C", "A", "B", "A", false},
+		{"no-original", "B", "", "", "B", "", true}, {"target-profile-only", "", "", "A", "", "A", true},
+		{"profile-only-occupied", "C", "", "A", "", "A", false},
+	} {
+		t.Run(tc.title, func(t *testing.T) {
+			set(r.Name(), tc.active)
+			set(sourceName, tc.source)
+			set(swapName, tc.outgoing)
+			if err := r.checkArchiveSwap(t.Context(), src, swap, tc.wantActive, tc.wantOutgoing); (err == nil) != tc.ok {
+				t.Fatal(err)
+			}
+		})
+	}
+	set(sourceName, "")
+	set(swapName, "")
+	t.Setenv(RebuildTargetEnv, `{"active_id":"B","archive_id":"87654321","old_id":"","swap_source":"12345678"}`)
+	bound, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := host.EnsurePrivateDir(r.InstanceDir()); err != nil {
+		t.Fatal(err)
+	}
+	if err := host.ReplacePrivate(filepath.Join(r.InstanceDir(), "storage.json"), []byte(`{"container_id":"B","engine":"podman"}`), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := bound.checkRebuildStart(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	set(sourceName, "C")
+	if err := bound.checkRebuildStart(t.Context()); err == nil {
+		t.Fatal("started after source name was reused")
 	}
 }
 

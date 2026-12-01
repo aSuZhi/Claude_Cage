@@ -3547,5 +3547,7 @@
   "向上拆分": "U kala qaybi kor",
   "向下拆分": "U kala qaybi hoos",
   "调整终端窗格宽度": "Beddel ballaca qaybaha terminalka",
-  "调整终端窗格高度": "Beddel dhererka qaybaha terminalka"
+  "调整终端窗格高度": "Beddel dhererka qaybaha terminalka",
+  "输入原始归档记录中的完整容器 ID": "Geli aqoonsiga konteenarka oo buuxa ee ku qoran diiwaanka kaydka asalka ah",
+  "核验并绑定": "Xaqiiji oo xiriiri"
 }

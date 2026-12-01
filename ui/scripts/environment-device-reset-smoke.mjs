@@ -71,11 +71,20 @@ for (const runtimeKind of ["vz", "qemu", "container"]) {
       bytes: 2.35 * 1024 * 1024 * 1024,
     },
     {
+      id: "dddddddddddddddd",
+      state: "deleting",
+      diagnostic_error: "删除尚待确认",
+    },
+    {
       id: "eeeeeeeeeeeeeeee",
       state: "incomplete",
       diagnostic_error: "归档载荷缺失",
     },
   ];
+  if (runtimeKind === "container") archives.push({
+    id: "ffffffffffffffff", state: "incomplete", runtime_kind: "container",
+    container_archive_id: "ffffffffffffffff", diagnostic_error: "旧归档需要核验",
+  });
   let batches = [
     {
       id: "b".repeat(32),
@@ -186,6 +195,12 @@ for (const runtimeKind of ["vz", "qemu", "container"]) {
         if (method === "POST" && suffix === "execute") {
           return route.fulfill({ json: { id: "job-reset-1", running: false } });
         }
+        if (method === "POST" && suffix === "bind-archive") {
+          assert.equal(input.id, "ffffffffffffffff");
+          assert.equal(input.engine_id, "b".repeat(64));
+          Object.assign(archives.find(a => a.id === input.id), { state: "ready", container_engine_id: input.engine_id });
+          return route.fulfill({ json: { status: "ok" } });
+        }
         if (method === "POST" && suffix === "restore") {
           if (input.kind === "batch") {
             batches = [];
@@ -290,6 +305,21 @@ for (const runtimeKind of ["vz", "qemu", "container"]) {
     await incomplete.waitFor();
     assert.equal(await incomplete.getByRole("button", { name: "回滚到此旧机" }).isDisabled(), true);
     assert.equal(await incomplete.getByRole("button", { name: "删除归档" }).isDisabled(), true);
+    if (runtimeKind === "container") {
+      const legacy = panel.locator(".setting-summary-row").filter({ hasText: "ffffffffffffffff" });
+      assert.equal(await legacy.getByRole("button", {name: "删除归档"}).isDisabled(), true);
+      await legacy.getByLabel("输入原始归档记录中的完整容器 ID").fill("b".repeat(64));
+      await legacy.getByRole("button", {name: "核验并绑定"}).click();
+      await legacy.getByRole("button", {name: "核验并绑定"}).waitFor({state:"detached"});
+      assert.equal(await legacy.getByRole("button", {name:"回滚到此旧机"}).isEnabled(), true);
+    }
+    const deleting = panel.locator(".setting-summary-row").filter({ hasText: "删除尚待确认" });
+    await deleting.waitFor();
+    assert.equal(await deleting.getByRole("button", { name: "回滚到此旧机" }).isDisabled(), true);
+    await deleting.getByRole("button", { name: "重试删除", exact: true }).click();
+    dialog = page.getByRole("dialog", { name: "永久删除这份旧环境归档？" });
+    await dialog.getByRole("button", { name: "确认永久删除", exact: true }).click();
+    await deleting.waitFor({ state: "detached" });
     await panel.locator(".setting-summary-row").filter({ hasText: "LAT5450-K9M2Q4" }).getByRole("button", { name: "删除归档" }).click();
     dialog = page.getByRole("dialog", { name: "永久删除这份旧环境归档？", exact: true });
     await dialog.getByRole("button", { name: "确认永久删除", exact: true }).click();

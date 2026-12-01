@@ -258,6 +258,12 @@ func (s *Server) archiveKeyringState(ctx context.Context, probe bool) (deviceRes
 }
 
 func (m deviceResetArchive) cleanFor(generation string) bool {
+	if m.ContainerArchiveID != "" && m.ContainerEngineID == "" {
+		return false
+	}
+	if m.RuntimeKind == "container" && m.ContainerArchiveID != "" && m.ContainerEngineID == "" {
+		return false
+	}
 	return m.InventoryVersion == 2 && generation != "" && m.State == "ready" && m.CleanKeyrings && m.KeyGeneration == generation
 }
 
@@ -434,7 +440,10 @@ func decodeArchiveReceipt(raw []byte, dest any) bool {
 }
 
 func validateArchiveManifest(m deviceResetArchive, id string) error {
-	if m.DiagnosticError != "" || m.ID != id || (m.State != "ready" && m.State != "staging") ||
+	if m.DiagnosticError != "" || m.ID != id || (m.State != "ready" && m.State != "staging" && m.State != "deleting") ||
+		m.State == "deleting" && (m.RuntimeKind != "container" || m.ContainerArchiveID == "" || m.ContainerEngineID == "" || m.HasBaseTemplate || m.HasBaseVersion || m.HasBaseBuiltBy || m.HasInstance) ||
+		((m.State == "deleting" && m.HasGuestProfile) != (m.DeleteProfileHash != "")) || m.DeleteProfileHash != "" && !validClaudeSubject(m.DeleteProfileHash) ||
+		m.DeleteReplacementID != "" && (m.State != "deleting" || m.DeleteReplacementID == m.ContainerEngineID || strings.ContainsAny(m.DeleteReplacementID, "/\\:\x00") || strings.IndexFunc(m.DeleteReplacementID, unicode.IsSpace) != -1) ||
 		m.InventoryVersion < 0 || m.InventoryVersion > 2 || m.KeyGeneration != "" && !validClaudeSubject(m.KeyGeneration) ||
 		m.CleanKeyrings && (!validClaudeSubject(m.KeyGeneration) || len(m.LegacyScopes) != 0) ||
 		m.InstanceName != "" && (!filepath.IsLocal(m.InstanceName) || filepath.Base(m.InstanceName) != m.InstanceName || m.InstanceName == "." || strings.ContainsAny(m.InstanceName, "/\\:")) ||

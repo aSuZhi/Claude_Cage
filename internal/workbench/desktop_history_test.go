@@ -281,16 +281,24 @@ func TestWholeArchiveRestoresRetiredCollectionAndCertifiesSwap(t *testing.T) {
 	var writes int
 	scopes := slices.Clone(a.record.DesktopMigration.Pending)
 	for index, scope := range scopes {
-		active:=filepath.Join(instance,"absent")
-		if index==0 {
-			active=filepath.Join(instance,"foreground.keyring")
-			if err:=os.WriteFile(active,oldCollection(t,old),0600);err!=nil{t.Fatal(err)}
+		active := filepath.Join(instance, "absent")
+		if index == 0 {
+			active = filepath.Join(instance, "foreground.keyring")
+			if err := os.WriteFile(active, oldCollection(t, old), 0600); err != nil {
+				t.Fatal(err)
+			}
 		}
-		key,err:=a.desktopKey(t.Context(),scope,fixtureCollection(active,&writes),emptyKeyringHistory)
-		if err!=nil {t.Fatal(err)}
-		if index==0 {assertRecoveredItem(t,active,key,old)}
+		key, err := a.desktopKey(t.Context(), scope, fixtureCollection(active, &writes), emptyKeyringHistory)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if index == 0 {
+			assertRecoveredItem(t, active, key, old)
+		}
 	}
-	if writes!=1 {t.Fatal("active v1 collection was not migrated")}
+	if writes != 1 {
+		t.Fatal("active v1 collection was not migrated")
+	}
 	generation := a.batchGenerationLocked()
 	if m := a.record.DesktopMigration; m == nil || len(m.Pending) != 0 || m.ActiveCleanGeneration != generation {
 		t.Fatal("whole archive did not hold retired envelope")
@@ -420,7 +428,7 @@ func TestHostArchiveInventoryFailsClosed(t *testing.T) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	m := deviceResetArchive{ID: id, RuntimeKind: "container", ContainerArchiveID: id, State: "ready", InventoryVersion: 2, CleanKeyrings: true, KeyGeneration: generation}
+	m := deviceResetArchive{ID: id, RuntimeKind: "container", ContainerArchiveID: id, ContainerEngineID: strings.Repeat("e", 64), State: "ready", InventoryVersion: 2, CleanKeyrings: true, KeyGeneration: generation}
 	check := func(want bool) {
 		t.Helper()
 		clean, err := hostArchivesClean(profile, generation)
@@ -428,6 +436,12 @@ func TestHostArchiveInventoryFailsClosed(t *testing.T) {
 			t.Fatal("inventory", clean, err)
 		}
 	}
+	legacy := m
+	legacy.ContainerEngineID = ""
+	if err := saveArchiveManifest(dir, legacy); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
 	for _, change := range []func(*deviceResetArchive){func(m *deviceResetArchive) { m.State = "staging" }, func(m *deviceResetArchive) { m.InventoryVersion = 0 }, func(m *deviceResetArchive) { m.InventoryVersion = 1 }, func(m *deviceResetArchive) { m.InventoryVersion = 3 }, func(m *deviceResetArchive) { m.CleanKeyrings = false }, func(m *deviceResetArchive) { m.KeyGeneration = strings.Repeat("b", 64) }, func(m *deviceResetArchive) { m.ID = "bad" }, func(m *deviceResetArchive) { m.LegacyScopes = []string{"app:bad"} }} {
 		c := m
 		change(&c)

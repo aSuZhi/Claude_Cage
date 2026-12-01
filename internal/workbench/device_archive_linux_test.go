@@ -29,7 +29,8 @@ names = here / "names.json"
 state = json.loads(names.read_text())
 args = sys.argv[1:]
 if args[:2] == ["container","ls"]:
-    print(" ".join(state.values()))
+    wanted = next((a[3:] for a in args if a.startswith("id=")), None)
+    print(" ".join(v for v in state.values() if wanted is None or v == wanted))
 elif args[:2] == ["container","inspect"]:
     entries = []
     for target in args[2:]:
@@ -71,6 +72,7 @@ else:
 		t.Fatal(err)
 	}
 	id := strings.Repeat("d", 16)
+	activeEngineID, retiredEngineID := strings.Repeat("a", 64), strings.Repeat("b", 64)
 	dir := filepath.Join(s.deviceResetArchivesRoot(), id)
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -78,7 +80,7 @@ else:
 	if err = saveArchiveManifest(dir, deviceResetArchive{ID: id, State: "ready", RuntimeKind: "container", ContainerArchiveID: id}); err != nil {
 		t.Fatal(err)
 	}
-	raw, _ := json.Marshal(map[string]string{r.Name(): "active-fixture", r.Name() + "-archive-" + id: "retired-fixture"})
+	raw, _ := json.Marshal(map[string]string{r.Name(): activeEngineID, r.Name() + "-archive-" + id: retiredEngineID})
 	if err = os.WriteFile(filepath.Join(fixture, "names.json"), raw, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -89,6 +91,29 @@ else:
 	s.deviceReset.startEnv = func(bool) error { return nil }
 	if err = a.unlock(legacyTestPassword); err != nil {
 		t.Fatal(err)
+	}
+	const bindingEndpoint = "/api/environment/device-reset/bind-archive"
+	binding := func(engineID string) []byte {
+		b, err := json.Marshal(map[string]string{"id": id, "engine_id": engineID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	if w := request(s, "POST", bindingEndpoint, s.origin, string(binding(retiredEngineID)), true); w.Code != 403 {
+		t.Fatal("ordinary session could attest a legacy identity", w.Code)
+	}
+	if w := desktopRequestForTest(s, "POST", bindingEndpoint, binding(strings.Repeat("c", 64))); w.Code == 200 {
+		t.Fatal("a different full ID was accepted")
+	}
+	legacy, err := s.hostArchive(id)
+	if err != nil || legacy.ContainerEngineID != "" {
+		t.Fatal("rejected binding changed archive", err, legacy)
+	}
+	for i := 0; i < 2; i++ {
+		if w := desktopRequestForTest(s, "POST", bindingEndpoint, binding(retiredEngineID)); w.Code != 200 {
+			t.Fatalf("binding failed: %d %s", w.Code, w.Body.String())
+		}
 	}
 	var writes int
 	if _, err = a.desktopKey(t.Context(), "default", fixtureCollection(filepath.Join(fixture, "absent"), &writes), emptyKeyringHistory); err != nil {
@@ -107,12 +132,12 @@ else:
 		t.Fatal(err)
 	}
 	left := s.listDeviceResetArchives()
-	if len(left) != 1 || !left[0].cleanFor(gen) || left[0].ContainerEngineID != "active-fixture" {
+	if len(left) != 1 || !left[0].cleanFor(gen) || left[0].ContainerEngineID != activeEngineID {
 		t.Fatal("container swap lost its proof", left)
 	}
 	b, err = os.ReadFile(filepath.Join(fixture, "names.json"))
 	var names map[string]string
-	if err != nil || json.Unmarshal(b, &names) != nil || names[r.Name()] != "retired-fixture" || names[r.Name()+"-archive-"+left[0].ID] != "active-fixture" {
+	if err != nil || json.Unmarshal(b, &names) != nil || names[r.Name()] != retiredEngineID || names[r.Name()+"-archive-"+left[0].ID] != activeEngineID {
 		t.Fatal("identity-less active container was discarded")
 	}
 	archiveName := r.Name() + "-archive-" + left[0].ID
@@ -134,7 +159,7 @@ else:
 	if engineID, err := r.ArchiveContainerID(t.Context(), left[0].ID); err != nil || engineID != "unrelated-fixture" {
 		t.Fatal("deleted replacement container", engineID, err)
 	}
-	if m, err := s.hostArchive(left[0].ID); err != nil || m.ContainerEngineID != "active-fixture" {
+	if m, err := s.hostArchive(left[0].ID); err != nil || m.ContainerEngineID != activeEngineID {
 		t.Fatal("deleted host evidence after engine conflict", m, err)
 	}
 	delete(names, archiveName)
@@ -146,13 +171,13 @@ else:
 
 	// Detach the active container while leaving a real profile. Going to a
 	// container and back must return to that empty slot without starting it.
-	if _, err = r.ArchiveCurrentIf(t.Context(), id, "retired-fixture"); err != nil {
+	if _, err = r.ArchiveCurrentIf(t.Context(), id, retiredEngineID); err != nil {
 		t.Fatal(err)
 	}
 	if err = os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err = saveArchiveManifest(dir, deviceResetArchive{ID: id, State: "ready", RuntimeKind: "container", ContainerArchiveID: id}); err != nil {
+	if err = saveArchiveManifest(dir, deviceResetArchive{ID: id, State: "ready", RuntimeKind: "container", ContainerArchiveID: id, ContainerEngineID: retiredEngineID}); err != nil {
 		t.Fatal(err)
 	}
 	profile, err := guestprofile.New(guestprofile.Options{Hostname: "PROFILE-ONLY"})

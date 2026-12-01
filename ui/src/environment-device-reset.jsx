@@ -118,6 +118,23 @@ export function EnvironmentDeviceReset({ status, onConfirm, onOpenProxy }) {
     return Object.values(customProfile).some((v) => v !== "" && v !== 0 && v !== undefined && v !== null);
   }
 
+  async function bindArchive(event, id) {
+    event.preventDefault();
+    const engineID = new FormData(event.currentTarget).get("engine_id");
+    if (!/^[0-9a-f]{64}$/.test(engineID) || busy) return;
+    setWorking(true);
+    setError("");
+    setNotice("");
+    try {
+      await api("/environment/device-reset/bind-archive", { id, engine_id: engineID });
+      await load();
+    } catch (failure) {
+      setError(failure.message);
+    } finally {
+      setWorking(false);
+    }
+  }
+
   async function executeReset() {
     setError("");
     setNotice("");
@@ -554,6 +571,14 @@ export function EnvironmentDeviceReset({ status, onConfirm, onOpenProxy }) {
                       <span className="field-help"><br />{tr("归档待核查。请保留目录并检查以下诊断。")} {archive.diagnostic_error}</span>
                     )}
                   </span>
+                  {archive.state === "incomplete" && archive.runtime_kind === "container" && archive.container_archive_id && !archive.container_engine_id && (
+                    <form onSubmit={(event) => bindArchive(event, archive.id)}>
+                      <label>{tr("输入原始归档记录中的完整容器 ID")}
+                        <input name="engine_id" required pattern="[0-9a-f]{64}" maxLength={64} autoComplete="off" disabled={busy || storageRecovery} />
+                      </label>
+                      <button type="submit" disabled={busy || storageRecovery}>{tr("核验并绑定")}</button>
+                    </form>
+                  )}
                   <span className="device-reset-archive-actions">
                     <button
                       disabled={busy || storageRecovery || archive.state !== "ready"}
@@ -561,8 +586,8 @@ export function EnvironmentDeviceReset({ status, onConfirm, onOpenProxy }) {
                     >
                       {tr("回滚到此旧机")}
                     </button>
-                    <button disabled={busy || storageRecovery || archive.state !== "ready"} onClick={() => deleteRecord("archive", archive.id)}>
-                      {tr("删除归档")}
+                    <button disabled={busy || storageRecovery || !["ready", "deleting"].includes(archive.state)} onClick={() => deleteRecord("archive", archive.id)}>
+                      {archive.state === "deleting" ? tr("重试删除") : tr("删除归档")}
                     </button>
                   </span>
                 </div>

@@ -38,6 +38,9 @@ type StorageLocation struct {
 var ErrStorageMissing = errors.New("环境存储目录已不存在")
 
 type storageRecord struct {
+	// Continuations pins an already authorized deletion to its original key when
+	// recovery moves this particular active index into a detached journal.
+	Continuations     map[string]string                `json:"continuations,omitempty"`
 	Directory         string                           `json:"directory"`
 	ID                string                           `json:"id"`
 	Backups           []string                         `json:"backups,omitempty"`
@@ -86,6 +89,10 @@ func writeStorageJSON(path string, value any) error {
 	if err != nil {
 		return err
 	}
+	return writeStorageBytes(path, data)
+}
+
+func writeStorageBytes(path string, data []byte) error {
 	if filepath.Base(path) == settledStorageFile && len(data) > 4<<20 {
 		return errors.New("存储备份结算记录超出可读取的大小上限")
 	}
@@ -577,6 +584,18 @@ func MoveStorageUnderHistoryLock(ctx context.Context, profile, directory string,
 	if err != nil {
 		return loc, err
 	}
+	root, err := os.OpenRoot(profile)
+	if err != nil {
+		return loc, err
+	}
+	ledger, err := readStorageSettlements(root)
+	root.Close()
+	if err != nil {
+		return loc, err
+	}
+	if err := pruneSettledBackups(profile, &previous, ledger); err != nil {
+		return loc, err
+	}
 	var token [16]byte
 	if _, err = rand.Read(token[:]); err != nil {
 		return loc, err
@@ -894,8 +913,7 @@ func ResetBrokenStorageForRebuild(profile string) error {
 		return err
 	}
 
-	// Detaching a live registration would change its key. Finish its
-	// authorized deletion first so a markerless remainder stays resumable.
+	// Reconcile the active index under the same lease used to detach it.
 	dir, err := os.OpenRoot(profile)
 	if err != nil {
 		return err
@@ -905,9 +923,30 @@ func ResetBrokenStorageForRebuild(profile string) error {
 	if err != nil {
 		return err
 	}
-	for _, receipt := range ledger.Receipts {
-		if receipt.Active && receipt.Action == "deleting" {
-			return fmt.Errorf("请先完成冷备份的删除，再重建存储：%s", receipt.Directory)
+	// A readable index must consume its completed receipts before archiving
+	// it. An unreadable index is itself recovery material; preserve it as-is.
+	if current, readErr := readStorageRecord(profile); readErr == nil {
+		if err := pruneSettledBackups(profile, &current, ledger); err != nil {
+			return err
+		}
+		// Persist this binding before either journal is moved. A crash may
+		// leave it in the active index, where the canonical key is identical.
+		changed := false
+		for _, path := range current.Backups {
+			key := backupKey("", current.backupOrigin(path), "backup", path, current.BackupIdentities[path])
+			r := ledger.Receipts[key]
+			if r.Active && r.Action == "deleting" && sameStoragePath(r.Directory, path) && current.Continuations[path] != key {
+				if current.Continuations == nil {
+					current.Continuations = make(map[string]string)
+				}
+				current.Continuations[path] = key
+				changed = true
+			}
+		}
+		if changed {
+			if err := writeStorageJSON(filepath.Join(profile, locationFile), current); err != nil {
+				return err
+			}
 		}
 	}
 	anchor := storageAnchor(profile)

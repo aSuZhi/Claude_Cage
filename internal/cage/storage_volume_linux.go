@@ -4,9 +4,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
+
+func storageChangeTime(st *syscall.Stat_t) int64 { return st.Ctim.Nano() }
 
 func backupMountID(f *os.File) (string, error) {
 	var st unix.Statx_t

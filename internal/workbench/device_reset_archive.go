@@ -211,6 +211,8 @@ type archiveContainerRuntime interface {
 	ArchiveContainerID(context.Context, string) (string, error)
 	ArchiveCurrentIf(context.Context, string, string) (string, error)
 	RestoreIntoVacantName(context.Context, string, string) error
+	StopIfCurrent(context.Context, string) error
+	WithArchiveSwap(context.Context, string, string, string, string, func(recheck func() error) error) error
 }
 
 func checkVacantArchive(ctx context.Context, env archiveContainerRuntime, id string) error {
@@ -224,12 +226,51 @@ func checkVacantArchive(ctx context.Context, env archiveContainerRuntime, id str
 	return nil
 }
 
-func (s *Server) swapContainerArchive(ctx context.Context, env archiveContainerRuntime, m, stamp deviceResetArchive, swapID string) error {
+// Stop the exact outgoing instance. The same ID is checked again before the swap.
+func (s *Server) stopForArchiveRestore(ctx context.Context, m deviceResetArchive) (string, error) {
+	if m.RuntimeKind != "container" {
+		return "", s.hookStopEnv()
+	}
+	if err := requireBoundContainerArchive(m); err != nil {
+		return "", err
+	}
+	env, err := containerenv.Load(s.profile)
+	if err != nil {
+		return "", err
+	}
+	target, err := env.ArchiveContainerID(ctx, m.ID)
+	if err != nil || target != m.ContainerEngineID {
+		return "", errors.Join(errors.New("待恢复容器身份未确认，当前环境已保留"), err)
+	}
+	current, err := env.State(ctx)
+	if err != nil {
+		return "", err
+	}
+	if current.Exists && (current.ContainerID == "" || current.ContainerID == target) {
+		return "", errors.New("活动容器身份未确认")
+	}
+	if s.deviceReset.stopEnv != nil {
+		err = s.deviceReset.stopEnv()
+	} else if current.Exists {
+		err = env.StopIfCurrent(ctx, current.ContainerID)
+	}
+	if err != nil {
+		return "", err
+	}
+	s.disconnectEnvironmentClients()
+	s.desktopStatus.invalidate()
+	return current.ContainerID, nil
+}
+
+func (s *Server) swapContainerArchive(ctx context.Context, env archiveContainerRuntime, m, stamp deviceResetArchive, swapID, expectedActive string) error {
+	if err := requireBoundContainerArchive(m); err != nil {
+		return err
+	}
 	current, err := env.State(ctx)
 	if err != nil {
 		return err
 	}
-	if current.Running || current.Exists && current.ContainerID == "" {
+	if current.Running || current.Exists != (expectedActive != "") || current.ContainerID != expectedActive {
 		return errors.New("待暂存容器身份或停机状态未确认")
 	}
 	identity, err := env.CurrentIdentity(ctx)
@@ -238,7 +279,7 @@ func (s *Server) swapContainerArchive(ctx context.Context, env archiveContainerR
 	}
 	targetID, err := env.ArchiveContainerID(ctx, m.ID)
 	if err != nil || (targetID == "") != (m.ContainerArchiveID == "") || targetID != "" && targetID == current.ContainerID ||
-		m.ContainerEngineID != "" && m.ContainerEngineID != targetID {
+		m.ContainerEngineID != targetID {
 		return errors.Join(errors.New("待恢复容器身份未确认"), err)
 	}
 	if err = checkVacantArchive(ctx, env, swapID); err != nil {
@@ -280,6 +321,11 @@ func (s *Server) swapContainerArchive(ctx context.Context, env archiveContainerR
 			return errors.Join(cause, err)
 		}
 		if targetID != "" && cur.Exists && cur.ContainerID == targetID {
+			if cur.Running {
+				if err := env.StopIfCurrent(back, targetID); err != nil {
+					return errors.Join(cause, err)
+				}
+			}
 			if _, err = env.ArchiveCurrentIf(back, m.ContainerArchiveID, targetID); err != nil {
 				return errors.Join(cause, fmt.Errorf("待恢复容器未能安全归档，已保留两侧现场：%w", err))
 			}
@@ -297,23 +343,31 @@ func (s *Server) swapContainerArchive(ctx context.Context, env archiveContainerR
 				return errors.Join(cause, err)
 			}
 		}
-		if movedTargetProfile {
-			if err = movePath(activeProfile, targetProfile); err != nil {
-				return errors.Join(cause, err)
+		// Compensation has the reverse name bindings. Verify them under the
+		// same engine lock before publishing restored files and clearing intent.
+		restoreErr := env.WithArchiveSwap(back, swapID, m.ID, current.ContainerID, targetID, func(recheck func() error) error {
+			if movedTargetProfile {
+				if err := movePath(activeProfile, targetProfile); err != nil {
+					return err
+				}
+				if err := durable.SyncDir(srcDir); err != nil {
+					return err
+				}
 			}
-			if err = durable.SyncDir(srcDir); err != nil {
-				return errors.Join(cause, err)
+			if swap.HasGuestProfile {
+				if err := movePath(savedProfile, activeProfile); err != nil {
+					return err
+				}
 			}
-		}
-		if swap.HasGuestProfile {
-			if err = movePath(savedProfile, activeProfile); err != nil {
-				return errors.Join(cause, err)
+			if err := durable.SyncDir(s.profile); err != nil {
+				return err
 			}
-		}
-		if err = durable.SyncDir(s.profile); err != nil {
-			return errors.Join(cause, err)
-		}
-		return errors.Join(cause, removeArchiveIntent(swapDir))
+			if err := recheck(); err != nil {
+				return err
+			}
+			return removeArchiveIntent(swapDir)
+		})
+		return errors.Join(cause, restoreErr)
 	}
 	if current.Exists {
 		if _, err = env.ArchiveCurrentIf(ctx, swapID, current.ContainerID); err != nil {
@@ -338,25 +392,66 @@ func (s *Server) swapContainerArchive(ctx context.Context, env archiveContainerR
 			return undo(err)
 		}
 	}
-	if current.Exists || swap.HasGuestProfile {
-		if !current.Exists {
-			p, err := guestprofile.Load(swapDir)
-			if err != nil || p == nil {
-				return undo(errors.Join(errors.New("待归档的客机配置无效"), err))
-			}
-			if stamp.KeyGeneration != "" {
-				swap.InventoryVersion, swap.CleanKeyrings, swap.LegacyScopes = 2, true, nil
-			}
-			swap.Bytes = s.measureDirBytes(swapDir)
+	if !current.Exists && swap.HasGuestProfile {
+		p, err := guestprofile.Load(swapDir)
+		if err != nil || p == nil {
+			return undo(errors.Join(errors.New("待归档的客机配置无效"), err))
 		}
-		swap.State = "ready"
-		if err = saveArchiveManifest(swapDir, swap); err != nil {
-			return undo(err)
+		if stamp.KeyGeneration != "" {
+			swap.InventoryVersion, swap.CleanKeyrings, swap.LegacyScopes = 2, true, nil
 		}
-	} else {
-		if err = removeArchiveIntent(swapDir); err != nil {
+		swap.Bytes = s.measureDirBytes(swapDir)
+	}
+	var startErr error
+	if targetID != "" {
+		if err := env.WithArchiveSwap(ctx, m.ID, swapID, targetID, current.ContainerID, nil); err != nil {
 			return err
 		}
+		s.setMessage("正在启动恢复后的容器…")
+		if s.deviceReset.startEnv != nil {
+			startErr = s.deviceReset.startEnv(false)
+		} else {
+			startErr = s.startEnvironmentForContainer(false, false, &containerenv.RebuildTarget{
+				ActiveID: targetID, OldID: current.ContainerID, ArchiveID: swapID, SwapSource: m.ID,
+			})
+		}
+		var networkErr networkCheckError
+		if startErr != nil && !errors.As(startErr, &networkErr) {
+			s.disconnectEnvironmentClients()
+			return undo(startErr)
+		}
 	}
-	return removeArchiveIntent(srcDir)
+	// Keep the source and its retirement veto until the final identity checks.
+	commitErr := env.WithArchiveSwap(ctx, m.ID, swapID, targetID, current.ContainerID, func(recheck func() error) error {
+		if current.Exists || swap.HasGuestProfile {
+			swap.State = "ready"
+			if err := saveArchiveManifest(swapDir, swap); err != nil {
+				return err
+			}
+		}
+		// The host manifest write may take time. An external engine client
+		// does not participate in our lock, so check again before consuming
+		// the source. Keep diagnostic evidence on both sides on conflict.
+		if err := recheck(); err != nil {
+			swap.State = "staging"
+			return errors.Join(err, saveArchiveManifest(swapDir, swap))
+		}
+		if !current.Exists && !swap.HasGuestProfile {
+			if err := removeArchiveIntent(swapDir); err != nil {
+				return err
+			}
+		}
+		return removeArchiveIntent(srcDir)
+	})
+	if commitErr != nil && targetID != "" {
+		s.disconnectEnvironmentClients()
+	}
+	return errors.Join(startErr, commitErr)
+}
+
+func requireBoundContainerArchive(m deviceResetArchive) error {
+	if m.RuntimeKind == "container" && m.ContainerArchiveID != "" && m.ContainerEngineID == "" {
+		return errors.New("旧容器归档缺少原始引擎 ID。请从可信的宿主备份核对原始容器身份并保全文件系统。归档与迁移凭据已保留")
+	}
+	return nil
 }

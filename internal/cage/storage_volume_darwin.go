@@ -2,9 +2,12 @@ package cage
 
 import (
 	"errors"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
+
+func storageChangeTime(st *syscall.Stat_t) int64 { return st.Ctimespec.Nano() }
 
 func localStorageVolume(path string) error {
 	var info unix.Statfs_t

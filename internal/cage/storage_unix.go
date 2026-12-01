@@ -17,8 +17,20 @@ func storageDirectoryID(f *os.File) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return unixStorageID(info), nil
+}
+
+func unixStorageID(info os.FileInfo) string {
 	stat := info.Sys().(*syscall.Stat_t)
-	return fmt.Sprintf("%x:%x", stat.Dev, stat.Ino), nil
+	return fmt.Sprintf("%x:%x", stat.Dev, stat.Ino)
+}
+
+func coldEntryStamp(_ *os.Root, _ string, info os.FileInfo) (string, int64, error) {
+	change := int64(0)
+	if info.Mode().IsRegular() {
+		change = storageChangeTime(info.Sys().(*syscall.Stat_t))
+	}
+	return unixStorageID(info), change, nil
 }
 
 func lockStorageFile(f *os.File, exclusive bool) (bool, error) {

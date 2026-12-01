@@ -3,6 +3,7 @@ package workbench
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
@@ -29,6 +30,7 @@ import (
 	"github.com/Lee-xeo/Claude-Cage/internal/durable"
 	"github.com/Lee-xeo/Claude-Cage/internal/guestprofile"
 	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
 	"github.com/Lee-xeo/Claude-Cage/internal/vm"
 	"github.com/Lee-xeo/Claude-Cage/internal/vmname"
 	"github.com/lima-vm/lima/v2/pkg/guestidentity"
@@ -82,27 +84,29 @@ type deviceResetBatch struct {
 }
 
 type deviceResetArchive struct {
-	DiagnosticError    string                `json:"diagnostic_error,omitempty"`
-	InventoryVersion   int                   `json:"inventory_version,omitempty"`
-	KeyGeneration      string                `json:"key_generation,omitempty"`
-	CleanKeyrings      bool                  `json:"clean_keyrings,omitempty"`
-	LegacyScopes       []string              `json:"legacy_scopes,omitempty"`
-	ID                 string                `json:"id"`
-	State              string                `json:"state"`
-	CreatedAt          int64                 `json:"created_at"`
-	RuntimeKind        string                `json:"runtime_kind"`
-	PreviousHostname   string                `json:"previous_hostname,omitempty"`
-	PreviousUsername   string                `json:"previous_username,omitempty"`
-	Bytes              int64                 `json:"bytes"`
-	InstanceName       string                `json:"instance_name,omitempty"`
-	HasInstance        bool                  `json:"has_instance,omitempty"`
-	HasBaseTemplate    bool                  `json:"has_base_template,omitempty"`
-	HasBaseVersion     bool                  `json:"has_base_version,omitempty"`
-	HasBaseBuiltBy     bool                  `json:"has_base_built_by,omitempty"`
-	HasGuestProfile    bool                  `json:"has_guest_profile,omitempty"`
-	ContainerArchiveID string                `json:"container_archive_id,omitempty"`
-	ContainerEngineID  string                `json:"container_engine_id,omitempty"`
-	PreviousProfile    *guestprofile.Profile `json:"previous_profile,omitempty"`
+	DiagnosticError     string                `json:"diagnostic_error,omitempty"`
+	InventoryVersion    int                   `json:"inventory_version,omitempty"`
+	KeyGeneration       string                `json:"key_generation,omitempty"`
+	CleanKeyrings       bool                  `json:"clean_keyrings,omitempty"`
+	LegacyScopes        []string              `json:"legacy_scopes,omitempty"`
+	ID                  string                `json:"id"`
+	State               string                `json:"state"`
+	CreatedAt           int64                 `json:"created_at"`
+	RuntimeKind         string                `json:"runtime_kind"`
+	PreviousHostname    string                `json:"previous_hostname,omitempty"`
+	PreviousUsername    string                `json:"previous_username,omitempty"`
+	Bytes               int64                 `json:"bytes"`
+	InstanceName        string                `json:"instance_name,omitempty"`
+	HasInstance         bool                  `json:"has_instance,omitempty"`
+	HasBaseTemplate     bool                  `json:"has_base_template,omitempty"`
+	HasBaseVersion      bool                  `json:"has_base_version,omitempty"`
+	HasBaseBuiltBy      bool                  `json:"has_base_built_by,omitempty"`
+	HasGuestProfile     bool                  `json:"has_guest_profile,omitempty"`
+	ContainerArchiveID  string                `json:"container_archive_id,omitempty"`
+	ContainerEngineID   string                `json:"container_engine_id,omitempty"`
+	DeleteReplacementID string                `json:"delete_replacement_id,omitempty"`
+	DeleteProfileHash   string                `json:"delete_profile_hash,omitempty"`
+	PreviousProfile     *guestprofile.Profile `json:"previous_profile,omitempty"`
 }
 
 type deviceResetResult struct {
@@ -232,6 +236,7 @@ func (s *Server) registerDeviceReset(mux *discoverableMux) {
 	mux.HandleFunc("POST /api/environment/device-reset/execute", s.deviceResetExecuteHandler)
 	mux.HandleFunc("POST /api/environment/device-reset/restore", s.deviceResetRestoreHandler)
 	mux.HandleFunc("POST /api/environment/device-reset/delete-archive", s.deviceResetDeleteArchiveHandler)
+	mux.HandleFunc("POST /api/environment/device-reset/bind-archive", s.bindLegacyArchive)
 }
 
 func (s *Server) deviceResetArchivesRoot() string {
@@ -429,11 +434,15 @@ func (s *Server) listDeviceResetArchives() []deviceResetArchive {
 		}
 		for _, entry := range entries {
 			m, err := readHostArchive(root, entry.Name())
-			if err != nil || m.State != "ready" {
+			if err == nil && m.State == "deleting" {
+				m.DiagnosticError = "删除意图已保存。请重试删除以核验引擎状态并完成清理"
+			} else if err != nil || m.State != "ready" {
 				m = deviceResetArchive{ID: entry.Name(), State: "incomplete", DiagnosticError: "环境归档未完成，已保留目录，请手动核查"}
 				if err != nil {
 					m.DiagnosticError += "：" + err.Error()
 				}
+			} else if err = requireBoundContainerArchive(m); err != nil {
+				m.State, m.DiagnosticError = "incomplete", err.Error()
 			}
 			archives = append(archives, m)
 		}
@@ -1088,7 +1097,6 @@ func (s *Server) executeLimaRebuild(ctx context.Context, nextProfile *guestprofi
 type rebuildContainerRuntime interface {
 	archiveContainerRuntime
 	RestoreArchiveReplacing(context.Context, string, string, string) error
-	StopIfCurrent(context.Context, string) error
 	PrepareFresh(context.Context, *guestprofile.Profile, *guestidentity.Identity, io.Writer) (string, error)
 	WithRebuildPair(context.Context, string, string, string, func() error) error
 	DeleteArchiveIf(context.Context, string, string, string) error
@@ -1206,13 +1214,24 @@ func (s *Server) executeContainerRebuild(ctx context.Context, env rebuildContain
 
 	finalArchiveID := manifest.ID
 	if irreversible {
-		if err := env.DeleteArchiveIf(ctx, manifest.ID, current.ContainerID, createdID); err != nil {
+		// Once this decision is durable, recovery rolls forward. Rolling back
+		// after an uncertain rm could attempt to restore an already-deleted A.
+		publishing := false
+		if err := env.WithRebuildPair(ctx, manifest.ID, current.ContainerID, createdID, func() error {
+			publishing = true
+			return journalContainerArchiveDeletion(archiveDir, &manifest, createdID)
+		}); err != nil {
+			if publishing {
+				// A replace can succeed before its directory flush reports an
+				// error. Roll back only when the old staging journal still exists.
+				observed, e := s.hostArchive(manifest.ID)
+				if e != nil || observed.State != "staging" {
+					return errors.Join(err, e)
+				}
+			}
 			return rollback(err)
 		}
-		if err := os.RemoveAll(archiveDir); err != nil {
-			return err
-		}
-		if err := durable.SyncDir(s.deviceResetArchivesRoot()); err != nil {
+		if err := completeContainerArchiveDeletion(ctx, env, archiveDir, manifest); err != nil {
 			return err
 		}
 		finalArchiveID = ""
@@ -1316,24 +1335,26 @@ func (s *Server) restoreDeviceArchive(archiveID string) error {
 			return errors.New("旧环境归档尚未就绪")
 		}
 		s.setMessage("正在停止当前环境以回滚旧环境归档…")
-		if err = s.hookStopEnv(); err != nil {
+		expectedActive, err := s.stopForArchiveRestore(ctx, manifest)
+		if err != nil {
 			return fmt.Errorf("停止当前环境失败：%w", err)
 		}
 		stamp, err := s.archiveKeyringState(ctx, false)
 		if err != nil {
 			return err
 		}
+		checked := manifest
 		manifest, err = s.hostArchive(archiveID)
 		if err != nil {
 			return err
 		}
-		if manifest.State != "ready" {
+		if manifest.State != "ready" || manifest.RuntimeKind != checked.RuntimeKind || manifest.ContainerEngineID != checked.ContainerEngineID || manifest.ContainerArchiveID != checked.ContainerArchiveID {
 			return errors.New("归档状态已变化")
 		}
-		if err := s.swapDeviceArchive(ctx, manifest, stamp); err != nil {
+		if err := s.swapDeviceArchive(ctx, manifest, stamp, expectedActive); err != nil {
 			return err
 		}
-		if manifest.RuntimeKind == "container" && manifest.ContainerArchiveID == "" {
+		if manifest.RuntimeKind == "container" {
 			return nil
 		}
 		s.setMessage("正在启动恢复后的环境…")
@@ -1341,7 +1362,7 @@ func (s *Server) restoreDeviceArchive(archiveID string) error {
 	})
 }
 
-func (s *Server) swapDeviceArchive(ctx context.Context, manifest, stamp deviceResetArchive) error {
+func (s *Server) swapDeviceArchive(ctx context.Context, manifest, stamp deviceResetArchive, expectedActive string) error {
 	archiveDir := filepath.Join(s.deviceResetArchivesRoot(), manifest.ID)
 
 	// The environment being replaced is never discarded: it is kept as a new
@@ -1357,7 +1378,7 @@ func (s *Server) swapDeviceArchive(ctx context.Context, manifest, stamp deviceRe
 		if err != nil {
 			return err
 		}
-		return s.swapContainerArchive(ctx, env, manifest, stamp, swapID)
+		return s.swapContainerArchive(ctx, env, manifest, stamp, swapID, expectedActive)
 	}
 
 	limaHome := s.deviceResetLimaHome()
@@ -1537,6 +1558,62 @@ func (s *Server) deviceResetDeleteArchiveHandler(w http.ResponseWriter, r *http.
 	jsonReply(w, map[string]any{"status": "ok", "id": input.ID})
 }
 
+func (s *Server) bindLegacyArchive(w http.ResponseWriter, r *http.Request) {
+	if s.clientOnly || !s.hasNativeControlView(r) {
+		http.Error(w, "请在受信任的 Cage 窗口核验旧归档", http.StatusForbidden)
+		return
+	}
+	var input struct {
+		ID       string `json:"id"`
+		EngineID string `json:"engine_id"`
+	}
+	if !readJSON(w, r, &input, 4096) {
+		return
+	}
+	if !deviceResetIDPattern.MatchString(input.ID) || !validClaudeSubject(input.EngineID) {
+		http.Error(w, "请输入原始记录中的完整容器 ID", http.StatusBadRequest)
+		return
+	}
+	if !s.op.TryLock() {
+		http.Error(w, "环境正在执行其他操作，请稍后重试", http.StatusConflict)
+		return
+	}
+	defer s.op.Unlock()
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	err := s.withArchiveHistory(func() error {
+		if _, _, _, err := s.archiveAccountState(); err != nil {
+			return err
+		}
+		m, err := s.hostArchive(input.ID)
+		if err != nil {
+			return err
+		}
+		if m.State != "ready" || m.RuntimeKind != "container" || m.ContainerArchiveID != input.ID ||
+			(m.ContainerEngineID != "" && m.ContainerEngineID != input.EngineID) {
+			return errors.New("归档状态或身份已变化，请刷新")
+		}
+		engine, err := containerenv.Load(s.profile)
+		if err != nil {
+			return err
+		}
+		return engine.WithVerifiedArchive(ctx, input.ID, input.EngineID, func() error {
+			if m.ContainerEngineID == input.EngineID {
+				return nil
+			}
+			// Authenticating an old engine ID does not certify the keyring inventory.
+			m.InventoryVersion, m.CleanKeyrings, m.KeyGeneration = 0, false, ""
+			m.ContainerEngineID = input.EngineID
+			return saveArchiveManifest(filepath.Join(s.deviceResetArchivesRoot(), input.ID), m)
+		})
+	})
+	if err != nil {
+		requestError(w, err)
+		return
+	}
+	jsonReply(w, map[string]string{"status": "ok"})
+}
+
 func (s *Server) deleteDeviceArchive(ctx context.Context, id string) error {
 	return s.withArchiveHistory(func() error {
 		_, _, _, err := s.archiveAccountState()
@@ -1554,19 +1631,27 @@ func (s *Server) deleteDeviceArchive(ctx context.Context, id string) error {
 			return err
 		}
 		if err == nil {
-			if manifest.State != "ready" {
+			if manifest.State != "ready" && manifest.State != "deleting" {
 				return errors.New("归档未完成，请手动核查保留目录")
 			}
 			if manifest.RuntimeKind == "container" && manifest.ContainerArchiveID != "" {
+				if err := requireBoundContainerArchive(manifest); err != nil {
+					return err
+				}
 				env, err := containerenv.Load(s.profile)
 				if err != nil {
 					return err
 				}
-				if err = env.DeleteArchiveIf(ctx, id, manifest.ContainerEngineID, ""); err != nil {
+				dir := filepath.Join(s.deviceResetArchivesRoot(), id)
+				if manifest.State == "ready" {
+					if err := journalContainerArchiveDeletion(dir, &manifest, ""); err != nil {
+						return err
+					}
+				}
+				if err := completeContainerArchiveDeletion(ctx, env, dir, manifest); err != nil {
 					return err
 				}
-			}
-			if err = host.RemoveAllWritable(filepath.Join(s.deviceResetArchivesRoot(), id)); err != nil {
+			} else if err = host.RemoveAllWritable(filepath.Join(s.deviceResetArchivesRoot(), id)); err != nil {
 				return err
 			}
 			if err = durable.SyncDir(s.deviceResetArchivesRoot()); err != nil {
@@ -1576,6 +1661,70 @@ func (s *Server) deleteDeviceArchive(ctx context.Context, id string) error {
 		// Also finish a deletion whose reply or final directory flush was lost.
 		return s.settleArchiveRemoval(ctx)
 	})
+}
+
+type containerArchiveDeleter interface {
+	DeleteArchiveIf(context.Context, string, string, string) error
+}
+
+func containerArchiveProfileHash(dir string) (string, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	b, _, err := hostbridge.ReadPluginFile(root, guestprofile.Filename, 8192)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(b)), nil
+}
+
+func journalContainerArchiveDeletion(dir string, m *deviceResetArchive, replacement string) error {
+	if m.HasGuestProfile {
+		sum, err := containerArchiveProfileHash(dir)
+		if err != nil {
+			return err
+		}
+		m.DeleteProfileHash = sum
+	}
+	m.State, m.DeleteReplacementID = "deleting", replacement
+	return saveArchiveManifest(dir, *m)
+}
+
+func completeContainerArchiveDeletion(ctx context.Context, env containerArchiveDeleter, dir string, m deviceResetArchive) error {
+	if err := env.DeleteArchiveIf(ctx, m.ID, m.ContainerEngineID, m.DeleteReplacementID); err != nil {
+		return err
+	}
+	// Keep the journal until the host payload has been removed and the
+	// directory synced, so the original key grant survives an interrupted cleanup.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	profilePresent := false
+	for _, entry := range entries {
+		if entry.Name() == "manifest.json" {
+			continue
+		}
+		if entry.Name() != guestprofile.Filename || !m.HasGuestProfile || !entry.Type().IsRegular() {
+			return errors.New("待清理归档包含未确认的载荷，已保留目录")
+		}
+		sum, err := containerArchiveProfileHash(dir)
+		if err != nil || sum != m.DeleteProfileHash {
+			return errors.Join(errors.New("归档配置在删除期间已更改，已保留现场"), err)
+		}
+		profilePresent = true
+	}
+	if profilePresent {
+		if err := os.Remove(filepath.Join(dir, guestprofile.Filename)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	if err := durable.SyncDir(dir); err != nil {
+		return err
+	}
+	return removeArchiveIntent(dir)
 }
 
 // Called under the history lock after a permanent whole-environment removal.
