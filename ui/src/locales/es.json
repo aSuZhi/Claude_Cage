@@ -2087,6 +2087,7 @@
   "重新检查安装状态": "Volver a comprobar el estado de la instalación",
   "重新检查快捷登录": "Volver a comprobar el inicio de sesión rápido",
   "重新检测": "Volver a comprobar",
+  "尚未确认恢复密钥已保存。请在 Cage 桌面窗口的「设置 → 账户」验证密码并重新生成恢复密钥。": "Aún no se ha confirmado que hayas guardado la clave de recuperación. En la ventana de escritorio de Cage, abre Configuración → Cuenta, verifica tu contraseña y genera una nueva clave.",
   "账户密钥已升级，旧恢复密钥已失效。请在 Cage 桌面窗口的「设置 → 账户」验证密码并生成新的恢复密钥。": "La clave de la cuenta se ha actualizado y la clave de recuperación anterior ha caducado. En la ventana de escritorio de Cage, abre Configuración → Cuenta, confirma tu contraseña y genera una nueva clave de recuperación.",
   "重新生成恢复密钥": "Generar nueva clave de recuperación",
   "重新盘点": "Volver a inventariar",

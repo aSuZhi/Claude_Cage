@@ -44,6 +44,38 @@ try {
   const reminder = page.getByRole("region", { name: "账户恢复" }).getByRole("status");
   await reminder.waitFor();
   assert.match(await reminder.innerText(), /旧恢复密钥已失效/);
+  // Bind the existing save checkbox to the delivered generation. A failed
+  // confirmation must keep the only on-screen copy available for a retry.
+  const generation = "42".repeat(32);
+  const fixtureCode = Array(8).fill("0000ABCD").join("-");
+  await page.route("**/api/account/recovery-generate", route => {
+    state.account.recovery_delivery_pending = true;
+    return route.fulfill({ json: { ...state.account, recovery_key: fixtureCode, recovery_generation: generation } });
+  });
+  let confirms = 0;
+  await page.route("**/api/account/recovery-confirm", route => {
+    assert.deepEqual(route.request().postDataJSON(), { recovery_generation: generation });
+    if (++confirms === 1) return route.fulfill({ status: 409, body: "Please retry" });
+    Object.assign(state.account, { recovery_ready: true, recovery_reissue_required: false, recovery_delivery_pending: false });
+    return route.fulfill({ json: state.account });
+  });
+  await page.getByLabel("生成密钥前验证账户密码").fill("fixture-password");
+  await page.getByRole("button", { name: "生成恢复密钥", exact: true }).click();
+  const proceed = page.getByRole("button", { name: "继续使用 Cage" });
+  assert.equal(await proceed.isDisabled(), true);
+  assert.equal(confirms, 0);
+  await page.getByRole("checkbox", { name: "我已安全保存完整恢复密钥" }).check();
+  await proceed.click();
+  await page.getByRole("region", {name: "保存恢复密钥"}).getByRole("status").waitFor();
+  assert.equal(confirms, 1);
+  assert.equal(await page.getByLabel("恢复密钥", { exact: true }).inputValue(), fixtureCode);
+  await proceed.click();
+  await proceed.waitFor({state: "detached"});
+  assert.equal(confirms, 2);
+  assert.equal(state.account.recovery_reissue_required, false);
+  state.account.recovery_reissue_required = true;
+  state.account.recovery_ready = false;
+
   state.account.unlocked = false;
   await page.reload();
   await page.getByRole("region", { name: "解锁 Cage" }).getByText(/旧恢复密钥已失效/).waitFor();
@@ -62,7 +94,7 @@ try {
   await mobile.waitForFunction(() => document.documentElement.lang === "ru" && document.querySelector("#root")?.childElementCount > 0);
   assert.deepEqual(errors, []);
   assert.deepEqual(outside, []);
-  console.log("Passed compiled Desktop recovery reminder, French catalog and Russian mobile entry. External page requests: 0.");
+  console.log("Passed compiled recovery reminder, saved-generation confirmation and retry, French catalog and Russian mobile entry. External page requests: 0.");
 } finally {
   await browser?.close();
   server.closeAllConnections();

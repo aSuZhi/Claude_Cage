@@ -21,6 +21,9 @@ func TestRecoveryResetPreservesDataRevokesGrantsAndRotatesSecret(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := a.confirmRecovery(recoveryGeneration(code)); err != nil {
+		t.Fatal(err)
+	}
 	device, err := a.enrollDevice("biometric")
 	if err != nil {
 		t.Fatal(err)
@@ -190,8 +193,11 @@ func TestRecoveryHTTPRegistrationEnrollmentAndLockedReset(t *testing.T) {
 		accountView
 		RecoveryKey string `json:"recovery_key"`
 	}
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &created) != nil || len(created.RecoveryKey) != 71 || !created.RecoveryReady {
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &created) != nil || len(created.RecoveryKey) != 71 || created.RecoveryReady || !created.RecoveryReissueRequired {
 		t.Fatal("registration missing recovery", w.Code)
+	}
+	if confirmed := nativeAccountPost(s, "/api/account/recovery-confirm", `{"recovery_generation":"`+recoveryGeneration(created.RecoveryKey)+`"}`); confirmed.Code != 200 || !a.view().RecoveryReady {
+		t.Fatal("account creation delivery was not confirmed")
 	}
 	if !strings.Contains(w.Header().Get("Cache-Control"), "no-store") {
 		t.Fatal("secret response cacheable")
@@ -229,6 +235,9 @@ func TestRecoveryHTTPRegistrationEnrollmentAndLockedReset(t *testing.T) {
 	w = nativeAccountPost(s, "/api/account/recovery-reset", string(body))
 	if w.Code != 200 || a.view().Unlocked {
 		t.Fatal("locked reset failed or unlocked workspace", w.Code)
+	}
+	if w = nativeAccountPost(s, "/api/account/recovery-confirm", `{"recovery_generation":"`+a.record.Recovery.Generation+`"}`); w.Code != 200 || a.view().Unlocked || a.view().RecoveryReissueRequired {
+		t.Fatal("locked reset confirmation", w.Code)
 	}
 	if w = request(s, "GET", "/api/settings", "", "", true); w.Code != 423 {
 		t.Fatal("reset granted a general session")

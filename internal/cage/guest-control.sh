@@ -23,6 +23,19 @@ for dir in "$base" "$home" "$home/.ssh"; do
   protected_directory "$dir"
 done
 
+# Only the work user's primary group may open lifecycle flock descriptors.
+lock_group=$(id -g "$work")
+group_entry=$(getent group "$lock_group")
+[ -n "$group_entry" ] && [ "$lock_group" -ne 0 ] || exit 1
+printf '%s\n' "$group_entry" | awk -F: -v w="$work" '{n=split($4,a,","); for(i=1;i<=n;i++) if(a[i]!="" && a[i]!=w && a[i]!="root") exit 1}' || exit 1
+accounts=$(getent passwd)
+printf '%s\n' "$accounts" | awk -F: -v g="$lock_group" -v w="$work" '$4==g && $3!=0 && $1!=w {exit 1}' || exit 1
+printf 'd /run/cage-desktop-locks 0750 root %s -\n' "$lock_group" > /etc/tmpfiles.d/cage-desktop-locks.conf
+if [ ! -e /run/cage-desktop-locks ]; then
+  install -d -o root -g "$lock_group" -m 0750 /run/cage-desktop-locks
+fi
+[ ! -L /run/cage-desktop-locks ] && [ "$(stat -c '%u:%g:%a' /run/cage-desktop-locks)" = "0:$lock_group:750" ] || exit 1
+
 # sshd invokes this root-owned login shell directly with -c. It never
 # starts the work account's login shell, even for a one-shot command.
 stage=$(mktemp -d "$base/.install.XXXXXX")

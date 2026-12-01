@@ -193,7 +193,7 @@ func AgentRequest(ctx context.Context, configPath string, target AgentTarget, me
 
 func AgentCallTarget(ctx context.Context, configPath string, target AgentTarget, operation string, input json.RawMessage) (json.RawMessage, error) {
 	action, accountOperation := strings.CutPrefix(operation, "account.")
-	if operation == "settings.restore" || operation == "tailscale.install" || (accountOperation && recoveryIssuer(action)) {
+	if operation == "settings.restore" || operation == "tailscale.install" || (accountOperation && nativeRecoveryAction(action)) {
 		return nil, nativeControlRequired()
 	}
 	for _, op := range AgentOperations() {

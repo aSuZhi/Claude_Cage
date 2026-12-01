@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -335,9 +336,15 @@ func TestLinuxAccountDesktopDeleteScript(t *testing.T) {
 	}
 	runDelete := func(id string) {
 		t.Helper()
-		driver := strings.ReplaceAll(linuxAccountDesktop, "/run/cage-desktop-lock.", filepath.Join(home, "lock."))
-		driver = strings.ReplaceAll(driver, "/usr/bin/sudo -n /bin/mkdir", "/bin/mkdir")
-		driver = strings.ReplaceAll(driver, "$(/usr/bin/stat -c '%u:%a' -- \"$1\") == 0:755", "-d $1")
+		locks := filepath.Join(home, "fixture-locks")
+		for _, name := range []string{"", "all", "cage-claude-desktop", "cage-claude-desktop.transition", "desktop-" + id, "desktop-" + id + ".transition"} {
+			if err := os.MkdirAll(filepath.Join(locks, name), 0750); err != nil {
+				t.Fatal(err)
+			}
+		}
+		driver := strings.ReplaceAll(linuxAccountDesktop, "/run/cage-desktop-locks", locks)
+		driver = strings.ReplaceAll(driver, "IFS= read -r work < /usr/local/lib/cage-control/work-user", "work=$(/usr/bin/id -un)")
+		driver = strings.ReplaceAll(driver, `"0:$work_gid:750"`, fmt.Sprintf(`"%d:$work_gid:750"`, os.Getuid()))
 		driver = strings.ReplaceAll(driver, "/usr/bin/flock", "flock")
 		cmd := exec.Command("/bin/bash", "-c", driver, "--", id, "default", "delete")
 		cmd.Env = []string{"HOME=" + home, "PATH=" + bin + ":/usr/bin:/bin"}

@@ -115,6 +115,45 @@ func LoadManifest(dir string) (Manifest, error) {
 	return parseManifest(data)
 }
 
+// LoadCatalogManifest keeps both the catalog and its child pinned across
+// parsing. An entry disappearing mid-scan is different from a missing manifest.
+func LoadCatalogManifest(catalog *os.Root, name string) (Manifest, error) {
+	info, err := catalog.Lstat(name)
+	if err != nil || info.Mode().Type() != os.ModeDir {
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return Manifest{}, err
+		}
+		return Manifest{}, errors.New("plugin directory changed during inventory")
+	}
+	child, err := catalog.OpenRoot(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return Manifest{}, errors.New("plugin directory disappeared during inventory")
+	}
+	if err != nil {
+		return Manifest{}, err
+	}
+	defer child.Close()
+	pinned, err := child.Stat(".")
+	if err != nil {
+		return Manifest{}, err
+	}
+	if !os.SameFile(info, pinned) {
+		return Manifest{}, os.ErrInvalid
+	}
+	data, _, readErr := ReadPluginFile(child, ManifestFile, 1<<20)
+	after, err := catalog.Lstat(name)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return Manifest{}, err
+	}
+	if err != nil || !os.SameFile(info, after) || !info.ModTime().Equal(after.ModTime()) {
+		return Manifest{}, errors.New("plugin directory changed during inventory")
+	}
+	if readErr != nil {
+		return Manifest{}, readErr
+	}
+	return parseManifest(data)
+}
+
 // A serving path must never substitute mutable host metadata for the embedded manifest.
 func LoadInstalledManifest(dir string) (Manifest, error) {
 	m, err := LoadManifest(dir)

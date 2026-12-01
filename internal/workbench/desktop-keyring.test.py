@@ -16,12 +16,12 @@ from unittest.mock import patch
 
 class Inode:
     def __init__(self, ino, mode, uid):
-        self.ino, self.mode, self.uid = ino, mode, uid
+        self.ino, self.mode, self.uid, self.gid = ino, mode, uid, 1000
         self.data = b""
         self.change = 1
 
     def info(self):
-        return SimpleNamespace(st_dev=1, st_ino=self.ino, st_uid=self.uid, st_mode=self.mode,
+        return SimpleNamespace(st_dev=1, st_ino=self.ino, st_uid=self.uid, st_gid=self.gid, st_mode=self.mode,
                                st_size=len(self.data), st_ctime_ns=self.change, st_mtime_ns=self.change)
 
 
@@ -51,6 +51,7 @@ class Kernel:
     O_WRONLY, O_CREAT, O_EXCL = 1, 2, 4
     F_SETLEASE, F_GETLEASE, F_RDLCK = 17, 18, 0
     LOCK_SH, LOCK_EX, LOCK_NB = 1, 2, 4
+    getgid = staticmethod(lambda: 1000)
     getuid = staticmethod(lambda: 1000)
     getpid = staticmethod(lambda: 51)
 
@@ -62,9 +63,10 @@ class Kernel:
         self.environ = {"HOME": self.home}
         for path in (self.home, self.home+"/.local", self.home+"/.local/share", self.home+"/.local/share/keyrings"):
             self.make(path, stat.S_IFDIR | 0o700)
+        self.make("/run/cage-desktop-locks", stat.S_IFDIR | 0o750, 0)
         for fd, leaf in ((7, "all"), (8, "cage-claude-desktop")):
-            path = "/run/cage-desktop-lock." + leaf
-            self.opened[fd] = (path, self.make(path, stat.S_IFDIR | 0o755, 0))
+            path = "/run/cage-desktop-locks/" + leaf
+            self.opened[fd] = (path, self.make(path, stat.S_IFDIR | 0o750, 0))
         self.parent = self.home+"/.local/share/keyrings"
         self.name = self.parent+"/login.keyring"
         self.durable = None
@@ -249,6 +251,19 @@ class ExchangeTest(unittest.TestCase):
             self.call()
 
 
+    def test_lifecycle_scope_requires_exact_work_group_and_no_other_access(self):
+        for path in ("/run/cage-desktop-locks", "/run/cage-desktop-locks/all", "/run/cage-desktop-locks/cage-claude-desktop"):
+            node = self.fs.names[path]
+            for field, value in (("mode",stat.S_IFDIR|0o755), ("gid",1001), ("uid",1001)):
+                with self.subTest(path=path, field=field):
+                    orig = getattr(node,field)
+                    setattr(node,field,value)
+                    with self.assertRaises(ValueError):
+                        self.call()
+                    self.assertEqual(self.reply.getvalue(), b"")
+                    setattr(node,field,orig)
+
+
 class ProcessOwnershipTest(unittest.TestCase):
     def setUp(self):
         self.mod = {"__name__": "fixture"}
@@ -284,18 +299,53 @@ class ProcessOwnershipTest(unittest.TestCase):
                 finally:
                     other.stdin.close()
 
+    @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "requires Linux root to switch service UIDs")
+    def test_other_uid_cannot_open_group_lifecycle_descriptors(self):
+        import pwd
+        import fcntl
+        uid = pwd.getpwnam("nobody").pw_uid
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chmod(tmp, 0o755)
+            root = Path(tmp)/"locks"
+            root.mkdir(mode=0o750)
+            work_gid = 18432
+            os.chown(root, 0, work_gid)
+            for name in ("all", "cage-claude-desktop", "cage-claude-desktop.transition"):
+                lock = root/name
+                lock.mkdir(mode=0o750)
+                os.chown(lock, 0, work_gid)
+                for gid, allowed in ((work_gid, True), (work_gid+1, False)):
+                    child = os.fork()
+                    if child == 0:
+                        try:
+                            os.setgroups([])
+                            os.setgid(gid)
+                            os.setuid(uid)
+                            fd = os.open(lock, os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+                            fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB)
+                        except PermissionError:
+                            os._exit(1 if allowed else 0)
+                        except BaseException:
+                            os._exit(2)
+                        os._exit(0 if allowed else 1)
+                    self.assertEqual(os.waitpid(child,0)[1],0)
+
     @unittest.skipUnless(sys.platform == "linux", "requires Linux flock")
     def test_running_service_and_migration_are_mutually_exclusive(self):
         with tempfile.TemporaryDirectory() as tmp:
             # Real inode locks. Map only the protected root and owner to a
             # temporary directory, without sudo or a real Desktop.
             base = Path(tmp)
-            prefix = str(base / "lock.")
+            namefile = base/"work-user"
+            import pwd
+            namefile.write_text(pwd.getpwuid(os.getuid()).pw_name+"\n")
+            locks = base/"locks"
+            locks.mkdir(mode=0o750)
             helper = (Path(__file__).parent.parent / "cage/desktop-lifecycle.sh").read_text()
-            helper = helper.replace("/run/cage-desktop-lock.", prefix).replace("0:755", f"{os.getuid()}:755")
+            helper = helper.replace("/run/cage-desktop-locks", str(locks)).replace("/usr/local/lib/cage-control/work-user",str(namefile)).replace('"0:$work_gid:750"', f'"{os.getuid()}:$work_gid:750"')
             for unit in ("cage-claude-desktop", "desktop-"+"1"*24, "desktop-"+"2"*24):
                 for name in ("all", unit, unit+".transition"):
-                    Path(prefix+name).mkdir(mode=0o755, exist_ok=True)
+                    (locks/name).mkdir(mode=0o750, exist_ok=True)
                 cmd = ["/bin/bash", "--noprofile", "--norc", "-p", "-c"]
                 for first, second in (("service","migrate"),("migrate","service")):
                     with subprocess.Popen(cmd+[helper+'\ncage_lock_desktop "$1" "$2" || exit 1; echo ready; read -r done',

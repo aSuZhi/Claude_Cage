@@ -28,6 +28,9 @@ import { localizeBackendMessage } from "./backend-message.mjs";
 import { LanguageSettings } from "./language-settings";
 
 const recoveryReissueNotice = "账户密钥已升级，旧恢复密钥已失效。请在 Cage 桌面窗口的「设置 → 账户」验证密码并生成新的恢复密钥。";
+const recoveryReminder = (account, tr) => account?.recovery_delivery_pending
+  ? tr("尚未确认恢复密钥已保存。请在 Cage 桌面窗口的「设置 → 账户」验证密码并重新生成恢复密钥。")
+  : tr(recoveryReissueNotice);
 const AccountContext = createContext(null);
 export const useAccount = () => useContext(AccountContext);
 const localDesktop = () => getClientContext().desktop_gateway && !isRemoteClient();
@@ -62,12 +65,12 @@ export function AccountProvider({ children }) {
   const act = async (action, input = {}) => {
     const current = ++sequence.current;
     const value = await api(`/account/${action}`, input);
-    const { recovery_key: recoveryKey, ...view } = value;
+    const { recovery_key: recoveryKey, recovery_generation: generation, ...view } = value;
     if (recoveryKey && ["create", "recovery-generate", "recovery-reset"].includes(action)) {
       // A status read started during this write must not replace its result or
       // discard the only response containing the newly generated secret.
       ++sequence.current;
-      setRecovery({ key: recoveryKey, binding: view.device_binding, username: view.username, reset: action === "recovery-reset" });
+      setRecovery({ key: recoveryKey, generation, binding: view.device_binding, username: view.username, reset: action === "recovery-reset" });
       setAccount(view);
     } else if (action !== "logout" && sequence.current === current) setAccount(view);
     return view;
@@ -134,7 +137,10 @@ export function AccountProvider({ children }) {
     };
   }, []);
   return (
-    <AccountContext.Provider value={{ account, error, refresh, act, deviceSupport, deviceAction, deviceNotice, setDeviceNotice, recovery: recovery?.binding === account?.device_binding ? recovery : null, dismissRecovery: () => setRecovery(null), recheckDevices: () => setDeviceCheck(null) }}>
+    <AccountContext.Provider value={{ account, error, refresh, act, deviceSupport, deviceAction, deviceNotice, setDeviceNotice, recovery: recovery?.binding === account?.device_binding ? recovery : null, confirmRecovery: async (generation) => {
+      await act("recovery-confirm", { recovery_generation: generation });
+      setRecovery((current) => current?.generation === generation ? null : current);
+    }, recheckDevices: () => setDeviceCheck(null) }}>
       {children}
     </AccountContext.Provider>
   );
@@ -230,7 +236,7 @@ export function AccountGate({ children }) {
     setBusy(true);
     deviceAction("unlock", "automatic").catch((e) => setError(e.message)).finally(() => setBusy(false));
   }, [account?.unlocked, account?.devices?.automatic, account?.require_authentication, deviceSupport]);
-  if (recovery) return <RecoveryKeyScreen />;
+  if (recovery) return <RecoveryKeyScreen key={recovery.generation} />;
   if (account?.unlocked) return children;
   if (recovering) return <AccountRecovery onBack={() => setRecovering(false)} onReset={() => { setRecovering(false); setPassword(""); setConfirmation(""); setRememberLogin(false); setError(""); }} />;
   const creating = account && !account.exists;
@@ -400,7 +406,7 @@ export function AccountGate({ children }) {
         {account && !account.trusted_local && <p className="account-recovery-note">
           {creating
             ? tr("注册后会生成恢复密钥。请保存到密码管理器，忘记密码时可用它恢复。")
-            : account?.recovery_reissue_required ? tr(recoveryReissueNotice) : account?.recovery_ready ? tr("忘记密码时，可使用已保存的恢复密钥重置。") : tr("此账户尚未设置恢复密钥。能登录时，请到「设置 → 账户」补设。")}
+            : account?.recovery_reissue_required ? recoveryReminder(account, tr) : account?.recovery_ready ? tr("忘记密码时，可使用已保存的恢复密钥重置。") : tr("此账户尚未设置恢复密钥。能登录时，请到「设置 → 账户」补设。")}
         </p>}
       </section>
       {nativeAvailable() && (
@@ -417,8 +423,9 @@ export function AccountGate({ children }) {
 
 function RecoveryKeyScreen() {
   const tr = useTranslation();
-  const { recovery, dismissRecovery } = useAccount();
+  const { recovery, confirmRecovery } = useAccount();
   const [saved, setSaved] = useState(false);
+  const [confirming, setConfirming] = useState(false);
   const [notice, setNotice] = useState("");
   return <main className="account-gate">
     <section className="account-entry account-recovery" aria-label={tr("保存恢复密钥")}>
@@ -446,7 +453,12 @@ function RecoveryKeyScreen() {
       {notice && <p className="field-help" role="status">{tr(notice)}</p>}
       <p className="field-help">{tr("完整密钥仅在此处显示。关闭或刷新后，可验证账户密码重新生成；重新生成后旧密钥失效。")}{recovery.reset && tr("原来的资料和 Claude 登录状态已保留，Cage 的记住我和快捷解锁已关闭，请用新密码登录后重新设置。")}</p>
       <label className="account-device-option check-line"><input type="checkbox" checked={saved} onChange={(event) => setSaved(event.target.checked)} /><span>{tr("我已安全保存完整恢复密钥")}</span></label>
-      <button className="primary account-submit" disabled={!saved} onClick={dismissRecovery}>{recovery.reset ? tr("返回登录") : tr("继续使用 Cage")}</button>
+      <button className="primary account-submit" disabled={!saved || confirming} onClick={async () => {
+        setConfirming(true);
+        try { await confirmRecovery(recovery.generation); }
+        catch (err) { setNotice(err.message); }
+        finally { setConfirming(false); }
+      }}>{recovery.reset ? tr("返回登录") : tr("继续使用 Cage")}</button>
     </section>
   </main>;
 }
@@ -463,7 +475,7 @@ function AccountRecovery({ onBack, onReset }) {
     <section className="account-entry account-recovery" aria-label={tr("恢复账户")}>
       <h1>{tr("使用恢复密钥重置密码")}</h1>
       <p className="account-entry-intro">{tr("为") + " "}{account.username}{" " + tr("设置新密码，原来的资料和 Claude 登录状态会保留。")}</p>
-      {account.recovery_ready ? <form onSubmit={async (event) => {
+      {(account.recovery_ready || account.recovery_delivery_pending) ? <form onSubmit={async (event) => {
         event.preventDefault();
         if (busy) return;
         if (password !== confirmation) { setError("两次密码不一致"); return; }
@@ -509,7 +521,7 @@ function AccountRecoveryRow({ disabled, onDirty }) {
     <section className="settings-row account-security-row" aria-label={tr("账户恢复")}>
       <div className="settings-row-copy">
         <strong>{tr("恢复密钥")}</strong>
-        {account.recovery_reissue_required && <small role="status">{tr(recoveryReissueNotice)}</small>}
+        {account.recovery_reissue_required && <small role="status">{recoveryReminder(account, tr)}</small>}
         {error && <small className="account-inline-error" role="alert">{tr(error)}</small>}
       </div>
       {showForm ? (

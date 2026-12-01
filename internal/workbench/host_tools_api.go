@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
 	"github.com/Lee-xeo/Claude-Cage/internal/version"
 )
@@ -280,6 +281,8 @@ func (s *Server) removeHostPlugin(name string) error {
 	return err
 }
 
+const pluginArchiveTime = "20060102-150405"
+
 // setAsideHostPlugin moves the plugin's folder away and says where to.
 func (s *Server) setAsideHostPlugin(name string) (string, error) {
 	if name == "" || name != filepath.Base(name) || strings.HasPrefix(name, ".") {
@@ -293,8 +296,10 @@ func (s *Server) setAsideHostPlugin(name string) (string, error) {
 	if err := os.MkdirAll(aside, 0o700); err != nil {
 		return "", err
 	}
-	target := filepath.Join(aside, name+"-"+time.Now().Format("20060102-150405"))
-	return target, os.Rename(source, target)
+	target := filepath.Join(aside, name+"-"+time.Now().Format(pluginArchiveTime))
+	return target, host.WithPrivateLock(filepath.Join(s.profile, "account.json.lock"), func() error {
+		return os.Rename(source, target)
+	})
 }
 
 // setHostPluginOn records whether the plugin is started with the others. It

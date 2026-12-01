@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -32,7 +33,13 @@ import (
 )
 
 //go:embed device_reset.py
-var deviceResetScript string
+var deviceResetSource string
+
+//go:embed device_reset_files.py
+var deviceResetFiles string
+
+// The controller supplies these helpers as immutable code through cage-control.
+var deviceResetScript = deviceResetFiles + "\nWRITER_CHECK = " + strconv.Quote(desktopKeyringUsers) + "\n" + deviceResetSource
 
 var deviceResetIDPattern = regexp.MustCompile(`^[0-9a-f]{8,32}$`)
 
@@ -271,7 +278,7 @@ func (s *Server) hookStartEnv(syncTimezone bool) error {
 	return s.startEnvironment(syncTimezone)
 }
 
-func (s *Server) runGuestDeviceReset(ctx context.Context, request map[string]any) ([]byte, error) {
+func (s *Server) guestResetRPC(ctx context.Context, request map[string]any) ([]byte, error) {
 	if s.deviceReset.runGuestReset != nil {
 		return s.deviceReset.runGuestReset(ctx, request)
 	}
@@ -283,8 +290,12 @@ func (s *Server) runGuestDeviceReset(ctx context.Context, request map[string]any
 	if err != nil {
 		return nil, err
 	}
-	python := []string{"sudo", "-n", "/usr/bin/env", "-C", "/", "/usr/bin/python3", "-I", "-c", deviceResetScript, p.WorkHomePath(), p.BrowserHomePath()}
-	return s.guest(ctx, "cd / && exec "+shellescape.QuoteCommand(python)+" <<'DEVICE_RESET_INPUT'\n"+string(input)+"\nDEVICE_RESET_INPUT\n")
+	// Stream the fixed helper separately from the JSON request. Windows SSH
+	// cannot pass a program this size in a CreateProcess command line.
+	const loader = "import sys; size=int(sys.argv.pop()); src=sys.stdin.buffer.read(size); exec(compile(src, '<cage-device-reset>', 'exec'))"
+	python := []string{"sudo", "-n", "/usr/bin/env", "-C", "/", "/usr/bin/python3", "-I", "-c", loader, p.WorkHomePath(), p.BrowserHomePath(), strconv.Itoa(len(deviceResetScript))}
+	out, _, err := s.link().QuickInput(ctx, "cd / && exec "+shellescape.QuoteCommand(python), append([]byte(deviceResetScript), input...), accountRecordLimit)
+	return out, err
 }
 
 func macSuffix(mac string) string {

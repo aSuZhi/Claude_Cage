@@ -6,7 +6,8 @@ import sys
 
 def in_collection(name, directory):
     name = name.removesuffix(" (deleted)")
-    return name == directory or name.startswith(directory + "/")
+    roots = (directory,) if isinstance(directory, str) else directory
+    return any(name == path or name.startswith(path + "/") for path in roots)
 
 
 def inspect_process(base, directory, identities):
@@ -22,7 +23,7 @@ def inspect_process(base, directory, identities):
             env = dict(x.split(b"=", 1) for x in f.read().split(b"\0") if x.startswith((b"HOME=", b"XDG_DATA_HOME=")))
         home = os.fsdecode(env.get(b"HOME") or os.fsencode(pwd.getpwuid(daemon_uid).pw_dir))
         data = os.fsdecode(env.get(b"XDG_DATA_HOME") or os.fsencode(home + "/.local/share"))
-        if not os.path.isabs(data) or os.path.normpath(data + "/keyrings") == directory:
+        if not os.path.isabs(data) or in_collection(os.path.normpath(data + "/keyrings"), directory):
             raise RuntimeError("GNOME keyring daemon owns this collection")
         try:
             ring = os.stat(os.path.join(base, "root", data.lstrip("/"), "keyrings"))
@@ -86,7 +87,7 @@ def check_users(proc, directory, caller, identities):
             continue
 
 
-if __name__ == "__main__":
+def verify_procfs():
     # A filtered procfs can silently omit processes instead of returning EACCES.
     with open("/proc/self/mountinfo", encoding="ascii", errors="replace") as mounts:
         proc = [line.partition(" - ")[2].split() for line in mounts if line.split()[4] == "/proc"]
@@ -94,6 +95,8 @@ if __name__ == "__main__":
             any(opt.startswith("hidepid=") and opt not in ("hidepid=0", "hidepid=off")
                 for opt in proc[0][2].split(","))):
         raise RuntimeError("cannot verify users on a filtered procfs")
+if __name__ == "__main__":
+    verify_procfs()
     directory, caller, *ids = sys.argv[1:]
     identities = {tuple(map(int, pair.split(":"))) for pair in ids}
     check_users("/proc", directory, int(caller), identities)

@@ -33,7 +33,7 @@ func newTestAccount(t *testing.T) *localAccount {
 
 func TestLocalAccountEncryptionPasswordChangeAndReload(t *testing.T) {
 	a := newTestAccount(t)
-	key, _ := a.desktopKey(t.Context(), "default", nil)
+	key, _ := a.desktopKey(t.Context(), "default", nil, emptyKeyringHistory)
 	defer clear(key)
 	data, err := os.ReadFile(a.path)
 	if err != nil || bytes.Contains(data, []byte("initial-test-password")) || bytes.Contains(data, key) {
@@ -58,7 +58,7 @@ func TestLocalAccountEncryptionPasswordChangeAndReload(t *testing.T) {
 	if err = reloaded.unlock("replacement-test-password"); err != nil {
 		t.Fatal(err)
 	}
-	after, _ := reloaded.desktopKey(t.Context(), "default", nil)
+	after, _ := reloaded.desktopKey(t.Context(), "default", nil, emptyKeyringHistory)
 	defer clear(after)
 	if !bytes.Equal(after, key) {
 		t.Fatal("password change rotated the guest key and lost existing login access")
@@ -84,7 +84,7 @@ func TestLocalAccountFailedSavePreservesExistingPassword(t *testing.T) {
 
 func TestLocalAccountProfileAndAvatarPersistWithoutRekey(t *testing.T) {
 	a := newTestAccount(t)
-	before, _ := a.desktopKey(t.Context(), "default", nil)
+	before, _ := a.desktopKey(t.Context(), "default", nil, emptyKeyringHistory)
 	defer clear(before)
 	img := image.NewRGBA(image.Rect(0, 0, 200, 100))
 	img.Set(100, 50, color.RGBA{R: 240, G: 100, B: 40, A: 255})
@@ -106,7 +106,7 @@ func TestLocalAccountProfileAndAvatarPersistWithoutRekey(t *testing.T) {
 	if loaded.view().Username != "山雀" || loaded.view().Avatar != a.view().Avatar {
 		t.Fatal("profile did not persist")
 	}
-	after, _ := a.desktopKey(t.Context(), "default", nil)
+	after, _ := a.desktopKey(t.Context(), "default", nil, emptyKeyringHistory)
 	defer clear(after)
 	if !bytes.Equal(before, after) {
 		t.Fatal("profile edit changed credential key")

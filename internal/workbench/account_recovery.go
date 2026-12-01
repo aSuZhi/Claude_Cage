@@ -2,6 +2,7 @@ package workbench
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"strings"
@@ -9,8 +10,9 @@ import (
 )
 
 type accountRecovery struct {
-	Nonce     []byte `json:"nonce"`
-	SealedKey []byte `json:"sealed_key"`
+	Generation string `json:"generation,omitempty"`
+	Nonce      []byte `json:"nonce"`
+	SealedKey  []byte `json:"sealed_key"`
 }
 
 const accountRecoveryDomain = "Account recovery v1"
@@ -38,7 +40,31 @@ func newAccountRecovery(record *accountRecord, key []byte) (string, error) {
 	for i := 0; i < len(raw); i += 8 {
 		groups = append(groups, raw[i:i+8])
 	}
-	return strings.Join(groups, "-"), nil
+	code := strings.Join(groups, "-")
+	recovery.Generation = recoveryGeneration(code)
+	return code, nil
+}
+
+// A receipt identifies this issuance without disclosing the printable credential.
+func recoveryGeneration(code string) string {
+	digest := sha256.Sum256([]byte("Cage recovery delivery v1\x00" + code))
+	return hex.EncodeToString(digest[:])
+}
+
+func (a *localAccount) confirmRecovery(generation string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.withDiskRecord(func() error {
+		if len(generation) != 64 || a.record == nil || a.record.Recovery == nil || generation != a.record.Recovery.Generation {
+			return errors.New("恢复密钥已更新，请确认最新一次生成的密钥")
+		}
+		if !a.record.RecoveryReissueRequired {
+			return nil
+		}
+		next := *a.record
+		next.RecoveryReissueRequired = false
+		return a.publishRecord(&next)
+	})
 }
 
 func (a *localAccount) generateRecovery(password string) (string, error) {
@@ -72,13 +98,6 @@ func (a *localAccount) issueRecovery(record *accountRecord, key []byte) (string,
 	if err = a.saveRecord(record); err != nil {
 		return "", err
 	}
-	confirmed := *record
-	confirmed.RecoveryReissueRequired = false
-	if err = a.saveRecord(&confirmed); err != nil && a.record != &confirmed {
-		return "", err
-	}
-	// If only the second directory flush failed, the first durable envelope
-	// already authenticates this code. At worst its reminder reappears.
 	return code, nil
 }
 

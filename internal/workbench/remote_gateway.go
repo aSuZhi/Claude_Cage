@@ -249,7 +249,7 @@ func requestConnection(r *http.Request) string {
 // These handlers authorize a persistent change or deliver a recovery credential. Verify the
 // incoming caller before using the gateway's authenticated cookie jar.
 func requiresNativeControl(path string) bool {
-	if action, ok := strings.CutPrefix(path, "/api/account/"); ok && recoveryIssuer(action) {
+	if action, ok := strings.CutPrefix(path, "/api/account/"); ok && nativeRecoveryAction(action) {
 		return true
 	}
 	switch path {

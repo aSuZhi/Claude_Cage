@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/durable"
@@ -186,8 +187,10 @@ type accountRekeyFile struct {
 }
 
 type desktopMigration struct {
-	Retired vaultEnvelope `json:"retired"`
-	Pending []string      `json:"pending"`
+	InventoryVersion int           `json:"inventory_version,omitempty"`
+	Retired          vaultEnvelope `json:"retired"`
+	Pending          []string      `json:"pending"`
+	Known            []string      `json:"known,omitempty"`
 }
 
 func validateAccountMigration(r *accountRecord) error {
@@ -202,8 +205,13 @@ func validateAccountMigration(r *accountRecord) error {
 		seen[file.Name] = true
 	}
 	if m := r.DesktopMigration; m != nil {
-		if len(m.Pending) == 0 || m.Retired.Version != 1 || len(m.Retired.Nonce) != 12 || len(m.Retired.Data) != base64.RawStdEncoding.EncodedLen(32)+16 {
+		if m.InventoryVersion < 0 || m.InventoryVersion > 1 || m.Retired.Version != 1 || len(m.Retired.Nonce) != 12 || len(m.Retired.Data) != base64.RawStdEncoding.EncodedLen(32)+16 {
 			return errors.New("Desktop 密钥环迁移记录无效")
+		}
+		for _, scope := range m.Known {
+			if !validKeyringScope(scope) {
+				return errors.New("Desktop 历史作用域无效")
+			}
 		}
 		for _, scope := range m.Pending {
 			if !validKeyringScope(scope) || seen[scope] {
@@ -262,12 +270,16 @@ func readLegacyDesktopScopes(dir string) ([]string, error) {
 	for _, id := range list.DesktopRedirects {
 		add(id)
 	}
-	plugins := filepath.Join(dir, "plugins")
-	apps, err := legacyPluginScopes(plugins)
-	if err != nil {
-		return nil, err
+	// Read both the active directory and the archive. A concurrent
+	// installer can move a manifest between them, so the caller serializes
+	// the inventory with set-aside on the profile lock.
+	for _, collection := range []string{"plugins", "plugins-removed"} {
+		apps, err := legacyPluginScopes(filepath.Join(dir, collection))
+		if err != nil {
+			return nil, err
+		}
+		scopes = append(scopes, apps...)
 	}
-	scopes = append(scopes, apps...)
 	slices.Sort(scopes)
 	return slices.Compact(scopes), nil
 }
@@ -298,18 +310,29 @@ func legacyPluginScopes(plugins string) ([]string, error) {
 			return nil, fmt.Errorf("插件目录含链接，无法确认 Desktop 清单：%s", entry.Name())
 		}
 		if !entry.IsDir() {
+			if filepath.Base(plugins) == "plugins-removed" {
+				return nil, fmt.Errorf("归档插件目录项无效：%s", entry.Name())
+			}
 			continue
 		}
 		// Read metadata only. A valid host plugin is inapplicable regardless
 		// of whether runtime policy would permit executing its program.
-		m, err := hostbridge.LoadManifest(filepath.Join(plugins, entry.Name()))
-		if errors.Is(err, os.ErrNotExist) {
+		m, err := hostbridge.LoadCatalogManifest(root, entry.Name())
+		if errors.Is(err, os.ErrNotExist) && filepath.Base(plugins) != "plugins-removed" {
 			continue
 		}
 		if err != nil {
 			return nil, fmt.Errorf("无法确认插件 %s 的 Desktop 清单：%w", entry.Name(), err)
 		}
-		if m.Name != entry.Name() || m.Name == "use-cage" && m.Kind == hostbridge.KindGuest {
+		expected := m.Name
+		if filepath.Base(plugins) == "plugins-removed" {
+			suffix, ok := strings.CutPrefix(entry.Name(), m.Name+"-")
+			if _, parseErr := time.Parse(pluginArchiveTime, suffix); !ok || parseErr != nil {
+				return nil, fmt.Errorf("归档插件 %s 的清单标识不匹配", entry.Name())
+			}
+			expected = m.Name + "-" + suffix
+		}
+		if expected != entry.Name() || m.Name == "use-cage" && m.Kind == hostbridge.KindGuest {
 			return nil, fmt.Errorf("插件 %s 的清单标识不匹配", entry.Name())
 		}
 		if m.Kind != hostbridge.KindGuest || m.Contributes == nil {
@@ -368,14 +391,15 @@ func (a *localAccount) rotateLegacy(old []byte, password string, reset bool) (fr
 		// native recovery action may issue the next plaintext credential.
 		record.RecoveryReissueRequired = record.Recovery != nil || reset
 		record.Recovery = nil
-		if len(scopes) > 0 {
+		// An offline guest may still hold a recoverable batch even without any active scopes.
+		{
 			retired := base64.RawStdEncoding.AppendEncode(nil, old)
 			defer clear(retired)
 			sealed, err := sealAccountData(fresh, retiredDomain, retired)
 			if err != nil {
 				return err
 			}
-			record.DesktopMigration = &desktopMigration{Retired: sealed, Pending: scopes}
+			record.DesktopMigration = &desktopMigration{InventoryVersion: 1, Retired: sealed, Pending: scopes, Known: slices.Clone(scopes)}
 		}
 		var candidates [][]byte
 		for _, file := range []accountSecretFile{vaultFile, pluginFile} {

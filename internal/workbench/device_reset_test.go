@@ -18,6 +18,7 @@ import (
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/Lee-xeo/Claude-Cage/internal/guestprofile"
 	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/testutil"
 	"github.com/Lee-xeo/Claude-Cage/internal/vm"
 	"github.com/Lee-xeo/Claude-Cage/internal/vmname"
 	"github.com/lima-vm/lima/v2/pkg/guestidentity"
@@ -38,20 +39,7 @@ func waitDeviceResetJob(t *testing.T, s *Server) Job {
 }
 
 func TestDeviceResetPythonScript(t *testing.T) {
-	py := ""
-	for _, candidate := range []string{"python3", "python"} {
-		resolved, err := exec.LookPath(candidate)
-		if err != nil {
-			continue
-		}
-		if exec.Command(resolved, "-c", "import sys; raise SystemExit(0 if sys.version_info[0] == 3 else 1)").Run() == nil {
-			py = resolved
-			break
-		}
-	}
-	if py == "" {
-		t.Skip("python3 not found")
-	}
+	py := testutil.Python3(t)
 	cmd := exec.Command(py, "-m", "unittest", "device_reset_test.py")
 	out, err := cmd.CombinedOutput()
 	if err != nil {

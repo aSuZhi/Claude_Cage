@@ -1,19 +1,49 @@
-import importlib.util
 import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
 
-SPEC = importlib.util.spec_from_file_location("device_reset", Path(__file__).with_name("device_reset.py"))
-MOD = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(MOD)
+from types import ModuleType
+from contextlib import nullcontext
+
+MOD = ModuleType("device_reset")
+here = Path(__file__).parent
+exec(compile((here/"device_reset_files.py").read_bytes(), "device_reset_files.py", "exec"), MOD.__dict__)
+exec(compile((here/"device_reset.py").read_bytes(), "device_reset.py", "exec"), MOD.__dict__)
+if os.name == "nt":
+    from device_reset_testfs import WindowsFDs
+    MOD.os = WindowsFDs()
+    MOD.rename_unused = MOD.os.rename_unused
+    MOD.mount_id = lambda fd: 1
+
+
+def fixture_anchor(tmp):
+    # Only the disposable mount point is supplied by the test. All ownership,
+    # no-follow traversal, pinning and checks below it run as shipped.
+    from contextlib import ExitStack, contextmanager
+    @contextmanager
+    def anchor(path, uid, ancestor_uid, *, create=False, private=False, gid=None):
+        parts = path.relative_to(tmp).parts
+        fd = MOD.os.open(str(tmp), MOD.os.O_RDONLY | MOD.os.O_DIRECTORY | MOD.os.O_NOFOLLOW)
+        with ExitStack() as stack:
+            stack.callback(MOD.os.close, fd)
+            parent = MOD.Directory(fd)
+            for name in parts[:-1]:
+                parent = stack.enter_context(parent.child(name, ancestor_uid))
+            yield stack.enter_context(parent.child(parts[-1], uid, create=create, private=private, gid=gid))
+    return anchor
 
 
 class DeviceResetTest(unittest.TestCase):
     def setUp(self):
+        if os.name == "nt":
+            fake = WindowsFDs()
+            self.enterContext(mock.patch.object(MOD, "os", fake))
+            self.enterContext(mock.patch.object(MOD, "rename_unused", fake.rename_unused))
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
+        self.enterContext(mock.patch.object(MOD, "anchored", fixture_anchor(root)))
         self.work_home = root / "home" / "alex42"
         self.browser_home = root / "home" / "robin19"
         self.etc_dir = root / "etc"
@@ -185,35 +215,156 @@ class DeviceResetTest(unittest.TestCase):
         self.assertFalse((self.work_home / ".local" / "share" / "desktop-profiles").exists())
         self.assertFalse((self.work_home / ".local" / "share" / "keyrings").exists())
 
+    def directory_link(self, target, link):
+        if os.name == "nt":
+            import subprocess
+            subprocess.run(["cmd.exe","/d","/c","mklink","/J",str(link),str(target)], check=True, capture_output=True)
+        else:
+            link.symlink_to(target, target_is_directory=True)
+
+    def test_backup_root_substitution_is_refused(self):
+        outside = Path(self.tmp.name)/"unrelated"
+        outside.mkdir()
+        (outside/"sentinel").write_text("unchanged")
+        for root in (self.resetter.recovery_root,self.resetter.legacy_root):
+            self.directory_link(outside, root)
+            try:
+                with self.assertRaises((MOD.Refused,OSError)):
+                    self.resetter.reset({"items":["claude_desktop"]})
+                self.assertTrue((self.work_home/".local/share/keyrings/login.keyring").exists())
+                self.assertEqual([f.name for f in outside.iterdir()],["sentinel"])
+            finally:
+                if os.name == "nt":
+                    os.rmdir(root)
+                else:
+                    root.unlink()
+
+    @unittest.skipUnless(os.name == "nt" or os.geteuid() == 0, "requires distinct fixture owners")
+    def test_legacy_metadata_and_every_payload_owner_checked_before_import(self):
+        from contextlib import ExitStack
+        user, browser, other = 18430, 18431, 18432
+        if os.name != "nt":
+            import pwd
+            unprivileged = [a.pw_uid for a in pwd.getpwall() if a.pw_uid != 0]
+            user, browser, other = list(dict.fromkeys(unprivileged))[:3]
+            Path(self.tmp.name).chmod(0o755)
+        def owner(path, uid):
+            if os.name == "nt":
+                MOD.os.owners[path.stat().st_ino] = uid
+            else:
+                os.chown(path,uid,uid)
+        with ExitStack() as fixtures:
+            if os.name == "nt":
+                fixtures.enter_context(mock.patch.object(MOD,"file_identity",lambda uid:nullcontext()))
+            self.resetter.owners = {self.work_home:user,self.browser_home:browser}
+            for home, uid in self.resetter.owners.items():
+                for obj in [home,*home.rglob("*")]:
+                    owner(obj, uid)
+            batch = self.resetter.reset({"items":["browser_profile","claude_desktop"]})["batch_id"]
+            legacy = self.resetter.legacy_root
+            self.resetter.recovery_root.rename(legacy)
+            bucket = legacy/batch/"browser_profile"
+            nested = bucket/"0/Default/Cookies"
+            manifest = legacy/batch/"manifest.json"
+            for obj, wrong, previous in ((legacy,other,0), (legacy/batch,other,0), (manifest,other,0),
+                                         (bucket/"0",user,browser),(nested,0,browser),(nested,other,browser)):
+                owner(obj,wrong)
+                with self.subTest(path=obj.name,uid=wrong), self.assertRaises((MOD.Refused,OSError)):
+                    self.resetter.restore(batch)
+                self.assertTrue(nested.exists())
+                self.assertFalse((self.browser_home/"profile").exists())
+                owner(obj,previous)
+            self.directory_link(self.etc_dir,bucket/"0/Default/link")
+            try:
+                with self.assertRaises((MOD.Refused,OSError)):
+                    self.resetter.restore(batch)
+            finally:
+                link=bucket/"0/Default/link"
+                if os.name=="nt": os.rmdir(link)
+                else: link.unlink()
+            # Both trusted metadata owners occurred in older deployments.
+            owner(legacy/batch,user)
+            owner(manifest,user)
+            result = self.resetter.restore(batch)
+            self.assertEqual(result["status"],"ok")
+            self.assertFalse(legacy.exists())
+            self.assertEqual((self.browser_home/"profile/Default/Cookies").read_bytes(),b"cookie-data")
+
+
     def test_stop_guest_services_includes_claude_desktop_and_account_units(self):
-        live = MOD.DeviceResetter(
-            self.work_home,
-            self.browser_home,
-            etc_dir=self.etc_dir,
-            dbus_dir=self.dbus_dir,
-            ext_root=self.ext_root,
-            live_system=True,
-        )
-        valid_unit = f"desktop-{'a' * 24}.service"
-        invalid_unit = "desktop-not-valid.service"
+        live = self.resetter
+        live.live_system = True
+        valid = "desktop-" + "a"*24 + ".service"
         calls = []
-
-        def fake_run(cmd, **kwargs):
+        def systemctl(*cmd, **opts):
             calls.append(cmd)
-            if cmd[:2] == ["systemctl", "list-units"]:
-                return mock.Mock(stdout=f"{valid_unit} loaded active running Account Desktop\n{invalid_unit} loaded active running Bad\n")
-            return mock.Mock(stdout="")
+            if cmd[0] == "list-units":
+                return mock.Mock(stdout=valid+" loaded active running Test\n")
+            return mock.Mock(returncode=0, stdout="LoadState=loaded\nActiveState=inactive\nMainPID=0\nControlPID=0\nControlGroup=\n")
+        with mock.patch.object(live, "systemctl", side_effect=systemctl), mock.patch.object(live,"lifecycle_lock",return_value=nullcontext()):
+            with live.stopped(mock.Mock(names=lambda: [])):
+                pass
+        stopped = next(cmd for cmd in calls if cmd[0]=="stop")
+        self.assertIn(valid,stopped)
+        self.assertIn("cage-claude-desktop.service",stopped)
+        self.assertIn("cage-browser.service",stopped)
 
-        with mock.patch.object(MOD.subprocess, "run", side_effect=fake_run):
-            live.stop_guest_services()
+    def test_restore_reserves_instance_found_only_in_batch(self):
+        live = self.resetter
+        batch = live.reset({"items":["claude_desktop"]})["batch_id"]
+        instance = "b"*24
+        profile = self.work_home/".local/share/desktop-profiles"/instance
+        held = []
+        def writers(*args):
+            self.assertIn("desktop-" + instance, held)
+            self.assertFalse(profile.exists())
+        def unit_lock(name, parent):
+            from contextlib import contextmanager
+            @contextmanager
+            def hold():
+                held.append(name)
+                try:
+                    yield
+                finally:
+                    held.remove(name)
+            return hold()
+        with mock.patch.object(live,"live_system",True), mock.patch.object(live,"units",return_value=[]), \
+             mock.patch.object(live,"unit_state",return_value=(True,True)), mock.patch.object(live,"lock_store"), \
+             mock.patch.object(live,"bulk_lock",return_value=nullcontext(mock.Mock(names=lambda:[]))), \
+             mock.patch.object(live,"lifecycle_lock",side_effect=unit_lock), mock.patch.object(live,"check_writers",side_effect=writers):
+            self.assertEqual(live.restore(batch)["status"], "ok")
+        self.assertTrue(profile.is_dir())
+        self.assertEqual(held, [])
 
-        stop_calls = [c for c in calls if c[:2] == ["systemctl", "stop"]]
-        self.assertEqual(len(stop_calls), 1)
-        stopped = stop_calls[0][2:]
-        self.assertIn("cage-claude-desktop", stopped)
-        self.assertIn(valid_unit, stopped)
-        self.assertNotIn(invalid_unit, stopped)
-        self.assertIn("cage-browser", stopped)
+    def test_manager_failure_precedes_every_move(self):
+        batch = self.resetter.reset({"items":["editor_state"]})["batch_id"]
+        for action in ("reset","restore"):
+            for failure in ("list-units","stop","timeout","active","child","writer"):
+                calls = []
+                def runner(cmd, **kwargs):
+                    calls.append(cmd[1])
+                    stdout = ""
+                    if cmd[1] == "stop" and failure == "timeout":
+                        raise MOD.subprocess.TimeoutExpired(cmd,55)
+                    if cmd[1] == "show":
+                        active = "active" if failure == "active" else "inactive"
+                        pid = 45 if failure == "child" else 0
+                        stdout = f"LoadState=loaded\nActiveState={active}\nMainPID={pid}\nControlPID=0\nControlGroup=\n"
+                    return mock.Mock(returncode=int(cmd[1] == failure),stdout=stdout)
+                with self.subTest(action=action, failure=failure), mock.patch.object(self.resetter,"live_system",True), \
+                        mock.patch.object(self.resetter,"bulk_lock", return_value=nullcontext(mock.Mock(names=lambda:[]))), \
+                        mock.patch.object(self.resetter,"lifecycle_lock",return_value=nullcontext()), \
+                        mock.patch.object(self.resetter,"lock_store"), \
+                        mock.patch.object(MOD.subprocess,"run",side_effect=runner), \
+                        mock.patch.object(self.resetter,"check_writers",side_effect=MOD.Refused("busy") if failure=="writer" else None):
+                    with self.assertRaises((MOD.Refused,MOD.subprocess.TimeoutExpired)):
+                        if action == "reset":
+                            self.resetter.reset({"items":["claude_desktop"]})
+                        else:
+                            self.resetter.restore(batch)
+                    self.assertTrue((self.work_home/".local/share/keyrings/login.keyring").is_file())
+                    self.assertFalse((self.work_home/".local/share/code-server").exists())
+                self.assertEqual(len(self.resetter.list_batches()),1)
 
 
 if __name__ == "__main__":

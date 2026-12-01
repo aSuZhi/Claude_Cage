@@ -38,16 +38,21 @@ def target(scope):
 
 
 def lifecycle(unit):
-    # The control shell opens fd 8 on the same protected lock as every launcher.
-    bulk = os.stat("/run/cage-desktop-lock.all", follow_symlinks=False)
-    if not stat.S_ISDIR(bulk.st_mode) or bulk.st_uid or bulk.st_mode & 0o022 or not os.path.samestat(os.fstat(7), bulk):
-        raise ValueError("invalid bulk Desktop lock")
-    fcntl.flock(7, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    st = os.fstat(8)
-    named = os.stat("/run/cage-desktop-lock." + unit, follow_symlinks=False)
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid or st.st_mode & 0o022 or not os.path.samestat(st, named):
-        raise ValueError("invalid Desktop lifecycle lock")
-    fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    base = "/run/cage-desktop-locks"
+    parent = os.open(base, DIR_FLAGS)
+    try:
+        gid = os.getgid()  # fixed control worker runs with the work account's primary GID
+        def protected(st):
+            return stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and st.st_gid == gid and stat.S_IMODE(st.st_mode) == 0o750
+        if not protected(os.fstat(parent)):
+            raise ValueError("invalid Desktop lock directory")
+        for fd, name, mode in [(7, "all", fcntl.LOCK_SH), (8, unit, fcntl.LOCK_EX)]:
+            st = os.fstat(fd)
+            if not protected(st) or not os.path.samestat(st, os.stat(name, dir_fd=parent, follow_symlinks=False)):
+                raise ValueError("invalid Desktop lifecycle lock")
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+    finally:
+        os.close(parent)
 
 
 def stopped(unit):

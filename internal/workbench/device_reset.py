@@ -3,6 +3,7 @@
 Only main() chooses production roots on the guest. Requests select opaque target
 IDs and validated public identifiers, never arbitrary paths or shell commands.
 """
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
@@ -14,13 +15,17 @@ import sys
 import time
 import uuid
 
+# The shipped isolated interpreter receives device_reset_files inline. Local
+# test and maintenance imports can also load the adjacent source module.
+if "Directory" not in globals():
+    from device_reset_files import Directory, Refused, anchored, discard, move_entry, relative_parent, rename_unused, walk_entry
+
 BATCH_RE = re.compile(r"^[0-9a-f]{32}\Z")
 HOST_RE = re.compile(r"^[A-Za-z](?:[A-Za-z0-9-]{0,13}[A-Za-z0-9])?\Z")
 MACHINE_ID_RE = re.compile(r"^[0-9a-f]{32}\Z")
 MAC_RE = re.compile(r"^[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}\Z")
 EXT_SUFFIX_RE = re.compile(r"^[a-f0-9]{16}\Z")
 ACCOUNT_DESKTOP_UNIT_RE = re.compile(r"^desktop-[0-9a-f]{24}\.service\Z")
-SCAN_LIMIT = 50000
 
 TARGETS = [
     {
@@ -62,68 +67,6 @@ TARGETS = [
 TARGET_IDS = {t["id"] for t in TARGETS}
 
 
-class Refused(Exception):
-    pass
-
-
-def check_safe_path(path: Path, root: Path):
-    if not path.is_absolute() or ".." in path.parts:
-        raise Refused("unsafe_path")
-    try:
-        path.relative_to(root)
-    except ValueError:
-        raise Refused("unsafe_path")
-    cur = root
-    for part in path.relative_to(root).parts:
-        cur = cur / part
-        try:
-            info = cur.lstat()
-        except FileNotFoundError:
-            continue
-        if stat.S_ISLNK(info.st_mode):
-            raise Refused("unsafe_path")
-
-
-def measure_path(path: Path, root: Path):
-    check_safe_path(path, root)
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return 0, 0, False
-    if stat.S_ISLNK(info.st_mode):
-        raise Refused("unsafe_path")
-    if stat.S_ISREG(info.st_mode):
-        return info.st_size, 1, True
-    if not stat.S_ISDIR(info.st_mode):
-        return 0, 0, True
-    total_bytes = 0
-    total_files = 0
-    stack = [path]
-    seen = 0
-    while stack:
-        current = stack.pop()
-        try:
-            with os.scandir(current) as it:
-                for entry in it:
-                    seen += 1
-                    if seen > SCAN_LIMIT:
-                        return total_bytes, total_files, True
-                    try:
-                        st = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if stat.S_ISLNK(st.st_mode):
-                        continue
-                    if stat.S_ISDIR(st.st_mode):
-                        stack.append(Path(entry.path))
-                    elif stat.S_ISREG(st.st_mode):
-                        total_bytes += st.st_size
-                        total_files += 1
-        except OSError:
-            continue
-    return total_bytes, total_files, True
-
-
 def target_paths(work_home: Path, browser_home: Path):
     return {
         "browser_profile": [
@@ -161,23 +104,6 @@ def target_paths(work_home: Path, browser_home: Path):
     }
 
 
-def _rmtree_readonly(path: Path):
-    def _handle_error(func, target, _exc):
-        try:
-            parent = os.path.dirname(target)
-            if parent:
-                os.chmod(parent, os.stat(parent).st_mode | stat.S_IWUSR | stat.S_IXUSR)
-            if not os.path.islink(target):
-                mode = os.lstat(target).st_mode
-                extra = stat.S_IWUSR | (stat.S_IXUSR if stat.S_ISDIR(mode) else 0)
-                os.chmod(target, mode | extra)
-        except OSError:
-            pass
-        func(target)
-
-    shutil.rmtree(path, onerror=_handle_error)
-
-
 def read_text_safe(path: Path) -> str:
     try:
         return path.read_text(encoding="utf-8", errors="replace").strip()
@@ -201,119 +127,412 @@ class DeviceResetter:
         self.dbus_dir = dbus_dir
         self.ext_root = ext_root
         self.live_system = live_system
-        self.recovery_root = work_home / ".device-reset-recovery"
+        self.recovery_root = dbus_dir.parent / "cage-device-reset"
+        self.legacy_root = work_home / ".device-reset-recovery"
+        self.root_uid = os.geteuid()
+        self.root_gid = 0 if live_system else os.getgid()
+        if live_system:
+            import pwd
+            accounts = {Path(a.pw_dir): a for a in pwd.getpwall() if a.pw_uid > 0}
+            self.owners = {p: accounts[p].pw_uid for p in (work_home, browser_home)}
+            self.work_gid = accounts[work_home].pw_gid
+            if self.root_uid != 0 or len(set(self.owners.values())) != 2:
+                raise Refused("invalid_home_identity")
+        else:
+            self.owners = {p: self.root_uid for p in (work_home, browser_home)}
+            self.work_gid = os.getgid()
+
+    def lock_store(self, root):
+        import fcntl
+        fcntl.flock(root.fd, fcntl.LOCK_EX)
+
+    def home(self, path):
+        return anchored(path, self.owners[path], self.root_uid)
+
+    @contextmanager
+    def stores(self, create=False):
+        with ExitStack() as stack:
+            work = stack.enter_context(self.home(self.work_home))
+            try:
+                old = work.stat(self.legacy_root.name)
+            except FileNotFoundError:
+                old = None
+            try:
+                root = stack.enter_context(anchored(self.recovery_root, self.root_uid, self.root_uid,
+                                          private=True, gid=self.root_gid, create=create))
+            except FileNotFoundError:
+                if create:
+                    raise
+                root = None
+            roots = []
+            if root:
+                if self.live_system:
+                    self.lock_store(root)
+                roots.append((root, self.root_uid, False))
+                for name in root.names():
+                    if re.fullmatch(r"\.legacy-[a-f0-9]{32}", name):
+                        uid = self.control_owner(root, name, True)
+                        pinned = stack.enter_context(root.child(name, uid, private=True))
+                        roots.append((pinned, uid, True))
+            if old is not None:
+                if old.st_uid not in (self.root_uid, self.owners[self.work_home]):
+                    raise Refused("foreign_legacy_root")
+                legacy = stack.enter_context(work.child(self.legacy_root.name, old.st_uid, private=True))
+                if not os.path.samestat(old, os.fstat(legacy.fd)) or old.st_uid == self.root_uid and self.live_system and old.st_gid != 0:
+                    raise Refused("foreign_legacy_root")
+                roots.append((legacy, old.st_uid, True))
+            yield roots
+            # Bind successful inventories (including durable absence) to the
+            # names that are still visible at the end of the operation.
+            if old is None or legacy.name != self.legacy_root.name:
+                try:
+                    work.stat(self.legacy_root.name)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise Refused("legacy_root_changed")
+            else:
+                legacy.verify()
+            if root:
+                root.verify()
+            else:
+                with anchored(self.recovery_root.parent,self.root_uid,self.root_uid) as parent:
+                    try:
+                        parent.stat(self.recovery_root.name)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        raise Refused("recovery_root_changed")
+
+    def adopt_legacy(self, legacy, protected):
+        # Old sudo releases left root-private controls under a renameable
+        # HOME. Take custody only after full manifest validation and quiescence.
+        if legacy.name != self.legacy_root.name:
+            return
+        ids = set()
+        for st in walk_entry(legacy.parent, legacy.name):
+            if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+                raise Refused("linked_legacy_tree")
+            ids.add((st.st_dev, st.st_ino))
+        self.check_writers([str(self.legacy_root)], ids)
+        work, name = legacy.parent, legacy.name
+        imported = ".legacy-" + uuid.uuid4().hex
+        legacy.verify()
+        rename_unused(work.fd, name, protected.fd, imported)
+        legacy.parent, legacy.name = protected, imported
+        legacy.verify()
+        protected.sync()
+        work.sync()
+        with ExitStack() as check:
+            self.batches(check, [(legacy, os.fstat(legacy.fd).st_uid, True)])
+
+    def control_owner(self, parent, name, legacy):
+        uid = parent.stat(name).st_uid
+        if uid != self.root_uid and not (legacy and uid == self.owners[self.work_home]):
+            raise Refused("foreign_recovery_metadata")
+        return uid
+
+    def manifest(self, batch, owner, legacy):
+        data = batch.read_manifest(self.control_owner(batch, "manifest.json", legacy))
+        entries, ids = data.get("entries"), data.get("item_ids")
+        if (data.get("version") not in (1, 2) or not isinstance(entries, list) or len(entries) > 128
+                or not isinstance(ids, list) or any(i not in TARGET_IDS for i in ids)):
+            raise Refused("invalid_manifest")
+        stored, originals = set(), set()
+        for entry in entries:
+            kind, key = entry["item_id"], entry["stored"]
+            if kind not in ids or not re.fullmatch(re.escape(kind) + r"/[0-9]{1,3}", key):
+                raise Refused("invalid_manifest_entry")
+            root = {"work": self.work_home, "browser": self.browser_home}.get(entry["root"])
+            if (root, Path(entry["original"])) not in target_paths(self.work_home, self.browser_home)[kind]:
+                raise Refused("unknown_restore_target")
+            if key in stored or entry["original"] in originals:
+                raise Refused("duplicate_restore_target")
+            # Validate the entire payload, including hard-to-see nested
+            # entries. Privileged restore never takes ownership from a manifest.
+            bucket_owner = self.control_owner(batch, kind, legacy)
+            with batch.child(kind, bucket_owner, private=True) as bucket:
+                index = key.split("/")[1]
+                try:
+                    bucket.stat(index)
+                except FileNotFoundError:
+                    pass  # a durable move intent may still be at its original name
+                else:
+                    self.validate_payload(bucket, index, self.owners[root])
+            stored.add(key)
+            originals.add(entry["original"])
+        for name in batch.names():
+            if name == "manifest.json":
+                continue
+            if re.fullmatch(r"\.manifest-[0-9a-f]{32}", name) and not legacy:
+                st = batch.stat(name)
+                if st.st_uid != self.root_uid or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                    raise Refused("unsafe_manifest_stage")
+                continue
+            if name not in TARGET_IDS:
+                raise Refused("unlisted_batch_data")
+            with batch.child(name, self.control_owner(batch, name, legacy), private=True) as bucket:
+                if any(name + "/" + item not in stored for item in bucket.names()):
+                    raise Refused("unlisted_batch_payload")
+        if legacy or data["version"] == 1:
+            data.pop("key_generation", None)
+            data.pop("clean_scopes", None)
+        elif not isinstance(data.get("clean_scopes"), list) or any(not isinstance(s,str) or not re.fullmatch("default|account:[0-9a-f]{24}",s) for s in data["clean_scopes"]):
+            raise Refused("invalid_manifest_generation")
+        return data
+
+    def validate_payload(self, parent, name, owner):
+        for st in walk_entry(parent, name):
+            if st.st_uid != owner or not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+                raise Refused("foreign_or_linked_recovery_payload")
+
+    def batches(self, stack, roots):
+        found = {}
+        for root, owner, legacy in roots:
+            for name in root.names():
+                if not legacy and re.fullmatch(r"\.legacy-[0-9a-f]{32}", name):
+                    continue
+                if not BATCH_RE.fullmatch(name) or name in found:
+                    raise Refused("ambiguous_recovery_batch")
+                batch_owner = self.control_owner(root, name, legacy)
+                batch = stack.enter_context(root.child(name, batch_owner, private=True))
+                if not batch.names():
+                    batch.sync()
+                    continue
+                data = self.manifest(batch, batch_owner, legacy)
+                found[name] = (root, batch, batch_owner, data)
+        return found
 
     def list_batches(self):
-        batches = []
-        if not self.recovery_root.is_dir():
-            return batches
-        try:
-            entries = sorted(self.recovery_root.iterdir(), key=lambda p: p.name, reverse=True)
-        except OSError:
-            return batches
-        for entry in entries:
-            if not BATCH_RE.match(entry.name) or not entry.is_dir():
-                continue
-            manifest_path = entry / "manifest.json"
-            if not manifest_path.is_file():
-                continue
-            try:
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            items = manifest.get("entries") or []
-            if not items:
-                continue
-            total_bytes, _, _ = measure_path(entry, self.recovery_root)
-            batches.append({
-                "id": entry.name,
-                "created_at": int(manifest.get("created_at", 0)),
-                "count": len(manifest.get("item_ids") or []),
-                "item_ids": manifest.get("item_ids") or [],
-                "bytes": total_bytes,
-                "previous_hostname": manifest.get("previous_hostname", ""),
-            })
-        batches.sort(key=lambda b: b["created_at"], reverse=True)
-        return batches
+        result = []
+        with self.stores() as roots, ExitStack() as stack:
+            for name, (root, _, _, data) in self.batches(stack, roots).items():
+                if data["entries"]:
+                    size = sum(st.st_size for st in walk_entry(root, name) if stat.S_ISREG(st.st_mode))
+                    result.append(dict(id=name, created_at=int(data["created_at"]), count=len(data["item_ids"]),
+                                       item_ids=data["item_ids"], bytes=size, previous_hostname=data["previous_hostname"]))
+        return sorted(result, key=lambda b: b["created_at"], reverse=True)
 
     def inspect(self):
         mapping = target_paths(self.work_home, self.browser_home)
         items = []
         for spec in TARGETS:
-            total_bytes = 0
-            total_files = 0
-            present = False
-            for root, path in mapping[spec["id"]]:
+            size, files, present = 0, 0, False
+            for path_root, path in mapping[spec["id"]]:
                 try:
-                    b, f, exists = measure_path(path, root)
-                except Refused:
+                    with self.home(path_root) as base, relative_parent(base, path.relative_to(path_root).parts, self.owners[path_root]) as (parent, name):
+                        for st in walk_entry(parent, name):
+                            if not stat.S_ISLNK(st.st_mode):
+                                present = True
+                            if stat.S_ISREG(st.st_mode):
+                                files += 1
+                                size += st.st_size
+                except FileNotFoundError:
                     continue
-                if exists:
-                    present = True
-                    total_bytes += b
-                    total_files += f
-            items.append({
-                **spec,
-                "present": present,
-                "bytes": total_bytes,
-                "files": total_files,
-            })
-        hostname = read_text_safe(self.etc_dir / "hostname")
-        mid = read_text_safe(self.etc_dir / "machine-id")
-        mid_prefix = mid[:8] if len(mid) >= 8 else ""
-        return {
-            "version": 1,
-            "hostname": hostname,
-            "machine_id_prefix": mid_prefix,
-            "items": items,
-            "batches": self.list_batches(),
-        }
+            items.append(dict(spec, bytes=size, files=files, present=present))
+        return dict(version=1, hostname=read_text_safe(self.etc_dir/"hostname"),
+                    machine_id_prefix=read_text_safe(self.etc_dir/"machine-id")[:8], items=items,
+                    batches=self.list_batches())
 
-    def _list_account_desktop_services(self):
+    def instance_ids(self, directory):
+        ids = set()
+        for name in directory.names():
+            if re.fullmatch("[0-9a-f]{24}", name):
+                with directory.child(name, self.owners[self.work_home]):
+                    ids.add(name)
+        return ids
+
+    def active_instances(self):
+        ids = set()
+        with self.home(self.work_home) as home:
+            uid = self.owners[self.work_home]
+            for name in ("desktop-profiles", "desktop-apps"):
+                try:
+                    with relative_parent(home, (".local","share",name), uid) as (parent, leaf):
+                        with parent.child(leaf, uid) as profiles:
+                            ids.update(self.instance_ids(profiles))
+                except FileNotFoundError:
+                    continue
+        return ids
+
+    def archived_collection(self, base, parts):
+        with ExitStack() as stack:
+            parent = base
+            for name in parts:
+                try:
+                    parent = stack.enter_context(parent.child(name, self.owners[self.work_home]))
+                except FileNotFoundError:
+                    parent.sync()
+                    try:
+                        parent.stat(name)
+                    except FileNotFoundError:
+                        return False
+                    raise Refused("archived_collection_changed")
+            parent.sync()
+            # An interrupted conversion may have durably saved only its
+            # recovery name. It remains an unresolved collection too.
+            return any(n == "login.keyring" or n.startswith(".cage-rekey-") for n in parent.names())
+
+    def saved_scopes(self, batch, owner, data, *, collections_only=False):
+        scopes = set()
+        for entry in data["entries"]:
+            if entry["item_id"] != "claude_desktop":
+                continue
+            path = Path(entry["original"])
+            if path.name not in ("keyrings", "desktop-profiles"):
+                continue
+            kind, index = entry["stored"].split("/")
+            with batch.child(kind, self.control_owner(batch, kind, data.get("version") == 1 or "key_generation" not in data), private=True) as bucket:
+                try:
+                    with bucket.child(index, self.owners[self.work_home]) as contents:
+                        if path.name == "keyrings":
+                            if not collections_only or self.archived_collection(contents, ()):
+                                scopes.add("default")
+                        else:
+                            for name in self.instance_ids(contents):
+                                parts = (name,"home",".local","share","keyrings")
+                                if not collections_only or self.archived_collection(contents, parts):
+                                    scopes.add("account:" + name)
+                        contents.sync()
+                except FileNotFoundError:
+                    # An intent is synced before moving a source, or it may
+                    # already have been restored. Verify the absence itself.
+                    try:
+                        bucket.stat(index)
+                    except FileNotFoundError:
+                        bucket.sync()
+                    else:
+                        raise
+        return scopes
+
+    def history(self, request):
+        generation, only = request.get("generation"), request.get("batch", "")
+        if not isinstance(generation, str) or not re.fullmatch("[0-9a-f]{64}", generation):
+            raise Refused("invalid_generation")
+        scopes = set()
+        with self.bulk_lock(), self.stores() as roots, ExitStack() as stack:
+            batches = self.batches(stack, roots)
+            if only and only not in batches:
+                raise Refused("batch_not_found")
+            for name, (_, batch, owner, data) in batches.items():
+                if not only or name == only:
+                    stored = self.saved_scopes(batch, owner, data, collections_only=True)
+                    if data.get("key_generation") == generation:
+                        stored.difference_update(data["clean_scopes"])
+                    scopes.update(stored)
+                    batch.sync()
+            for root, _, _ in roots:
+                root.sync()
+            # Persist both parent names, including a confirmed missing root.
+            with self.home(self.work_home) as home:
+                home.sync()
+            with anchored(self.recovery_root.parent, self.root_uid, self.root_uid) as parent:
+                parent.sync()
+        return dict(version=1, generation=generation, batch=only, scopes=sorted(scopes))
+
+    def systemctl(self, *args, allowed=(0,)):
+        proc = subprocess.run(["/usr/bin/systemctl", *args], capture_output=True, text=True,
+                              timeout=55, stdin=subprocess.DEVNULL)
+        if proc.returncode not in allowed:
+            raise Refused("systemctl_failed:" + args[0])
+        return proc
+
+    def units(self):
+        listing = self.systemctl("list-units", "--all", "--type=service", "--no-legend", "--plain", "desktop-*.service")
+        return sorted({fields[0] for line in listing.stdout.splitlines()
+                       if (fields := line.split()) and ACCOUNT_DESKTOP_UNIT_RE.fullmatch(fields[0])})
+
+    def unit_state(self, name):
+        proc = self.systemctl("show", "--all", "--property=LoadState,ActiveState,MainPID,ControlPID,ControlGroup", name, allowed=(0, 4))
+        fields = dict(line.split("=", 1) for line in proc.stdout.splitlines())
+        missing = fields.get("LoadState") == "not-found"
+        if (proc.returncode and not missing or fields.get("LoadState") not in ("loaded", "masked", "not-found")
+                or not fields.get("ActiveState")):
+            raise Refused("unknown_unit_state:" + name)
+        quiet = fields["ActiveState"] in ("inactive", "failed")
+        if name.endswith(".service") and not missing:
+            quiet = quiet and "ControlGroup" in fields and fields.get("MainPID") == "0" and fields.get("ControlPID") == "0"
+        elif any(fields.get(k, "0") != "0" for k in ("MainPID", "ControlPID")):
+            quiet = False
+        group = fields.get("ControlGroup", "")
+        if group and quiet:
+            if not group.startswith("/") or ".." in Path(group).parts:
+                raise Refused("invalid_unit_cgroup")
+            try:
+                events = (Path("/sys/fs/cgroup") / group[1:] / "cgroup.events").read_text().splitlines()
+                quiet = "populated 0" in events
+            except FileNotFoundError:
+                if (Path("/sys/fs/cgroup") / group[1:]).exists():
+                    raise Refused("cannot_check_unit_cgroup")
+        if missing and not quiet:
+            raise Refused("inconsistent_missing_unit")
+        return missing, quiet
+
+    @contextmanager
+    def lifecycle_lock(self, name, parent):
+        import fcntl
+        if name != "all" and name != "cage-claude-desktop" and not ACCOUNT_DESKTOP_UNIT_RE.fullmatch(name + ".service"):
+            raise Refused("invalid_lock_name")
         try:
-            proc = subprocess.run(
-                [
-                    "systemctl",
-                    "list-units",
-                    "--type=service",
-                    "--state=running,activating,reloading",
-                    "--no-legend",
-                    "--plain",
-                    "desktop-*.service",
-                ],
-                check=False,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-        except OSError:
-            return []
-        units = []
-        for line in (proc.stdout or "").splitlines():
-            parts = line.split()
-            if parts and ACCOUNT_DESKTOP_UNIT_RE.match(parts[0]):
-                units.append(parts[0])
-        return units
+            os.mkdir(name, 0o750, dir_fd=parent.fd)
+        except FileExistsError:
+            created = False
+        else:
+            created = True
+        # Parent is root-owned and inaccessible to other Guest users.
+        with parent.child(name, 0) as lock:
+            if created:
+                os.fchown(lock.fd, 0, self.work_gid)
+                os.fchmod(lock.fd, 0o750)
+            st = os.fstat(lock.fd)
+            if st.st_uid != 0 or st.st_gid != self.work_gid or stat.S_IMODE(st.st_mode) != 0o750:
+                raise Refused("unsafe_desktop_lock")
+            fcntl.flock(lock.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
 
-    def stop_guest_services(self):
+    @contextmanager
+    def bulk_lock(self):
         if not self.live_system:
+            yield None
             return
-        services = [
-            "cage-claude-desktop",
-            *self._list_account_desktop_services(),
-            "cage-browser",
-            "cage-window-manager",
-            "cage-display",
-            "cage-display-governor",
-            "cage-webvnc.socket",
-            "cage-webvnc",
-            "cage-editor.socket",
-            "cage-editor-forward",
-            "cage-editor",
-            "cage-audio.socket",
-            "cage-audio",
-        ]
-        subprocess.run(["systemctl", "stop", *services], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with anchored(Path("/run/cage-desktop-locks"), 0, 0, gid=self.work_gid) as locks:
+            if stat.S_IMODE(os.fstat(locks.fd).st_mode) != 0o750:
+                raise Refused("unsafe_lock_directory")
+            with self.lifecycle_lock("all", locks):
+                yield locks
+
+    @contextmanager
+    def stopped(self, locks, restoring=()):
+        if not self.live_system:
+            yield
+            return
+        instances = set(self.units())
+        # Transient units disappear after exit. An older profile, including
+        # one present only in a batch, may never have acquired a new-style lock.
+        for instance in self.active_instances().union(restoring):
+            instances.add("desktop-" + instance + ".service")
+        instances.update(name + ".service" for name in locks.names() if ACCOUNT_DESKTOP_UNIT_RE.fullmatch(name + ".service"))
+        services = ["cage-claude-desktop.service", *sorted(instances), "cage-webvnc.socket", "cage-editor.socket",
+                    "cage-audio.socket", *[n + ".service" for n in ("cage-browser", "cage-window-manager",
+                    "cage-display-governor", "cage-webvnc", "cage-editor-forward", "cage-editor", "cage-audio", "cage-display")]]
+        loaded = [name for name in services if not self.unit_state(name)[0]]
+        if loaded:
+            self.systemctl("stop", *loaded)
+        with ExitStack() as stack:
+            for name in ["cage-claude-desktop.service", *sorted(instances)]:
+                stack.enter_context(self.lifecycle_lock(name.removesuffix(".service"), locks))
+            observed = set(self.units())
+            observed.update("desktop-" + name + ".service" for name in self.active_instances())
+            if observed - instances or any(not self.unit_state(name)[1] for name in services):
+                raise Refused("desktop_still_active")
+            yield
+
+    def check_writers(self, paths, identities):
+        if self.live_system and paths:
+            checker = {"__name__": "device_reset_writer_check"}
+            exec(WRITER_CHECK, checker)
+            checker["verify_procfs"]()
+            checker["check_users"]("/proc", tuple(paths), os.getpid(), identities)
 
     def rotate_os_identity(self, hostname: str, machine_id: str, old_mac: str, new_mac: str, old_ext_suffix: str):
         if hostname:
@@ -384,209 +603,216 @@ class DeviceResetter:
             if self.live_system and shutil.which("ssh-keygen"):
                 subprocess.run(["ssh-keygen", "-A"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    def _write_manifest(self, batch_dir, previous_hostname, item_ids, entries):
-        manifest = {
-            "version": 1,
-            "created_at": int(time.time()),
-            "previous_hostname": previous_hostname,
-            "item_ids": list(item_ids),
-            "entries": list(entries),
-        }
-        manifest_path = batch_dir / "manifest.json"
-        tmp = batch_dir / "manifest.json.tmp"
-        tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp, manifest_path)
-
-    def reset(self, request: dict):
-        selected = request.get("items") or []
-        if not isinstance(selected, list) or any(not isinstance(i, str) or i not in TARGET_IDS for i in selected):
-            raise Refused("invalid_items")
-        irreversible = bool(request.get("irreversible", False))
-        rotate_os = bool(request.get("rotate_os", False))
-        hostname = str(request.get("hostname") or "")
-        machine_id = str(request.get("machine_id") or "")
-        old_mac = str(request.get("old_mac") or "")
-        new_mac = str(request.get("new_mac") or "")
-        old_ext_suffix = str(request.get("old_extension_suffix") or "")
-
-        previous_hostname = read_text_safe(self.etc_dir / "hostname")
-        self.stop_guest_services()
-
+    def preflight(self, selected, stack, *, stored=None):
         mapping = target_paths(self.work_home, self.browser_home)
-        batch_id = ""
-        batch_dir = None
-        manifest_entries = []
-        moved_item_ids = []
-        outcomes = []
-        had_failure = False
-
-        if selected and not irreversible:
-            batch_id = uuid.uuid4().hex
-            self.recovery_root.mkdir(parents=True, exist_ok=True)
-            try:
-                os.chmod(self.recovery_root, 0o700)
-            except OSError:
-                pass
-            batch_dir = self.recovery_root / batch_id
-            batch_dir.mkdir(parents=True, exist_ok=True)
-            try:
-                os.chmod(batch_dir, 0o700)
-            except OSError:
-                pass
-
-        for item_id in selected:
-            item_changed = False
-            item_error = ""
-            for idx, (root, path) in enumerate(mapping[item_id]):
-                try:
-                    check_safe_path(path, root)
-                except Refused:
-                    item_error = "目录包含不安全链接，已跳过"
-                    had_failure = True
+        plans, paths, identities, skipped = [], [], set(), {}
+        for kind in selected:
+            for index, (home, path) in enumerate(mapping[kind]):
+                if stored is not None and str(path) not in stored:
                     continue
-                if not path.exists():
-                    continue
+                uid = self.owners[home]
+                base = stack.enter_context(self.home(home))
+                parts = path.relative_to(home).parts
+                paths.append(str(path))
                 try:
-                    st = path.lstat()
-                    if irreversible:
-                        if stat.S_ISDIR(st.st_mode):
-                            _rmtree_readonly(path)
-                        else:
-                            path.unlink()
-                    else:
-                        dest_rel = f"{item_id}/{idx}"
-                        dest = batch_dir / dest_rel
-                        dest.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.move(str(path), str(dest))
-                        manifest_entries.append({
-                            "item_id": item_id,
-                            "stored": dest_rel,
-                            "original": str(path),
-                            "root": "browser" if root == self.browser_home else "work",
-                            "uid": st.st_uid,
-                            "gid": st.st_gid,
-                        })
-                        # Persist after every move so an interrupted reset (kill,
-                        # power loss) still leaves a restorable batch.
-                        if item_id not in moved_item_ids:
-                            moved_item_ids.append(item_id)
-                        self._write_manifest(batch_dir, previous_hostname, moved_item_ids, manifest_entries)
-                    item_changed = True
-                except OSError as exc:
-                    item_error = f"清理未完成：{exc.strerror or exc}"
-                    had_failure = True
-            if item_changed and item_id not in moved_item_ids:
-                moved_item_ids.append(item_id)
-            outcomes.append({
-                "id": item_id,
-                "status": "error" if item_error else ("cleaned" if item_changed else "absent"),
-                "reason": item_error or ("已清理" if item_changed else "未发现数据"),
-            })
-
-        if batch_dir is not None:
-            if manifest_entries:
-                self._write_manifest(batch_dir, previous_hostname, moved_item_ids, manifest_entries)
-            else:
-                shutil.rmtree(batch_dir, ignore_errors=True)
-                batch_id = ""
-
-        os_rotated = False
-        if rotate_os:
-            self.rotate_os_identity(hostname, machine_id, old_mac, new_mac, old_ext_suffix)
-            os_rotated = True
-
-        new_mid = read_text_safe(self.etc_dir / "machine-id")
-        return {
-            "status": "partial" if had_failure else "ok",
-            "batch_id": batch_id,
-            "irreversible": irreversible,
-            "os_rotated": os_rotated,
-            "hostname": read_text_safe(self.etc_dir / "hostname"),
-            "machine_id_prefix": new_mid[:8] if len(new_mid) >= 8 else "",
-            "outcomes": outcomes,
-        }
-
-    def restore(self, batch_id: str):
-        if not isinstance(batch_id, str) or not BATCH_RE.match(batch_id):
-            raise Refused("invalid_batch")
-        batch_dir = self.recovery_root / batch_id
-        check_safe_path(batch_dir, self.recovery_root)
-        manifest_path = batch_dir / "manifest.json"
-        if not manifest_path.is_file():
-            raise Refused("batch_not_found")
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        entries = manifest.get("entries") or []
-        remaining = []
-        outcomes = []
-        had_partial = False
-        self.stop_guest_services()
-
-        for entry in entries:
-            orig = Path(entry["original"])
-            root = self.browser_home if entry.get("root") == "browser" else self.work_home
-            stored = batch_dir / entry["stored"]
-            try:
-                check_safe_path(orig, root)
-                check_safe_path(stored, batch_dir)
-            except Refused:
-                had_partial = True
-                remaining.append(entry)
-                outcomes.append({"id": entry["item_id"], "status": "skipped", "reason": "目标路径不安全，已跳过"})
-                continue
-            if not stored.exists():
-                continue
-            if orig.exists():
-                had_partial = True
-                remaining.append(entry)
-                outcomes.append({"id": entry["item_id"], "status": "skipped", "reason": "原位置已存在新数据，恢复不会覆盖；原恢复副本已保留"})
-                continue
-            try:
-                orig.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(stored), str(orig))
-                if hasattr(os, "geteuid") and os.geteuid() == 0:
+                    parent, leaf = stack.enter_context(relative_parent(base, parts, uid))
+                    original = parent.stat(leaf)
+                except FileNotFoundError:
+                    parent, original = None, None
+                if original is not None:
+                    if original.st_uid != uid or not (stat.S_ISDIR(original.st_mode) or stat.S_ISREG(original.st_mode)):
+                        if stored is not None:
+                            raise Refused("unsafe_restore_target")
+                        skipped[kind] = "目标目录或文件的身份不安全"
+                        continue
+                    for st in walk_entry(parent, leaf):
+                        if st.st_uid != uid or not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+                            raise Refused("foreign_or_linked_profile_payload")
+                        identities.add((st.st_dev, st.st_ino))
+                if stored is not None:
+                    bucket, source, display = stored[str(path)]
+                    paths.append(display)
                     try:
-                        os.chown(orig, int(entry["uid"]), int(entry["gid"]))
-                    except OSError:
-                        pass
-                outcomes.append({"id": entry["item_id"], "status": "restored", "reason": "已恢复"})
-            except OSError as exc:
-                had_partial = True
-                remaining.append(entry)
-                outcomes.append({"id": entry["item_id"], "status": "error", "reason": f"恢复失败：{exc.strerror or exc}"})
+                        source_stat = bucket.stat(source)
+                    except FileNotFoundError:
+                        if original is None:
+                            raise Refused("missing_recovery_data")
+                        bucket.sync()
+                        parent.sync()
+                        continue
+                    if source_stat.st_uid != uid or not (stat.S_ISREG(source_stat.st_mode) or stat.S_ISDIR(source_stat.st_mode)):
+                        raise Refused("unsafe_recovery_data_owner")
+                    for st in walk_entry(bucket, source):
+                        if st.st_uid != uid or not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+                            raise Refused("foreign_or_linked_recovery_payload")
+                        identities.add((st.st_dev, st.st_ino))
+                elif original is None:
+                    continue
+                plans.append((kind, index, base, home, path, parts, parent, original))
+        self.check_writers(paths, identities)
+        return plans, skipped
 
-        if remaining:
-            manifest["entries"] = remaining
-            manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-        else:
-            shutil.rmtree(batch_dir, ignore_errors=True)
-        return {
-            "status": "partial" if had_partial else "ok",
-            "batch_id": batch_id,
-            "outcomes": outcomes,
-        }
+    def reset(self, request):
+        selected = request.get("items", [])
+        if not isinstance(selected, list) or any(i not in TARGET_IDS for i in selected) or len(set(selected)) != len(selected):
+            raise Refused("invalid_items")
+        irreversible = bool(request.get("irreversible"))
+        rotate = bool(request.get("rotate_os"))
+        identity = [str(request.get(k) or "") for k in ("hostname", "machine_id", "old_mac", "new_mac", "old_extension_suffix")]
+        for value, pattern in zip(identity, (HOST_RE, MACHINE_ID_RE, MAC_RE, MAC_RE, EXT_SUFFIX_RE)):
+            if value and not pattern.fullmatch(value):
+                raise Refused("invalid_device_identity")
+        generation = request.get("generation", "")
+        clean = request.get("clean_scopes", [])
+        if (generation and not re.fullmatch("[0-9a-f]{64}", generation) or not isinstance(clean, list)
+                or any(not re.fullmatch("default|account:[0-9a-f]{24}", s) for s in clean)):
+            raise Refused("invalid_scope_generation")
+        with self.bulk_lock() as locks, self.stopped(locks), ExitStack() as stack:
+            plans, skipped = self.preflight(selected, stack)
+            batch_id, batch = "", None
+            data = dict(version=2, created_at=int(time.time()), previous_hostname=read_text_safe(self.etc_dir/"hostname"),
+                        item_ids=[], entries=[], key_generation=generation, clean_scopes=clean)
+            if plans and not irreversible:
+                roots = stack.enter_context(self.stores(create=True))
+                root = next(r for r, _, legacy in roots if not legacy)
+                # Reject ambiguous or damaged previous batches before publishing another.
+                self.batches(stack, roots)
+                batch_id = uuid.uuid4().hex
+                os.mkdir(batch_id, 0o700, dir_fd=root.fd)
+                batch = stack.enter_context(root.child(batch_id, self.root_uid, private=True))
+                batch.write_manifest(data, self.root_uid)
+            moved = set()
+            for kind, index, _, home, path, parts, parent, original in plans:
+                if not os.path.samestat(original, parent.stat(parts[-1])):
+                    raise Refused("reset_source_changed")
+                if irreversible:
+                    discard(parent, parts[-1], self.owners[home])
+                else:
+                    with batch.child(kind, self.root_uid, private=True, create=True) as bucket:
+                        data["entries"].append(dict(item_id=kind, stored=f"{kind}/{index}", original=str(path),
+                                                    root="browser" if home == self.browser_home else "work",
+                                                    uid=original.st_uid, gid=original.st_gid))
+                        if kind not in data["item_ids"]:
+                            data["item_ids"].append(kind)
+                        # Journal the intended movement first. A crash on either
+                        # side of renameat2 leaves one unambiguous recoverable name.
+                        batch.write_manifest(data, self.root_uid)
+                        move_entry(parent, parts[-1], bucket, str(index), self.owners[home])
+                moved.add(kind)
+            if rotate:
+                self.rotate_os_identity(*identity)
+            outcomes = [dict(id=i, status="error" if i in skipped else "cleaned" if i in moved else "absent",
+                             reason=skipped.get(i, "已清理" if i in moved else "未发现数据")) for i in selected]
+            return dict(status="partial" if skipped else "ok", batch_id=batch_id, irreversible=irreversible,
+                        os_rotated=rotate, hostname=read_text_safe(self.etc_dir/"hostname"),
+                        machine_id_prefix=read_text_safe(self.etc_dir/"machine-id")[:8], outcomes=outcomes)
 
-    def delete_batch(self, batch_id: str):
-        if not isinstance(batch_id, str) or not BATCH_RE.match(batch_id):
+    def restore(self, batch_id, generation=None, approved=None):
+        if not isinstance(batch_id, str) or not BATCH_RE.fullmatch(batch_id):
             raise Refused("invalid_batch")
-        batch_dir = self.recovery_root / batch_id
-        check_safe_path(batch_dir, self.recovery_root)
-        if batch_dir.exists():
-            shutil.rmtree(batch_dir)
-        return {"status": "ok", "batch_id": batch_id}
+        with self.bulk_lock() as locks, self.stores(create=True) as roots, ExitStack() as stack:
+            batches = self.batches(stack, roots)
+            if batch_id not in batches:
+                raise Refused("batch_not_found")
+            root, batch, owner, data = batches[batch_id]
+            saved = self.saved_scopes(batch, owner, data)
+            restoring = {s.removeprefix("account:") for s in saved if s.startswith("account:")}
+            stack.enter_context(self.stopped(locks, restoring))
+            if saved != self.saved_scopes(batch, owner, data):
+                raise Refused("restore_instances_changed")
+            if generation is not None:
+                returning = self.saved_scopes(batch, owner, data, collections_only=True)
+                if generation == data.get("key_generation"):
+                    returning.difference_update(data["clean_scopes"])
+                if not isinstance(approved, list) or set(approved) != returning:
+                    raise Refused("restore_generation_changed")
+            by_path, stored = {}, {}
+            for entry in data["entries"]:
+                kind, index = entry["stored"].split("/")
+                bucket = stack.enter_context(batch.child(kind, self.control_owner(batch, kind, root.name != self.recovery_root.name), private=True))
+                by_path[entry["original"]] = entry
+                display = (self.legacy_root if root.name == self.legacy_root.name else
+                           self.recovery_root/root.name if root.name.startswith(".legacy-") else self.recovery_root)
+                stored[entry["original"]] = (bucket, index, str(display/batch_id/kind/index))
+            plans, _ = self.preflight(data["item_ids"], stack, stored=stored)
+            if root.name == self.legacy_root.name:
+                self.adopt_legacy(root, roots[0][0])
+                if data != self.manifest(batch, owner, True):
+                    raise Refused("legacy_manifest_changed")
+            remaining, outcomes = [], []
+            for kind, _, base, home, path, parts, _, orig in plans:
+                if orig is not None:
+                    remaining.append(by_path[str(path)])
+                    outcomes.append(dict(id=kind, status="skipped", reason="原位置已存在新数据，恢复副本已保留"))
+                    continue
+                bucket, index, _ = stored[str(path)]
+                with relative_parent(base, parts, self.owners[home], create=True) as (dest, name):
+                    move_entry(bucket, index, dest, name, self.owners[home])
+                outcomes.append(dict(id=kind, status="restored", reason="已恢复"))
+            data["entries"] = remaining
+            batch.write_manifest(data, owner)
+            if not remaining:
+                self.finish_batch(root, batch, batch_id)
+            return dict(status="partial" if remaining else "ok", batch_id=batch_id, outcomes=outcomes)
 
+    def finish_batch(self, root, batch, batch_id):
+        # Never recursively discard an unlisted recovery copy. Only
+        # the user's explicit delete operation may discard payloads.
+        for name in batch.names():
+            if name in TARGET_IDS:
+                os.rmdir(name, dir_fd=batch.fd)
+            elif re.fullmatch(r"\.manifest-[0-9a-f]{32}", name) and not root.name.startswith(".legacy-"):
+                st = batch.stat(name)
+                if st.st_uid != self.root_uid or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                    raise Refused("unsafe_manifest_stage")
+                os.unlink(name, dir_fd=batch.fd)
+            elif name != "manifest.json":
+                raise Refused("unlisted_batch_data")
+        os.unlink("manifest.json", dir_fd=batch.fd)
+        batch.verify()
+        os.rmdir(batch_id, dir_fd=root.fd)
+        root.sync()
+        if root.name.startswith(".legacy-") and not root.names():
+            root.verify()
+            os.rmdir(root.name, dir_fd=root.parent.fd)
+            root.parent.sync()
+
+    def delete_batch(self, batch_id):
+        if not isinstance(batch_id, str) or not BATCH_RE.fullmatch(batch_id):
+            raise Refused("invalid_batch")
+        with self.bulk_lock(), self.stores(create=True) as roots, ExitStack() as stack:
+            batches = self.batches(stack, roots)
+            if batch_id in batches:
+                root, batch, owner, data = batches[batch_id]
+                if root.name == self.legacy_root.name:
+                    self.adopt_legacy(root, roots[0][0])
+                    if data != self.manifest(batch, owner, True):
+                        raise Refused("legacy_manifest_changed")
+                for entry in list(data["entries"]):
+                    kind, index = entry["stored"].split("/")
+                    home = self.browser_home if entry["root"] == "browser" else self.work_home
+                    with batch.child(kind, self.control_owner(batch, kind, root.name != self.recovery_root.name), private=True) as bucket:
+                        try:
+                            bucket.stat(index)
+                        except FileNotFoundError:
+                            bucket.sync()
+                        else:
+                            discard(bucket, index, self.owners[home])
+                    data["entries"].remove(entry)
+                    batch.write_manifest(data, owner)
+                self.finish_batch(root, batch, batch_id)
+            return dict(status="ok", batch_id=batch_id)
 
 def dispatch(resetter: DeviceResetter, request: dict):
     action = request.get("action")
     if action == "inspect":
         return resetter.inspect()
+    if action == "keyring_history":
+        return resetter.history(request)
     if action == "reset":
         return resetter.reset(request)
     if action == "restore":
-        return resetter.restore(request.get("batch", ""))
+        return resetter.restore(request.get("batch", ""), request.get("generation"), request.get("restore_scopes"))
     if action == "delete_batch":
         return resetter.delete_batch(request.get("batch", ""))
     raise Refused("invalid_action")
@@ -604,27 +830,7 @@ def main():
     try:
         request = json.loads(sys.stdin.read() or "{}")
         resetter = DeviceResetter(work_home, browser_home, live_system=True)
-        if request.get("action") in ("reset", "restore"):
-            # Bulk operations can stop multiple Desktops and move their homes.
-            # Exclude every per-instance start, stop and rekey until completion.
-            import fcntl
-            lock = "/run/cage-desktop-lock.all"
-            try:
-                os.mkdir(lock, 0o755)
-                os.chmod(lock, 0o755)
-            except FileExistsError:
-                pass
-            fd = os.open(lock, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
-                st = os.fstat(fd)
-                if st.st_uid != 0 or st.st_mode & 0o022:
-                    raise Refused("unsafe_desktop_lock")
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                result = dispatch(resetter, request)
-            finally:
-                os.close(fd)
-        else:
-            result = dispatch(resetter, request)
+        result = dispatch(resetter, request)
         sys.stdout.write(json.dumps(result, ensure_ascii=False))
         return 0
     except Refused as exc:

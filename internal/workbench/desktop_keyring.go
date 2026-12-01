@@ -13,6 +13,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"slices"
 	"strconv"
 	"strings"
@@ -174,7 +175,7 @@ func rewrapLoginKeyring(raw, old, next []byte) ([]byte, error) {
 type keyringTransfer func(ctx context.Context, scope, expected string, replacement []byte) ([]byte, error)
 
 func (s *Server) desktopPassword(ctx context.Context, scope string) ([]byte, error) {
-	return s.account.desktopKey(ctx, scope, s.transferDesktopKeyring)
+	return s.account.desktopKey(ctx, scope, s.transferDesktopKeyring, s.keyringHistory)
 }
 
 func (s *Server) transferDesktopKeyring(ctx context.Context, scope, expected string, next []byte) ([]byte, error) {
@@ -198,10 +199,22 @@ func (s *Server) transferDesktopKeyring(ctx context.Context, scope, expected str
 	return out, nil
 }
 
-func (a *localAccount) desktopKey(ctx context.Context, scope string, transfer keyringTransfer) ([]byte, error) {
+type keyringHistory func(context.Context, string, string) ([]string, error)
+
+func (a *localAccount) desktopKey(ctx context.Context, scope string, transfer keyringTransfer, history keyringHistory) ([]byte, error) {
+	var key []byte
+	err := host.WithPrivateLock(a.path+".desktop-history.lock", func() (err error) {
+		key, err = a.migrateActiveDesktop(ctx, scope, transfer, history)
+		return err
+	})
+	return key, err
+}
+
+func (a *localAccount) migrateActiveDesktop(ctx context.Context, scope string, transfer keyringTransfer, history keyringHistory) ([]byte, error) {
 	a.mu.Lock()
 	var retired, key []byte
 	var epoch context.Context
+	var checkHistory bool
 	err := a.withDiskRecord(func() error {
 		var err error
 		key, err = a.scopedKeyLocked(scope)
@@ -209,8 +222,11 @@ func (a *localAccount) desktopKey(ctx context.Context, scope string, transfer ke
 			return err
 		}
 		epoch = a.epoch
-		if m := a.record.DesktopMigration; m != nil && slices.Contains(m.Pending, scope) {
-			retired, err = openAccountData(a.key, retiredDomain, m.Retired)
+		if m := a.record.DesktopMigration; m != nil {
+			checkHistory = len(m.Pending) == 0
+			if slices.Contains(m.Pending, scope) {
+				retired, err = openAccountData(a.key, retiredDomain, m.Retired)
+			}
 		}
 		return err
 	})
@@ -219,7 +235,7 @@ func (a *localAccount) desktopKey(ctx context.Context, scope string, transfer ke
 		clear(key)
 		return nil, err
 	}
-	if retired == nil {
+	if retired == nil && !checkHistory {
 		return key, nil
 	}
 	defer clear(retired)
@@ -227,15 +243,11 @@ func (a *localAccount) desktopKey(ctx context.Context, scope string, transfer ke
 	defer cancel()
 	stop := context.AfterFunc(epoch, cancel)
 	defer stop()
-	err = migrateDesktopKeyring(ctx, scope, retired, key, transfer)
+	if retired != nil {
+		err = migrateDesktopKeyring(ctx, scope, retired, key, transfer)
+	}
 	if err == nil {
-		a.mu.Lock()
-		if a.epoch != epoch || epoch.Err() != nil {
-			err = errors.New("账户已锁定，请重新登录")
-		} else {
-			err = a.forgetDesktopScopeLocked(scope)
-		}
-		a.mu.Unlock()
+		err = a.settleDesktopScope(ctx, epoch, scope, history)
 	}
 	if err != nil {
 		clear(key)
@@ -293,6 +305,13 @@ func migrateDesktopKeyring(ctx context.Context, scope string, retired, key []byt
 
 func (s *Server) confirmDesktopDeletion(ctx context.Context, scope string) error {
 	a := s.account
+	return host.WithPrivateLock(a.path+".desktop-history.lock", func() error {
+		return s.confirmDesktopAbsent(ctx, scope)
+	})
+}
+
+func (s *Server) confirmDesktopAbsent(ctx context.Context, scope string) error {
+	a := s.account
 	a.mu.Lock()
 	pending := a.record != nil && a.record.DesktopMigration != nil && slices.Contains(a.record.DesktopMigration.Pending, scope)
 	epoch := a.epoch
@@ -311,32 +330,47 @@ func (s *Server) confirmDesktopDeletion(ctx context.Context, scope string) error
 	if token != "absent" {
 		return errors.New("删除后仍存在 Desktop 密钥环，已保留迁移凭据")
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.epoch != epoch || epoch == nil || epoch.Err() != nil {
-		return errors.New("账户已锁定，请重新登录")
-	}
-	return a.forgetDesktopScopeLocked(scope)
+	return a.settleDesktopScope(ctx, epoch, scope, s.keyringHistory)
 }
 
-func (a *localAccount) forgetDesktopScopeLocked(scope string) error {
-	if a.record == nil || a.record.DesktopMigration == nil {
-		return nil
+// The history lock spans the Guest receipt and the host commit. An explicit
+// restore uses the same lock and first journals every returning legacy scope.
+func (a *localAccount) settleDesktopScope(ctx, epoch context.Context, scope string, history keyringHistory) error {
+	a.mu.Lock()
+	if a.record == nil || a.record.DesktopMigration == nil || a.epoch != epoch || epoch == nil || epoch.Err() != nil {
+		a.mu.Unlock()
+		return errors.New("账户已锁定或迁移代际已更新")
 	}
 	m := *a.record.DesktopMigration
-	i := slices.Index(m.Pending, scope)
-	if i < 0 {
+	pending := slices.DeleteFunc(slices.Clone(m.Pending), func(v string) bool { return v == scope })
+	generation := a.batchGenerationLocked()
+	a.mu.Unlock()
+	var archived []string
+	if len(pending) == 0 {
+		if history == nil {
+			return errors.New("未确认历史恢复批次，已保留迁移凭据")
+		}
+		var err error
+		archived, err = history(ctx, generation, "")
+		if err != nil {
+			return err
+		}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.epoch != epoch || epoch.Err() != nil {
+		return errors.New("账户已锁定，请重新登录")
+	}
+	r := *a.record
+	m.Known = append(slices.Clone(m.Known), m.Pending...)
+	slices.Sort(m.Known)
+	m.Known = slices.Compact(m.Known)
+	m.Pending = pending
+	r.DesktopMigration = &m
+	if len(pending) == 0 && len(archived) == 0 {
+		r.DesktopMigration = nil
+	} else if slices.Equal(a.record.DesktopMigration.Pending, pending) {
 		return nil
 	}
-	m.Pending = slices.Delete(slices.Clone(m.Pending), i, i+1)
-	r := *a.record
-	r.DesktopMigration = &m
-	if len(m.Pending) == 0 {
-		r.DesktopMigration = nil
-	}
-	if err := a.saveRecord(&r); err != nil {
-		return err
-	}
-	a.record = &r
-	return nil
+	return a.saveRecord(&r)
 }

@@ -9,8 +9,8 @@ import (
 	"strconv"
 )
 
-func recoveryIssuer(action string) bool {
-	return action == "create" || action == "recovery-generate" || action == "recovery-reset"
+func nativeRecoveryAction(action string) bool {
+	return action == "create" || action == "recovery-generate" || action == "recovery-reset" || action == "recovery-confirm"
 }
 
 // Older workloads could attach a long-lived credential to an ordinary unlock.
@@ -48,15 +48,15 @@ func (s *Server) accountAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	action := r.PathValue("action")
-	if action != "create" && action != "unlock" && action != "profile" && action != "password" && action != "lock" && action != "logout" && action != "suspend" && action != "device-enroll" && action != "device-revoke" && action != "device-unlock" && action != "recovery-generate" && action != "recovery-reset" {
+	if action != "create" && action != "unlock" && action != "profile" && action != "password" && action != "lock" && action != "logout" && action != "suspend" && action != "device-enroll" && action != "device-revoke" && action != "device-unlock" && action != "recovery-generate" && action != "recovery-reset" && action != "recovery-confirm" {
 		http.NotFound(w, r)
 		return
 	}
-	if recoveryIssuer(action) && !s.hasNativeControlView(r) {
+	if nativeRecoveryAction(action) && !s.hasNativeControlView(r) {
 		http.Error(w, "请在 Cage 原生桌面窗口管理恢复密钥", http.StatusForbidden)
 		return
 	}
-	if action != "create" && action != "unlock" && action != "device-unlock" && action != "recovery-reset" {
+	if action != "create" && action != "unlock" && action != "device-unlock" && action != "recovery-reset" && action != "recovery-confirm" {
 		if _, ok := s.account.accessFor(s.hasTrustedView(r), false); !ok {
 			s.account.markMissingAccount(w)
 			http.Error(w, "请先解锁 Cage", http.StatusLocked)
@@ -72,6 +72,7 @@ func (s *Server) accountAction(w http.ResponseWriter, r *http.Request) {
 		Password        string           `json:"password"`
 		ConfirmPassword string           `json:"confirm_password"`
 		OldPassword     string           `json:"old_password"`
+		Generation      string           `json:"recovery_generation"`
 		RecoveryKey     string           `json:"recovery_key"`
 		Avatar          string           `json:"avatar"`
 		Kind            string           `json:"kind"`
@@ -103,6 +104,8 @@ func (s *Server) accountAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		recoveryKey, err = s.account.createAccount(input.Username, input.Password, input.Avatar)
+	case "recovery-confirm":
+		err = s.account.confirmRecovery(input.Generation)
 	case "recovery-generate":
 		recoveryKey, err = s.account.generateRecovery(input.Password)
 	case "recovery-reset":
@@ -155,7 +158,8 @@ func (s *Server) accountAction(w http.ResponseWriter, r *http.Request) {
 		jsonReply(w, struct {
 			accountView
 			RecoveryKey string `json:"recovery_key"`
-		}{s.accountView(r), recoveryKey})
+			Generation  string `json:"recovery_generation"`
+		}{s.accountView(r), recoveryKey, recoveryGeneration(recoveryKey)})
 		return
 	}
 	s.accountStatus(w, r)

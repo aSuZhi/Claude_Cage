@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -62,6 +63,7 @@ type localAccount struct {
 }
 
 type accountView struct {
+	RecoveryDeliveryPending bool              `json:"recovery_delivery_pending,omitempty"`
 	RecoveryReissueRequired bool              `json:"recovery_reissue_required,omitempty"`
 	RecoveryReady           bool              `json:"recovery_ready"`
 	TrustedLocal            bool              `json:"trusted_local,omitempty"`
@@ -99,7 +101,7 @@ func (a *localAccount) readRecordLocked() error {
 	if device := record.TrustedUnlock; device != nil && (len(device.ID) != 64 || !validTrustedID(device.ID) || len(device.Nonce) != 12 || len(device.SealedKey) != 48 || record.TrustedDevice != "") {
 		return errors.New("本机信任记录损坏，请从备份恢复")
 	}
-	if record.Recovery != nil && (len(record.Recovery.Nonce) != 12 || len(record.Recovery.SealedKey) != 48) {
+	if record.Recovery != nil && (len(record.Recovery.Nonce) != 12 || len(record.Recovery.SealedKey) != 48 || record.Recovery.Generation != "" && !validClaudeSubject(record.Recovery.Generation)) {
 		return errors.New("账户恢复记录损坏，请从备份恢复；已有数据未修改")
 	}
 	for kind, device := range record.Devices {
@@ -112,7 +114,24 @@ func (a *localAccount) readRecordLocked() error {
 	}
 	a.diskDigest = sha256.Sum256(b)
 	a.record = &record
-	return a.finishRekeyLocked()
+	if err := a.finishRekeyLocked(); err != nil {
+		return err
+	}
+	// Older v2 controllers only recorded installed, still-pending scopes.
+	// While their retired envelope still exists, inventory both catalogs.
+	if m := a.record.DesktopMigration; m != nil && m.InventoryVersion == 0 {
+		scopes, err := legacyDesktopScopes(filepath.Dir(a.path))
+		if err != nil {
+			return err
+		}
+		scopes = append(scopes, m.Pending...)
+		slices.Sort(scopes)
+		next := *a.record
+		scopes = slices.Compact(scopes)
+		next.DesktopMigration = &desktopMigration{InventoryVersion: 1, Retired: m.Retired, Pending: scopes, Known: slices.Clone(scopes)}
+		return a.publishRecord(&next)
+	}
+	return nil
 }
 
 func validAccountName(name string) error {
@@ -193,6 +212,7 @@ func (a *localAccount) viewFor(desktop bool) accountView {
 	v := accountView{Exists: a.record != nil, Unlocked: len(a.key) == 32 && (!a.trustedSession || desktop)}
 	v.DeviceBinding = fmtAccountBinding(a.path)
 	if a.record != nil {
+		v.RecoveryDeliveryPending = a.record.RecoveryReissueRequired && a.record.Recovery != nil && a.record.Recovery.Generation != ""
 		v.RecoveryReady = a.record.Recovery != nil && !a.record.RecoveryReissueRequired
 		v.RecoveryReissueRequired = a.record.RecoveryReissueRequired
 		v.TrustedLocal = a.record.TrustedDevice != ""
