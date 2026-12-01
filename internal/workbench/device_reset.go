@@ -1086,8 +1086,9 @@ func (s *Server) executeLimaRebuild(ctx context.Context, nextProfile *guestprofi
 
 type rebuildContainerRuntime interface {
 	archiveContainerRuntime
-	RestoreArchive(context.Context, string) error
-	PrepareFresh(context.Context, *guestprofile.Profile, *guestidentity.Identity, io.Writer) error
+	RestoreArchiveReplacing(context.Context, string, string, string) error
+	StopIfCurrent(context.Context, string) error
+	PrepareFresh(context.Context, *guestprofile.Profile, *guestidentity.Identity, io.Writer) (string, error)
 	DeleteArchive(context.Context, string) error
 }
 
@@ -1119,21 +1120,34 @@ func (s *Server) executeContainerRebuild(ctx context.Context, env rebuildContain
 	}
 	profileDst := filepath.Join(archiveDir, "guest-profile.json")
 
+	var createdID string
+	startAttempted := false
 	rollback := func(cause error) error {
 		s.setMessage("新容器重建未完成，正在自动回滚原容器…")
-		_ = s.hookStopEnv()
 		back, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 		active, activeErr := env.State(back)
 		archived, archiveErr := env.ArchiveContainerID(back, manifest.ID)
 		var restoreErr error
 		if activeErr == nil && archiveErr == nil && archived == current.ContainerID {
-			restoreErr = env.RestoreArchive(back, manifest.ID)
+			if createdID == "" {
+				restoreErr = env.RestoreIntoVacantName(back, manifest.ID, current.ContainerID)
+			} else {
+				if active.Running && active.ContainerID == createdID {
+					restoreErr = env.StopIfCurrent(back, createdID)
+				}
+				if restoreErr == nil {
+					restoreErr = env.RestoreArchiveReplacing(back, manifest.ID, current.ContainerID, createdID)
+				}
+			}
 			active, activeErr = env.State(back)
 			archived, archiveErr = env.ArchiveContainerID(back, manifest.ID)
 		}
 		if restoreErr != nil || activeErr != nil || archiveErr != nil || !active.Exists || active.Running || active.ContainerID != current.ContainerID || archived != "" {
 			return errors.Join(cause, errors.New("原容器复位未确认，已保留归档"), activeErr, archiveErr, restoreErr)
+		}
+		if startAttempted {
+			s.disconnectEnvironmentClients()
 		}
 		if manifest.HasGuestProfile {
 			err = movePath(profileDst, profileSrc)
@@ -1165,9 +1179,11 @@ func (s *Server) executeContainerRebuild(ctx context.Context, env rebuildContain
 	}
 
 	s.setMessage("正在基于固定基础镜像创建全新容器环境…")
-	if err := env.PrepareFresh(ctx, nextProfile, nextIdentity, nil); err != nil {
+	createdID, err = env.PrepareFresh(ctx, nextProfile, nextIdentity, nil)
+	if err != nil {
 		return rollback(fmt.Errorf("创建新容器失败：%w", err))
 	}
+	startAttempted = true
 	startErr := s.hookStartEnv(false)
 	var netErr networkCheckError
 	if startErr != nil && !errors.As(startErr, &netErr) {

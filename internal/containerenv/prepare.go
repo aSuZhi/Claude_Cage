@@ -95,23 +95,37 @@ func (r *Runtime) Prepare(ctx context.Context, log io.Writer) error {
 	if err := identity.Validate(); err != nil {
 		return err
 	}
-	if _, err := r.output(ctx, r.createArguments(identity)...); err != nil {
-		return err
-	}
-	container, err = r.inspectContainer(ctx)
-	if err != nil {
-		return err
-	}
-	if err := checkCreatedContainer(container, identity); err != nil {
-		return err
-	}
-	if err := r.recordStorage(ctx, container.ID); err != nil {
+	if _, err := r.createStopped(ctx, identity); err != nil {
 		return err
 	}
 	if log != nil {
 		fmt.Fprintln(log, "Cage container prepared with a persistent filesystem and no default network.")
 	}
 	return nil
+}
+
+// The engine's create receipt identifies the new filesystem, even if a later
+// inspection or the storage.json commit fails. A name lookup cannot supply it.
+func (r *Runtime) createStopped(ctx context.Context, identity *guestidentity.Identity) (string, error) {
+	receipt, err := r.output(ctx, r.createArguments(identity)...)
+	if err != nil {
+		return "", err
+	}
+	id := strings.TrimSpace(string(receipt))
+	if len(id) != 64 || strings.Trim(id, "0123456789abcdef") != "" {
+		return "", errors.New("容器引擎未返回完整的新建容器 ID")
+	}
+	container, err := r.inspectContainer(ctx)
+	if err != nil {
+		return id, err
+	}
+	if container == nil || container.ID != id || strings.TrimPrefix(container.Name, "/") != r.Name() {
+		return id, errors.New("活动容器与本次新建容器的身份不一致")
+	}
+	if err := checkCreatedContainer(container, identity); err != nil {
+		return id, err
+	}
+	return id, r.recordStorage(ctx, id)
 }
 
 func (r *Runtime) recordStorage(ctx context.Context, containerID string) error {

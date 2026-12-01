@@ -25,13 +25,22 @@ type memoryArchiveRuntime struct {
 
 type lostRebuildReceipt struct {
 	memoryArchiveRuntime
-	cancel context.CancelFunc
-	lost   bool
+	cancel  context.CancelFunc
+	lost    bool
+	running bool
+	removed []string
+	stopped []string
 }
 
 func (r *lostRebuildReceipt) ArchiveCurrentIf(ctx context.Context, id, original string) (string, error) {
 	if _, err := r.memoryArchiveRuntime.ArchiveCurrentIf(ctx, id, original); err != nil {
 		return "", err
+	}
+	if strings.HasPrefix(r.mode, "create-") {
+		return id, nil
+	}
+	if r.mode == "occupied" {
+		r.active = "C"
 	}
 	r.lost = true
 	r.cancel()
@@ -41,7 +50,9 @@ func (r *lostRebuildReceipt) State(ctx context.Context) (containerenv.State, err
 	if r.lost && (ctx.Err() != nil || r.mode == "state-failure") {
 		return containerenv.State{}, errors.New("state unavailable")
 	}
-	return r.memoryArchiveRuntime.State(ctx)
+	st, err := r.memoryArchiveRuntime.State(ctx)
+	st.Running = r.running
+	return st, err
 }
 func (r *lostRebuildReceipt) ArchiveContainerID(ctx context.Context, id string) (string, error) {
 	if r.lost && (ctx.Err() != nil || r.mode == "archive-failure") {
@@ -49,23 +60,53 @@ func (r *lostRebuildReceipt) ArchiveContainerID(ctx context.Context, id string) 
 	}
 	return r.memoryArchiveRuntime.ArchiveContainerID(ctx, id)
 }
-func (r *lostRebuildReceipt) RestoreArchive(ctx context.Context, id string) error {
+func (r *lostRebuildReceipt) RestoreIntoVacantName(ctx context.Context, id, expected string) error {
 	if r.mode == "false-success" {
 		return nil
 	}
-	return r.RestoreIntoVacantName(ctx, id, "A")
+	return r.memoryArchiveRuntime.RestoreIntoVacantName(ctx, id, expected)
 }
-func (*lostRebuildReceipt) PrepareFresh(context.Context, *guestprofile.Profile, *guestidentity.Identity, io.Writer) error {
-	panic("unexpected guest creation after a lost reply")
+func (r *lostRebuildReceipt) RestoreArchiveReplacing(ctx context.Context, id, expected, allowed string) error {
+	if r.active != "" {
+		if r.active != allowed || allowed == "" || r.running {
+			return errors.New("unapproved displacement")
+		}
+		r.removed = append(r.removed, r.active)
+		r.active = ""
+	}
+	return r.RestoreIntoVacantName(ctx, id, expected)
+}
+func (r *lostRebuildReceipt) StopIfCurrent(_ context.Context, id string) error {
+	r.stopped = append(r.stopped, id)
+	if r.active != id {
+		return errors.New("unapproved stop")
+	}
+	r.running = false
+	return nil
+}
+func (r *lostRebuildReceipt) PrepareFresh(context.Context, *guestprofile.Profile, *guestidentity.Identity, io.Writer) (string, error) {
+	r.active = "N"
+	switch r.mode {
+	case "create-occupied":
+		r.names["moved-N"], r.active = "N", "C"
+	case "create-running":
+		r.running = true
+		return "N", nil
+	case "create-storage":
+	default:
+		panic("unexpected guest creation after a lost reply")
+	}
+	return "N", errors.New("storage.json failed after create")
 }
 func (*lostRebuildReceipt) DeleteArchive(context.Context, string) error { panic("unexpected deletion") }
 
 func TestContainerRebuildVerifiesLostRenameReceipt(t *testing.T) {
 	const id = "ab123456"
-	for _, mode := range []string{"compensate", "state-failure", "archive-failure", "false-success", "profile-sync"} {
+	for _, mode := range []string{"compensate", "state-failure", "archive-failure", "false-success", "profile-sync", "occupied", "create-storage", "create-occupied", "create-running"} {
 		t.Run(mode, func(t *testing.T) {
 			s := testServer(t)
-			s.deviceReset.stopEnv = func() error { return nil }
+			s.deviceReset.stopEnv = func() error { t.Fatal("rollback stopped the active name without an ID"); return nil }
+			s.deviceReset.startEnv = func(bool) error { return errors.New("start failed") }
 			p, err := guestprofile.Create(s.profile, guestprofile.Options{Hostname: "ORIGINAL"})
 			if err != nil {
 				t.Fatal(err)
@@ -87,11 +128,22 @@ func TestContainerRebuildVerifiesLostRenameReceipt(t *testing.T) {
 			if err = s.executeContainerRebuild(ctx, engine, p, deviceResetSummary{}, manifest, false); err == nil {
 				t.Fatal("lost reply was reported as success")
 			}
-			if !engine.lost {
+			if !strings.HasPrefix(mode, "create-") && !engine.lost {
 				t.Fatal("did not reach the engine rename")
 			}
+			if mode == "occupied" || mode == "create-occupied" {
+				if engine.active != "C" || engine.names[id] != "A" || len(engine.removed) != 0 || len(engine.stopped) != 0 {
+					t.Fatalf("unrelated container affected: %+v", engine)
+				}
+			}
+			if mode == "create-running" && !slices.Equal(engine.stopped, []string{"N"}) {
+				t.Fatal("incorrect stop", engine.stopped)
+			}
 			dir := filepath.Join(s.deviceResetArchivesRoot(), id)
-			if mode == "compensate" {
+			if mode == "compensate" || mode == "create-storage" || mode == "create-running" {
+				if mode != "compensate" && !slices.Equal(engine.removed, []string{"N"}) {
+					t.Fatal("incorrect displacement", engine.removed)
+				}
 				if engine.active != "A" || len(engine.names) != 0 || !slices.Equal(engine.restores, []string{"A"}) {
 					t.Fatalf("wrong final engine state: %+v", engine)
 				}

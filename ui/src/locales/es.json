@@ -1,4 +1,7 @@
 {
+  "脱离的存储副本": "Copia de almacenamiento desvinculada",
+  "目录存在": "El directorio existe",
+  "未找到目录": "No se encontró el directorio",
   "注销备份记录": "Quitar el registro de la copia",
   "请确认已从原磁盘手动删除 {0} 中的备份。注销记录后，Cage 可能清除该备份所需的旧密钥。": "Confirme que eliminó manualmente del disco original la copia ubicada en {0}. Al quitar el registro, Cage podría eliminar la clave antigua necesaria para esa copia.",
   "旧备份未登记目录身份，请核对路径后手动清理。": "No se registró la identidad del directorio de esta copia antigua. Compruebe la ruta antes de eliminarla manualmente.",

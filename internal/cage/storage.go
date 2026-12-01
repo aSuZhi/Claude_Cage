@@ -20,12 +20,14 @@ import (
 )
 
 type StorageLocation struct {
-	Directory        string `json:"directory"`
-	Custom           bool   `json:"custom"`
-	HasEnvironment   bool   `json:"has_environment"`
-	Backup           string `json:"backup,omitempty"`
-	BackupManual     bool   `json:"backup_manual,omitempty"`
-	BackupUnregister bool   `json:"backup_unregister,omitempty"`
+	Directory        string              `json:"directory"`
+	Custom           bool                `json:"custom"`
+	HasEnvironment   bool                `json:"has_environment"`
+	Backup           string              `json:"backup,omitempty"`
+	BackupManual     bool                `json:"backup_manual,omitempty"`
+	BackupUnregister bool                `json:"backup_unregister,omitempty"`
+	BackupCopies     []StorageBackupView `json:"backup_copies,omitempty"`
+	BackupError      string              `json:"backup_error,omitempty"`
 	// Missing marks a custom directory deleted while its parent remains; the
 	// location is then returned together with ErrStorageMissing.
 	Missing bool `json:"missing,omitempty"`
@@ -42,6 +44,8 @@ type storageRecord struct {
 	CleanBackups      map[string]string                `json:"clean_backups,omitempty"`
 	BackupIdentities  map[string]storageBackupIdentity `json:"backup_identities,omitempty"`
 	LastDeletedBackup string                           `json:"last_deleted_backup,omitempty"`
+	LastBackupAction  string                           `json:"last_backup_action,omitempty"`
+	DirectoryIdentity *storageBackupIdentity           `json:"directory_identity,omitempty"`
 }
 
 const locationFile = "environment-storage.json"
@@ -162,6 +166,18 @@ func runningApplicationDir() (string, error) {
 // StoragePrivatePaths reports every externally located copy, including old
 // disks retained for recovery. The main profile itself is already private.
 func StoragePrivatePaths(profile string) ([]string, error) {
+	lease, err := acquireStorageLock(profile, false)
+	if err != nil {
+		if _, statErr := os.Lstat(profile); errors.Is(statErr, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer lease.Close()
+	return storagePrivatePathsLocked(profile)
+}
+
+func storagePrivatePathsLocked(profile string) ([]string, error) {
 	r, err := readStorageRecord(profile)
 	if err != nil {
 		return nil, err
@@ -176,19 +192,16 @@ func StoragePrivatePaths(profile string) ([]string, error) {
 		}
 		private = append(private, real)
 	}
-	// A partially copied environment must also be protected from new shares.
-	b, err := os.ReadFile(filepath.Join(profile, pendingFile))
-	if errors.Is(err, os.ErrNotExist) {
-		return private, nil
-	}
+	copies, _, err := storageHistoryLocked(profile)
 	if err != nil {
 		return nil, err
 	}
-	var p storageMove
-	if err = json.Unmarshal(b, &p); err != nil {
-		return nil, err
+	for _, copy := range copies {
+		if copy.settled == "" && (copy.pending || copy.source != "") {
+			private = append(private, copy.Directory)
+		}
 	}
-	return append(private, p.Next.Directory), nil
+	return private, nil
 }
 
 func storageAnchor(profile string) string { return filepath.Join(profile, "state") }
@@ -208,6 +221,7 @@ func getStorageLocation(profile string) (StorageLocation, error) {
 		if err != nil || te != nil || me != nil || string(marker) != r.ID || !sameStoragePath(real, target) {
 			if storageDeleted(anchor, r.Directory) {
 				loc.Missing = true
+				loc.listBackupCopies(profile)
 				return loc, fmt.Errorf("%w：%s。如果它位于外接磁盘，请连接磁盘后重新打开设置；否则请选择新的存储位置，Cage 会在那里重新创建环境，原环境数据无法恢复。", ErrStorageMissing, r.Directory)
 			}
 			return loc, fmt.Errorf("环境存储不可用，请重新连接原磁盘：%s", r.Directory)
@@ -235,15 +249,7 @@ func getStorageLocation(profile string) (StorageLocation, error) {
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return loc, err
 	}
-	for i := len(r.Backups) - 1; i >= 0; i-- {
-		identity := r.BackupIdentities[r.Backups[i]]
-		if !storageBackupAbsent(r.Backups[i], identity) {
-			loc.Backup = r.Backups[i]
-			loc.BackupManual = identity.DirectoryID == ""
-			loc.BackupUnregister = !identity.complete() && missingOnStorageParent(loc.Backup, nil)
-			break
-		}
-	}
+	loc.listBackupCopies(profile)
 	entries, err := os.ReadDir(filepath.Join(anchor, "lima"))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return loc, err
@@ -355,14 +361,22 @@ func openStorageLockWithRuntime(ctx context.Context, profile string, exclusive b
 }
 
 func ValidateStorageTarget(profile, directory string) error {
+	return validateStorageLocation(profile, directory, StoragePrivatePaths)
+}
+
+func validateStorageLocation(profile, directory string, listPrivate func(string) ([]string, error)) error {
 	app, err := runningApplicationDir()
 	if err != nil {
 		return err
 	}
-	return validateStorageTarget(profile, directory, app, runtime.GOOS)
+	private, err := listPrivate(profile)
+	if err != nil {
+		return err
+	}
+	return validateStorageTarget(profile, directory, app, runtime.GOOS, private...)
 }
 
-func validateStorageTarget(profile, directory, app, platform string) error {
+func validateStorageTarget(profile, directory, app, platform string, private ...string) error {
 	if _, err := os.Readlink(storageAnchor(profile)); err == nil {
 		r, err := readStorageRecord(profile)
 		if err != nil {
@@ -406,10 +420,6 @@ func validateStorageTarget(profile, directory, app, platform string) error {
 		}
 	}
 	if err = localStorageVolume(existing); err != nil {
-		return err
-	}
-	private, err := StoragePrivatePaths(profile)
-	if err != nil {
 		return err
 	}
 	private = append(private, profile, EnvironmentDir(profile))
@@ -538,7 +548,7 @@ func MoveStorageUnderHistoryLock(ctx context.Context, profile, directory string,
 	if !sameStoragePath(expected.Directory, loc.Directory) || expected.HasEnvironment != loc.HasEnvironment || expected.Missing != loc.Missing {
 		return loc, errors.New("环境或存储位置已改变，请重新选择")
 	}
-	if err = ValidateStorageTarget(profile, directory); err != nil {
+	if err = validateStorageLocation(profile, directory, storagePrivatePathsLocked); err != nil {
 		return loc, err
 	}
 	directory, err = StoragePhysicalPath(directory)
@@ -567,9 +577,20 @@ func MoveStorageUnderHistoryLock(ctx context.Context, profile, directory string,
 	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
 		return loc, statErr
 	}
-	// A deleted directory has nothing to copy or keep; its dangling link is
-	// still renamed aside so an interrupted switch can be rolled back.
-	if statErr == nil && !missing {
+	// A missing active name may still be on a disconnected disk or have
+	// been renamed beside its original location. Keep its original identity.
+	if missing {
+		next.Backups = append(next.Backups, previous.Directory)
+		delete(next.CleanBackups, previous.Directory)
+		if previous.DirectoryIdentity != nil {
+			if next.BackupIdentities == nil {
+				next.BackupIdentities = make(map[string]storageBackupIdentity)
+			}
+			next.BackupIdentities[previous.Directory] = *previous.DirectoryIdentity
+		} else {
+			delete(next.BackupIdentities, previous.Directory)
+		}
+	} else if statErr == nil {
 		backup := anchorBackup
 		if loc.Custom {
 			backup = loc.Directory
@@ -634,7 +655,7 @@ func MoveStorageUnderHistoryLock(ctx context.Context, profile, directory string,
 		}
 		return loc, err
 	}
-	if err = ValidateStorageTarget(profile, directory); err != nil {
+	if err = validateStorageLocation(profile, directory, storagePrivatePathsLocked); err != nil {
 		return loc, err
 	}
 	if err = writeStorageJSON(filepath.Join(profile, pendingFile), move); err != nil {
@@ -648,9 +669,21 @@ func MoveStorageUnderHistoryLock(ctx context.Context, profile, directory string,
 		defer cancel()
 		if recErr := recoverStorageWithRuntime(recovery, profile, runtime); recErr != nil {
 			err = errors.Join(err, fmt.Errorf("恢复迁移：%w", recErr))
+		} else if err == nil {
+			loc, err = getStorageLocation(profile)
 		}
 	}()
 	if err = claimStorageTarget(directory, id); err != nil {
+		return loc, err
+	}
+	identity, err := identifyStorageBackup(directory)
+	if err != nil {
+		return loc, err
+	}
+	identity.Marker = id
+	next.DirectoryIdentity = &identity
+	move.Next = next
+	if err = writeStorageJSON(filepath.Join(profile, pendingFile), move); err != nil {
 		return loc, err
 	}
 	destState := filepath.Join(directory, "state")
@@ -702,7 +735,7 @@ func MoveStorageUnderHistoryLock(ctx context.Context, profile, directory string,
 	if err = writeStorageJSON(filepath.Join(profile, locationFile), next); err != nil {
 		return loc, err
 	}
-	return getStorageLocation(profile)
+	return loc, nil // The deferred journal commit returns the final storage view.
 }
 
 func claimStorageTarget(dir, id string) error {
@@ -810,7 +843,7 @@ func recoverStorageWithRuntime(ctx context.Context, profile string, runtime Stor
 			if err = host.EnsurePrivateDir(archive); err != nil {
 				return err
 			}
-			if err = writeStorageJSON(filepath.Join(archive, locationFile), storageRecord{Directory: next.Directory, ID: next.ID}); err != nil {
+			if err = writeStorageJSON(filepath.Join(archive, locationFile), storageRecord{Directory: next.Directory, ID: next.ID, DirectoryIdentity: next.DirectoryIdentity}); err != nil {
 				return err
 			}
 			if err = syncStorageDir(profile); err != nil {

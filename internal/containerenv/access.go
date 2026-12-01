@@ -215,6 +215,17 @@ func (r *Runtime) writeSSHConfig(port int, user string) error {
 // Stop retains the complete container filesystem and host profile. Only the
 // exact, labelled container of this profile is ever stopped; no rm is issued.
 func (r *Runtime) Stop(ctx context.Context) error {
+	return r.stopContainer(ctx, "")
+}
+
+func (r *Runtime) StopIfCurrent(ctx context.Context, id string) error {
+	if id == "" {
+		return errors.New("缺少待停止容器身份")
+	}
+	return r.stopContainer(ctx, id)
+}
+
+func (r *Runtime) stopContainer(ctx context.Context, expectedID string) error {
 	if err := host.EnsurePrivateDir(r.InstanceDir()); err != nil {
 		return err
 	}
@@ -236,6 +247,9 @@ func (r *Runtime) Stop(ctx context.Context) error {
 	}
 	if container == nil {
 		return nil
+	}
+	if expectedID != "" && (container.ID != expectedID || strings.TrimPrefix(container.Name, "/") != r.Name()) {
+		return errors.New("待停止容器身份已变化")
 	}
 	if client, err := cage.OpenGateClient(r.InstanceDir()); err == nil {
 		closeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)

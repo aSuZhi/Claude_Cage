@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -87,6 +88,51 @@ func TestStorageMovePreservesLegacyDiskAndColdBackup(t *testing.T) {
 	}
 	if _, _, err := AcquireStorageUse(profile); err == nil {
 		t.Fatal("started with missing volume")
+	}
+}
+
+func TestDetachedStoragePathsRemainPrivateUntilSettlement(t *testing.T) {
+	profile, root := newStorageFixture(t)
+	source := filepath.Join(root, "source")
+	target := filepath.Join(root, "interrupted")
+	unusedProfile := filepath.Join(root, "unused-profile")
+	if paths, err := StoragePrivatePaths(unusedProfile); err != nil || len(paths) != 0 {
+		t.Fatal("unused profile", paths, err)
+	}
+	if _, err := os.Lstat(unusedProfile); !os.IsNotExist(err) {
+		t.Fatal("lookup created an unused profile", err)
+	}
+	move := storageMove{Next: storageRecord{ID: strings.Repeat("f", 32), Directory: target, Backups: []string{source}}}
+	if err := writeStorageJSON(filepath.Join(profile, pendingFile), move); err != nil {
+		t.Fatal(err)
+	}
+	check := func() {
+		t.Helper()
+		protected, err := StoragePrivatePaths(profile)
+		if err != nil || !slices.Contains(protected, source) || !slices.Contains(protected, target) {
+			t.Fatal("recoverable storage not excluded from project grants", protected, err)
+		}
+		if err = ValidateStorageTarget(profile, filepath.Join(target, "empty")); err == nil {
+			t.Fatal("allowed new storage under an unresolved copy")
+		}
+	}
+	check()
+	if _, err := os.Stat(filepath.Join(profile, pendingFile)); err != nil {
+		t.Fatal("path validation recovered the pending journal", err)
+	}
+	if err := ResetBrokenStorageForRebuild(profile); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	if err := UnregisterMissingStorageBackup(profile, target); err != nil {
+		t.Fatal(err)
+	}
+	protected, err := StoragePrivatePaths(profile)
+	if err != nil || slices.Contains(protected, target) || !slices.Contains(protected, source) {
+		t.Fatal("settlement changed unrelated privacy exclusions", protected, err)
+	}
+	if err := ValidateStorageTarget(profile, target); err != nil {
+		t.Fatal("settled directory is still reserved", err)
 	}
 }
 

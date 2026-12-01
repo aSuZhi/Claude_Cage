@@ -223,27 +223,35 @@ r.restore(sys.argv[2])"""
     def test_native_v1_journal_after_first_and_second_move(self):
         import subprocess
         import sys
-        # Exercise the original move-before-journal writer from local Git history.
-        writer = subprocess.check_output(["git", "show", "1e0339c5:internal/workbench/device_reset.py"], cwd=here,
-                                         env={**os.environ, "GIT_NO_LAZY_FETCH": "1"})
-        driver = """import os, sys
+        # The v1 writer moved each payload before publishing its updated journal.
+        driver = """import json, os, shutil, sys, time, uuid
 from pathlib import Path
-ns = {'__name__': 'historical_writer'}
-exec(compile(sys.stdin.buffer.read(), 'device_reset_v1.py', 'exec'), ns)
 base, fault = Path(sys.argv[1]), sys.argv[2]
-r = ns['DeviceResetter'](base/'home/work', base/'home/browser', etc_dir=base/'etc', live_system=False)
-original = os.chmod if fault == 'first' else os.replace
-calls = 0
-def cut(path, *args, **kwargs):
-    global calls
-    if Path(path).name == 'manifest.json.tmp':
-        calls += 1
-        if calls == (1 if fault == 'first' else 2):
-            os._exit(73)
-    return original(path, *args, **kwargs)
-if fault == 'first': os.chmod = cut
-else: os.replace = cut
-r.reset({'items':['claude_desktop','system_traces']})"""
+work = base / 'home/work'
+root = work / '.device-reset-recovery'
+batch = root / uuid.uuid4().hex
+os.umask(0o022)
+for directory in (root, batch):
+    directory.mkdir()
+    os.chmod(directory, 0o700)
+tmp = batch / 'manifest.json.tmp'
+journal = dict(version=1, created_at=int(time.time()), previous_hostname='', item_ids=[], entries=[])
+for kind, idx, source in [('claude_desktop', 4, work/'.local/share/keyrings'),
+                          ('system_traces', 0, work/'.bash_history')]:
+    st = source.lstat()
+    stored = f'{kind}/{idx}'
+    (batch/kind).mkdir(parents=True, exist_ok=True)
+    shutil.move(str(source), str(batch/stored))
+    journal['item_ids'].append(kind)
+    journal['entries'].append(dict(item_id=kind, stored=stored, original=str(source),
+                                   root='work', uid=st.st_uid, gid=st.st_gid))
+    tmp.write_text(json.dumps(journal, ensure_ascii=False, indent=2), encoding='utf-8')
+    if fault == 'first' and len(journal['entries']) == 1:
+        os._exit(73)
+    os.chmod(tmp, 0o600)
+    if fault == 'second' and len(journal['entries']) == 2:
+        os._exit(73)
+    os.replace(tmp, batch/'manifest.json')"""
         for fault in ("first", "second"):
             for action in ("reset", "restore", "delete"):
                 with self.subTest(fault=fault, action=action):
@@ -255,13 +263,20 @@ r.reset({'items':['claude_desktop','system_traces']})"""
                     (work/".bash_history").write_bytes(b"original history")
                     for d in (browser, base/"etc", base/"var/lib/dbus"):
                         d.mkdir(parents=True)
-                    result = subprocess.run([sys.executable, "-I", "-B", "-c", driver, base, fault], input=writer)
+                    result = subprocess.run([sys.executable, "-I", "-B", "-c", driver, base, fault])
                     self.assertEqual(result.returncode, 73)
                     r = MOD.DeviceResetter(work, browser, etc_dir=base/"etc", dbus_dir=base/"var/lib/dbus", live_system=False)
                     batch, = r.legacy_root.iterdir()
                     tmp = batch/"manifest.json.tmp"
                     if os.name == "nt":
                         MOD.os.modes[tmp.stat().st_ino] = 0o644 if fault == "first" else 0o600
+                        for category in (p for p in batch.iterdir() if p.is_dir()):
+                            MOD.os.modes[category.stat().st_ino] = 0o755
+                    else:
+                        self.assertEqual(stat.S_IMODE(batch.parent.stat().st_mode), 0o700)
+                        self.assertEqual(stat.S_IMODE(batch.stat().st_mode), 0o700)
+                        self.assertEqual(stat.S_IMODE((batch/"claude_desktop").stat().st_mode), 0o755)
+                        self.assertEqual(stat.S_IMODE(tmp.stat().st_mode), 0o644 if fault == "first" else 0o600)
                     raw = tmp.read_bytes()
                     self.assertEqual((batch/"manifest.json").exists(), fault == "second")
                     self.assertEqual([b["id"] for b in r.inspect()["batches"]], [batch.name])

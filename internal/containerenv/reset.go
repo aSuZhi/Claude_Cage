@@ -94,20 +94,17 @@ func (r *Runtime) ArchiveContainerID(ctx context.Context, archiveID string) (str
 	return c.ID, nil
 }
 
-// RestoreArchive can displace a failed replacement during rebuild rollback.
-func (r *Runtime) RestoreArchive(ctx context.Context, archiveID string) error {
-	return r.restoreArchive(ctx, archiveID, "")
-}
-
 // RestoreIntoVacantName is used for a swap. It cannot displace any container.
 func (r *Runtime) RestoreIntoVacantName(ctx context.Context, archiveID, targetID string) error {
+	return r.RestoreArchiveReplacing(ctx, archiveID, targetID, "")
+}
+
+// RestoreArchiveReplacing may replace only the stopped container whose ID
+// the caller obtained from its own successful engine create.
+func (r *Runtime) RestoreArchiveReplacing(ctx context.Context, archiveID, targetID, createdID string) error {
 	if targetID == "" {
 		return errors.New("缺少归档容器身份")
 	}
-	return r.restoreArchive(ctx, archiveID, targetID)
-}
-
-func (r *Runtime) restoreArchive(ctx context.Context, archiveID, targetID string) error {
 	source, err := r.archiveContainerName(archiveID)
 	if err != nil {
 		return err
@@ -117,7 +114,7 @@ func (r *Runtime) restoreArchive(ctx context.Context, archiveID, targetID string
 		return err
 	}
 	defer unlock()
-	if err = restoreStoppedArchive(ctx, r, source, r.Name(), targetID); err != nil {
+	if err = restoreStoppedArchive(ctx, r, source, r.Name(), targetID, createdID); err != nil {
 		return err
 	}
 	_ = os.Remove(filepath.Join(r.InstanceDir(), "known_hosts"))
@@ -131,14 +128,13 @@ type restoreEngine interface {
 	recordStorage(context.Context, string) error
 }
 
-// Called under lifecycle.lock. A strict swap supplies the expected archive ID
-// and requires a vacant active name. Only rebuild rollback may displace a container.
-func restoreStoppedArchive(ctx context.Context, engine restoreEngine, source, active, expectedID string) error {
+// Called under lifecycle.lock. Both names are verified before the first rename.
+func restoreStoppedArchive(ctx context.Context, engine restoreEngine, source, active, expectedID, createdID string) error {
 	archived, err := engine.inspectNamed(ctx, source)
 	if err != nil {
 		return err
 	}
-	if archived == nil || archived.ID == "" || expectedID != "" && archived.ID != expectedID {
+	if archived == nil || expectedID == "" || archived.ID != expectedID {
 		return errors.New("未找到对应身份的旧容器归档")
 	}
 	if archived.State.Running {
@@ -152,7 +148,7 @@ func restoreStoppedArchive(ctx context.Context, engine restoreEngine, source, ac
 	// displaced container is never selected as an active instance.
 	displaced := source + "-displaced"
 	if current != nil {
-		if expectedID != "" || current.ID == "" || current.ID == archived.ID || strings.TrimPrefix(current.Name, "/") != active {
+		if createdID == "" || current.ID != createdID || current.ID == archived.ID || strings.TrimPrefix(current.Name, "/") != active {
 			return errors.New("活动容器身份与预检不一致，已保留归档")
 		}
 		if current.State.Running {
@@ -211,7 +207,7 @@ func restoreStoppedArchive(ctx context.Context, engine restoreEngine, source, ac
 		if err != nil || prior == nil || prior.ID != current.ID || prior.State.Running {
 			return errors.Join(errors.New("已恢复归档；待清理容器身份未确认"), err)
 		}
-		_, err = engine.output(ctx, "rm", "--", current.ID)
+		_, err = engine.output(ctx, "rm", "--", createdID)
 		return err
 	}
 	return nil
@@ -238,81 +234,69 @@ func (r *Runtime) DeleteArchive(ctx context.Context, archiveID string) error {
 	if archived.State.Running {
 		return errors.New("归档容器仍在运行，拒绝删除")
 	}
-	_, err = r.output(ctx, "rm", "--", target)
+	_, err = r.output(ctx, "rm", "--", archived.ID)
 	return err
 }
 
 // PrepareFresh creates a brand-new stopped container using the supplied
 // validated profile and guest identity. Used by L3 clean rebuild after the
 // previous container has been archived.
-func (r *Runtime) PrepareFresh(ctx context.Context, profile *guestprofile.Profile, identity *guestidentity.Identity, log io.Writer) error {
+func (r *Runtime) PrepareFresh(ctx context.Context, profile *guestprofile.Profile, identity *guestidentity.Identity, log io.Writer) (string, error) {
 	if err := profile.Validate(); err != nil {
-		return err
+		return "", err
 	}
 	if err := identity.Validate(); err != nil {
-		return err
+		return "", err
 	}
 	if err := host.EnsurePrivateDir(r.InstanceDir()); err != nil {
-		return err
+		return "", err
 	}
 	unlock, err := lockRuntime(ctx, filepath.Join(r.InstanceDir(), "lifecycle.lock"))
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer unlock()
 	rootless, err := r.rootlessEngine(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if !rootless {
-		return errors.New("Cage 只允许使用独立 rootless 容器引擎")
+		return "", errors.New("Cage 只允许使用独立 rootless 容器引擎")
 	}
 	if err := r.ensureResourceSlice(ctx); err != nil {
-		return err
+		return "", err
 	}
 	if existing, err := r.inspectContainer(ctx); err != nil {
-		return err
+		return "", err
 	} else if existing != nil {
-		return errors.New("当前容器仍存在，请先归档后再重建")
+		return "", errors.New("当前容器仍存在，请先归档后再重建")
 	}
 	for _, device := range []string{"/dev/fuse", "/dev/net/tun"} {
 		info, err := os.Stat(device)
 		if err != nil || info.Mode()&os.ModeDevice == 0 {
-			return fmt.Errorf("服务器缺少容器所需设备 %s", device)
+			return "", fmt.Errorf("服务器缺少容器所需设备 %s", device)
 		}
 	}
 	image, err := r.output(ctx, "image", "inspect", "--format", "{{.Id}}", r.config.Image)
 	if err != nil {
-		return errors.New("指定的固定容器基础镜像尚未安装，请先完成服务器部署")
+		return "", errors.New("指定的固定容器基础镜像尚未安装，请先完成服务器部署")
 	}
 	if !imageIDPattern.MatchString(strings.TrimSpace(string(image))) {
-		return errors.New("容器基础镜像没有有效 SHA-256 标识")
+		return "", errors.New("容器基础镜像没有有效 SHA-256 标识")
 	}
 	if err := guestprofile.Replace(r.profile, profile); err != nil {
-		return err
+		return "", err
 	}
 	copyID := *identity
 	copyID.Hostname = profile.Hostname
 	if err := copyID.Validate(); err != nil {
-		return err
+		return "", err
 	}
-	if _, err := r.output(ctx, r.createArguments(&copyID)...); err != nil {
-		return err
-	}
-	container, err := r.inspectContainer(ctx)
-	if err != nil {
-		return err
-	}
-	if err := checkCreatedContainer(container, &copyID); err != nil {
-		return err
-	}
-	if err := r.recordStorage(ctx, container.ID); err != nil {
-		return err
-	}
-	if log != nil {
+	id, err := r.createStopped(ctx, &copyID)
+	if err == nil && log != nil {
 		fmt.Fprintln(log, "Fresh Cage container prepared with a new identity.")
 	}
-	return nil
+	return id, err
 }
 
 func (r *Runtime) inspectNamed(ctx context.Context, name string) (*engineContainer, error) {

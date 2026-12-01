@@ -69,9 +69,11 @@ export function EnvironmentStorage({ status, onConfirm }) {
     } catch (e) { setError(e.message); }
     finally { setSubmitting(false); }
   };
-  const deleteBackup = async () => {
-    const backup = location?.backup;
-    const missing = location?.backup_unregister;
+  const backupCopies = location?.backup_copies || (location?.backup ? [{
+    directory: location.backup, can_delete: !location.backup_manual,
+    can_unregister: location.backup_unregister, manual: location.backup_manual,
+  }] : []);
+  const deleteBackup = async (backup, missing) => {
     if (!backup || busy || !(await onConfirm({
       title: missing ? "注销备份记录" : "删除存储备份？",
       body: missing ? translate("请确认已从原磁盘手动删除 {0} 中的备份。注销记录后，Cage 可能清除该备份所需的旧密钥。", backup)
@@ -102,9 +104,17 @@ export function EnvironmentStorage({ status, onConfirm }) {
     {status.environment_identity_directory && status.environment_identity_directory !== status.environment_directory &&
       <p className="field-help">{tr("原工作目录中的文件保留在") + " "}<code>{status.environment_identity_directory}</code>{tr("。需要使用时可从工作台添加该文件夹；位于 Cage 私有配置目录中的项目需先移到配置目录之外。")}</p>}
     {location?.missing && location.error && <p role="alert" className="error-message"><SafetyMessage message={location.error} /></p>}
-    {location?.backup && <p className="field-help">{tr("迁移前的备份保存在") + " "}<code>{location.backup}</code>{tr("。确认新环境能正常启动、文件和登录状态齐全后，可自行清理备份。")}</p>}
-    {location?.backup && (!location.backup_manual || location.backup_unregister) && <button type="button" disabled={busy} onClick={deleteBackup}>{location.backup_unregister ? tr("注销备份记录") : tr("删除存储备份")}</button>}
-    {location?.backup_manual && !location.backup_unregister && <p className="field-help">{tr("旧备份未登记目录身份，请核对路径后手动清理。")}</p>}
+    {location?.backup_error && <p role="alert" className="error-message"><SafetyMessage message={location.backup_error} /></p>}
+    {backupCopies.map(copy => <div key={copy.directory}>
+      <p className="field-help">{copy.detached ? tr("脱离的存储副本") : tr("迁移前的备份保存在")} <code>{copy.directory}</code>
+        {copy.state && <> · {copy.state === "present" ? tr("目录存在") : copy.state === "missing" ? tr("未找到目录") : tr("不可用")}</>}
+      </p>
+      {copy.diagnostic && <p className="field-help"><SafetyMessage message={copy.diagnostic} /></p>}
+      {copy.manual && !copy.can_unregister && <p className="field-help">{tr("旧备份未登记目录身份，请核对路径后手动清理。")}</p>}
+      {(copy.can_delete || copy.can_unregister) && <button type="button" disabled={busy} onClick={() => deleteBackup(copy.directory, !!copy.can_unregister)}>
+        {copy.can_unregister ? tr("注销备份记录") : tr("删除存储备份")}
+      </button>}
+    </div>)}
     <label>{tr("新存储位置")}
       <input value={directory} onChange={(e) => { setDirectory(e.target.value); setError(""); }} spellCheck="false"
         disabled={busy || !location?.directory} placeholder={tr("本地磁盘上专用空文件夹的完整路径")} />

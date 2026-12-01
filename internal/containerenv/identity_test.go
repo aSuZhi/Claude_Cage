@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -12,6 +15,70 @@ import (
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/lima-vm/lima/v2/pkg/guestidentity"
 )
+
+func TestCreateReceiptSurvivesLaterFailure(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	t.Chdir(dir)
+	files := map[string]string{
+		"create":    "cat receipt\n",
+		"container": "if [ \"$1\" = ls ]; then cat receipt; else cat inspected; fi\n",
+		"info":      "touch storage-attempted; exit 1\n",
+	}
+	write := func(name, data string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, script := range files {
+		write(name, script)
+	}
+	r := newRuntime(dir, Config{Engine: "podman", Executable: bash})
+	identity, err := guestidentity.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	label, err := json.Marshal(identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, c := strings.Repeat("a", 64), strings.Repeat("c", 64)
+	for _, tc := range []struct{ name, receipt, inspected, wantID string }{
+		{"failed-storage", n, n, n}, {"name-taken", n, c, n}, {"missing-receipt", "", c, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			write("receipt", tc.receipt+"\n")
+			created := engineContainer{ID: tc.inspected, Name: r.Name()}
+			created.Config.Hostname = identity.Hostname
+			created.Config.Labels = map[string]string{profileLabel: r.identity, guestIdentityLabel: string(label)}
+			created.HostConfig.NetworkMode, created.HostConfig.IpcMode, created.HostConfig.CgroupnsMode = "none", "private", "private"
+			data, err := json.Marshal([]engineContainer{created})
+			if err != nil {
+				t.Fatal(err)
+			}
+			write("inspected", string(data))
+			id, err := r.createStopped(t.Context(), identity)
+			if id != tc.wantID || err == nil {
+				t.Fatal("wrong failed-creation receipt", id, err)
+			}
+			_, err = os.Stat("storage-attempted")
+			if tc.name == "failed-storage" {
+				if err != nil {
+					t.Fatal("did not reach storage publication", err)
+				}
+				if err = os.Remove("storage-attempted"); err != nil {
+					t.Fatal(err)
+				}
+			} else if !os.IsNotExist(err) {
+				t.Fatal("unexpected storage publication", err)
+			}
+		})
+	}
+}
 
 func TestGuestIdentityCreationAndLoopbackValidation(t *testing.T) {
 	identity, err := guestidentity.New()

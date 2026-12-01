@@ -1,4 +1,7 @@
 {
+  "脱离的存储副本": "Nuqul kayd ah oo laga gooyay",
+  "目录存在": "Galku wuu jiraa",
+  "未找到目录": "Galka lama helin",
   "注销备份记录": "Ka saar diiwaanka kaydka",
   "请确认已从原磁盘手动删除 {0} 中的备份。注销记录后，Cage 可能清除该备份所需的旧密钥。": "Xaqiiji inaad gacanta kaga tirtirtay saxankii asalka ahaa kaydka ku jiray {0}. Marka diiwaanka laga saaro, Cage waxa laga yaabaa inuu tirtiro furihii hore ee kaydkaas loo baahnaa.",
   "旧备份未登记目录身份，请核对路径后手动清理。": "Aqoonsiga galka kaydkan hore lama diiwaangelin. Hubi waddada ka hor intaadan gacanta ku tirtirin.",

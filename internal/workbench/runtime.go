@@ -556,6 +556,16 @@ func (s *Server) stopEnvironment() (returned error) {
 			s.publishGate(state)
 		}
 	}
+	s.disconnectEnvironmentClients()
+	if _, err := os.Stat(filepath.Join(s.instanceDir(), "lima.yaml")); !containerenv.Configured(s.profile) && os.IsNotExist(err) {
+		return nil
+	}
+	// Internal restarts keep the already validated core alive. Explicit stop
+	// releases it above only after the environment has stopped successfully.
+	return s.runCage("stop", "--keep-proxy")
+}
+
+func (s *Server) disconnectEnvironmentClients() {
 	s.mu.Lock()
 	s.ready = false
 	s.credentials = guestCredentials{}
@@ -574,15 +584,6 @@ func (s *Server) stopEnvironment() (returned error) {
 	s.closeProjectShares()
 	s.closeHostTools()
 	s.notifications.stopWatcher()
-	if _, err := os.Stat(filepath.Join(s.instanceDir(), "lima.yaml")); !containerenv.Configured(s.profile) && os.IsNotExist(err) {
-		return nil
-	}
-	// Internal restarts keep the already validated core alive. Explicit stop
-	// releases it above only after the environment has stopped successfully.
-	if err := s.runCage("stop", "--keep-proxy"); err != nil {
-		return err
-	}
-	return nil
 }
 
 // proxyDNSOutdated reports whether the core was configured with other DNS

@@ -154,7 +154,8 @@ func TestDeletedStorageDirectoryCanBeReplaced(t *testing.T) {
 		t.Fatal(job)
 	}
 	_, moved, _ := query()
-	if err := os.RemoveAll(target); err != nil {
+	renamed := target + "-aside"
+	if err := os.Rename(target, renamed); err != nil {
 		t.Fatal(err)
 	}
 	code, gone, raw := query()
@@ -170,8 +171,14 @@ func TestDeletedStorageDirectoryCanBeReplaced(t *testing.T) {
 	}
 	code, replaced, raw := query()
 	real, err := filepath.EvalSymlinks(next)
-	if code != http.StatusOK || err != nil || replaced.Directory != real || replaced.Missing || replaced.Backup != "" {
+	if code != http.StatusOK || err != nil || replaced.Directory != real || replaced.Missing || replaced.Backup != moved.Directory || replaced.BackupUnregister {
 		t.Fatal("replacement location", code, raw, err)
+	}
+	if len(replaced.BackupCopies) != 1 || !strings.Contains(replaced.BackupCopies[0].Diagnostic, filepath.Base(renamed)) {
+		t.Fatal("missing rename diagnostic", raw)
+	}
+	if err := cage.UnregisterMissingStorageBackup(s.profile, moved.Directory); err == nil {
+		t.Fatal("changing storage forgot a renamed copy of the old active environment")
 	}
 	if err := s.prepareEnvironment(); err != nil {
 		t.Fatal(err)
@@ -186,6 +193,18 @@ func TestDeletedStorageDirectoryCanBeReplaced(t *testing.T) {
 		}
 	}
 
+	if err := os.RemoveAll(next); err != nil {
+		t.Fatal(err)
+	}
+	if code, missing, raw := query(); code != http.StatusOK || !missing.Missing || missing.Backup != moved.Directory {
+		t.Fatal("missing active location hid a registered backup", code, raw)
+	}
+	if err := os.RemoveAll(renamed); err != nil {
+		t.Fatal(err)
+	}
+	if err := cage.UnregisterMissingStorageBackup(s.profile, moved.Directory); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.RemoveAll(filepath.Dir(next)); err != nil {
 		t.Fatal(err)
 	}

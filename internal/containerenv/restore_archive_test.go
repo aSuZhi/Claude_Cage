@@ -52,17 +52,21 @@ func (e *memoryRestoreEngine) output(_ context.Context, args ...string) ([]byte,
 }
 
 func TestRestoreArchiveStorageCommitPreservesBothFilesystems(t *testing.T) {
-	for _, mode := range []string{"storage-failure", "strict-swap", "commit"} {
+	for _, mode := range []string{"storage-failure", "strict-swap", "foreign-holder", "changed-archive", "commit"} {
 		t.Run(mode, func(t *testing.T) {
 			e := &memoryRestoreEngine{names: map[string]string{"active": "A", "archive": "B"}, stored: "A"}
-			var expected string
+			expected, allowed := "B", "A"
 			switch mode {
 			case "storage-failure":
 				e.failStorage = "B"
 			case "strict-swap":
-				expected = "B"
+				allowed = ""
+			case "foreign-holder":
+				allowed = "N"
+			case "changed-archive":
+				expected = "X"
 			}
-			err := restoreStoppedArchive(t.Context(), e, "archive", "active", expected)
+			err := restoreStoppedArchive(t.Context(), e, "archive", "active", expected, allowed)
 			if mode == "commit" {
 				if err != nil || e.names["active"] != "B" || e.stored != "B" || !slices.Equal(e.removed, []string{"A"}) {
 					t.Fatal(err, e)
