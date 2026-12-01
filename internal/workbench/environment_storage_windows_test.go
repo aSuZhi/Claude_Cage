@@ -2,14 +2,77 @@ package workbench
 
 import (
 	"encoding/json"
+	"errors"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/Lee-xeo/Claude-Cage/internal/mounts"
+	"golang.org/x/sys/windows"
 )
+
+func holdColdBackupDirectory(t *testing.T, path string, share uint32) func() {
+	t.Helper()
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle, err := windows.CreateFile(name, windows.GENERIC_READ, share, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := sync.OnceFunc(func() {
+		if err := windows.CloseHandle(handle); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Cleanup(release)
+	return release
+}
+
+func TestColdStorageInterruptedDirectoryDeleteRetainsKey(t *testing.T) {
+	testColdStorageArchive(t, "windows-directory-handle", func(t *testing.T, path string) func() {
+		return holdColdBackupDirectory(t, path, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE)
+	})
+}
+
+func TestColdStorageSiblingSharingConflictRetainsRegistration(t *testing.T) {
+	s := testServer(t)
+	loc, err := cage.GetStorageLocation(s.profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.MkdirAll(loc.Directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	loc, err = cage.MoveStorage(t.Context(), s.profile, filepath.Join(t.TempDir(), "active"), loc, nil)
+	if err != nil || len(loc.BackupCopies) != 1 {
+		t.Fatal(loc, err)
+	}
+	b := loc.BackupCopies[0]
+	sibling := b.Directory + "-renamed"
+	if err := os.Rename(b.Directory, sibling); err != nil {
+		t.Fatal(err)
+	}
+	release := holdColdBackupDirectory(t, sibling, 0)
+	if _, err := cage.StoragePrivatePaths(s.profile); !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+		t.Fatal("project exclusion accepted an unreadable sibling", err)
+	}
+	if err := cage.UnregisterMissingStorageBackup(s.profile, b.Directory, b.Key); !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+		t.Fatal("unregistration accepted an unreadable sibling", err)
+	}
+	release()
+	loc, err = cage.GetStorageLocation(s.profile)
+	if err != nil || len(loc.BackupCopies) != 1 || loc.BackupCopies[0].Key != b.Key ||
+		loc.BackupCopies[0].CanUnregister || !strings.Contains(loc.BackupCopies[0].Diagnostic, filepath.Base(sibling)) {
+		t.Fatal("lost the registration after an incomplete sibling scan", loc, err)
+	}
+}
 
 // NTFS junctions are available to ordinary users. Exercise the same private
 // directory through an unrelated DOS path in both sharing entry points.

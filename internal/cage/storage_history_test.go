@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -74,6 +75,36 @@ func TestStorageHistoryIncludesPendingAndDetachedOfflineCopies(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(next)
+}
+
+func TestLegacyDetachedReceiptsStillApplyOnlyToOriginalJournal(t *testing.T) {
+	profile, root := newStorageFixture(t)
+	path := filepath.Join(root, "absent")
+	id := strings.Repeat("c", 32)
+	for _, name := range []string{"storage-recovery-archive-old", "storage-recovery-archive-new"} {
+		dir := filepath.Join(profile, name)
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeStorageJSON(filepath.Join(dir, locationFile), storageRecord{ID: id, Directory: path}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeStorageJSON(filepath.Join(profile, settledStorageFile), map[string]map[string]string{
+		"storage-recovery-archive-old/" + id: {path: "unregister"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	copies := storageExpectation(t, profile).BackupCopies
+	if len(copies) != 1 || !copies[0].CanUnregister {
+		t.Fatal("old receipt affected another registration", copies)
+	}
+	if err := UnregisterMissingStorageBackup(profile, path, copies[0].Key); err != nil {
+		t.Fatal(err)
+	}
+	if rows := storageExpectation(t, profile).BackupCopies; len(rows) != 0 {
+		t.Fatal("upgrading the ledger lost a prior decision", rows)
+	}
 }
 
 func TestLegacyMissingStorageBackupRequiresExplicitConfirmation(t *testing.T) {
@@ -250,6 +281,21 @@ func TestAbsentBackupMustBeOnOriginalParentMount(t *testing.T) {
 	if !missingOnStorageParent(dir, &remounted) {
 		t.Fatal("same parent and topology rejected after remount")
 	}
+	legacy := storageBackupIdentity{DirectoryID: identity.DirectoryID}
+	if !missingOnStorageParent(dir, &legacy) {
+		t.Fatal("legacy backup removal on its original volume was not confirmed")
+	}
+	volumeID, fileID, _ := strings.Cut(identity.DirectoryID, ":")
+	otherVolume := "0"
+	if otherVolume == volumeID {
+		otherVolume = "1"
+	}
+	for _, id := range []string{otherVolume + ":" + fileID, volumeID, volumeID + ":invalid"} {
+		legacy.DirectoryID = id
+		if missingOnStorageParent(dir, &legacy) {
+			t.Fatal("empty parent confirmed absence with a foreign or malformed directory ID", id)
+		}
+	}
 	for _, adjust := range []func(*storageBackupIdentity){
 		func(i *storageBackupIdentity) { i.MountID += "-other" },
 		func(i *storageBackupIdentity) { i.ParentDirectoryID += "-other" },
@@ -307,17 +353,206 @@ func TestDeleteColdStorageRejectsReplacementAndRetriesDirectorySync(t *testing.T
 		t.Fatal("unsynced deletion lost its record", location, err)
 	}
 	durable.SyncDir = syncDir
-	if err = DeleteStorageBackup(profile, backup); err == nil {
-		t.Fatal("retry accepted absent directory without a completed removal receipt")
+	if err = UnregisterMissingStorageBackup(profile, backup); err == nil {
+		t.Fatal("changed an interrupted deletion into a manual unregister")
 	}
-	if err = UnregisterMissingStorageBackup(profile, backup); err != nil {
-		t.Fatal("explicit settlement after sync failure", err)
+	if err = DeleteStorageBackup(profile, backup); err != nil {
+		t.Fatal("failed to durably finish the recorded removal", err)
 	}
 	location, err = GetStorageLocation(profile)
 	if err != nil || location.Backup != "" {
 		t.Fatal(location, err)
 	}
 	assertStorageFile(t, filepath.Join(location.Directory, "state", "disk"), []byte("private backup"))
+}
+
+func TestStorageBackupKeysSurviveMovesAndSeparateReusedPaths(t *testing.T) {
+	profile, root := newStorageFixture(t)
+	x, y, z := filepath.Join(root, "x"), filepath.Join(root, "y"), filepath.Join(root, "z")
+	move := func(path string) StorageLocation {
+		t.Helper()
+		loc, err := MoveStorage(t.Context(), profile, path, storageExpectation(t, profile), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return loc
+	}
+	keyAt := func(loc StorageLocation, path string) string {
+		t.Helper()
+		for _, b := range loc.BackupCopies {
+			if b.Directory == path && len(b.Key) == 64 {
+				return b.Key
+			}
+		}
+		t.Fatal("missing registration", path, loc)
+		return ""
+	}
+	writeStorageFixture(t, filepath.Join(storageAnchor(profile), "payload"), []byte("old"))
+	move(x)
+	k1 := keyAt(move(y), x)
+	if got := keyAt(move(z), x); got != k1 {
+		t.Fatal("carrying an existing registration changed its key", got, k1)
+	}
+	if err := DeleteStorageBackup(profile, x, k1); err != nil {
+		t.Fatal(err)
+	}
+	move(x)
+	writeStorageFixture(t, filepath.Join(x, "state", "new-only"), []byte("new"))
+	k2 := keyAt(move(filepath.Join(root, "active")), x)
+	if k1 == k2 {
+		t.Fatal("reused immutable key")
+	}
+	if err := DeleteStorageBackup(profile, x, k1); err != nil {
+		t.Fatal("lost successful deletion receipt", err)
+	}
+	for _, err := range []error{UnregisterMissingStorageBackup(profile, x, k1), DeleteStorageBackup(profile, y, k1),
+		DeleteStorageBackup(profile, x, ""), DeleteStorageBackup(profile, x), DeleteStorageBackup(profile, x, strings.Repeat("0", 64))} {
+		if err == nil {
+			t.Fatal("accepted ambiguous or conflicting request")
+		}
+	}
+	assertStorageFile(t, filepath.Join(x, "state", "new-only"), []byte("new"))
+	if got := keyAt(storageExpectation(t, profile), x); got != k2 {
+		t.Fatal("replay changed the registration", got)
+	}
+}
+
+func TestWindowsColdBackupContinuesAfterFinalSharingViolation(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows directory sharing modes")
+	}
+	profile, root := newStorageFixture(t)
+	backup := filepath.Join(root, "external")
+	writeStorageFixture(t, filepath.Join(storageAnchor(profile), "data"), []byte("cold"))
+	loc, err := MoveStorage(t.Context(), profile, backup, storageExpectation(t, profile), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := loc.BackupCopies[0]
+	loc, err = MoveStorage(t.Context(), profile, filepath.Join(root, "active"), loc, nil)
+	if err != nil || loc.Backup != backup {
+		t.Fatal(loc, err)
+	}
+	key := loc.BackupCopies[0].Key
+	lock, err := os.Open(backup) // FILE_SHARE_READ|FILE_SHARE_WRITE, no FILE_SHARE_DELETE
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := DeleteStorageBackup(profile, backup, key); err == nil {
+		t.Fatal("returned success while another handle blocks removal")
+	}
+	if _, err := os.Lstat(filepath.Join(backup, storageMarker)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("did not reach final directory removal", err)
+	}
+	if err := ResetBrokenStorageForRebuild(profile); err == nil || !strings.Contains(err.Error(), backup) {
+		t.Fatal("reset detached an incomplete deletion from its original key", err)
+	}
+	if err := WithStorageHistory(profile, func(backups []StorageBackup) error {
+		for _, b := range backups {
+			if b.Key == key && b.receipt.Action == "deleting" && b.receipt.Identity.complete() && b.CleanGeneration == "" {
+				return nil
+			}
+		}
+		t.Fatal("partial deletion missing from inventory", backups)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	extra := filepath.Join(backup, "unexpected")
+	writeStorageFixture(t, extra, []byte("keep"))
+	if err := DeleteStorageBackup(profile, backup, key); err == nil {
+		t.Fatal("resumed into a directory with unexpected content")
+	}
+	assertStorageFile(t, extra, []byte("keep"))
+	if err := os.Remove(extra); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(backup, storageMarker), []byte(strings.Repeat("0", 32)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := DeleteStorageBackup(profile, backup, key); err == nil {
+		t.Fatal("accepted a replaced marker")
+	}
+	if err := os.Remove(filepath.Join(backup, storageMarker)); err != nil {
+		t.Fatal(err)
+	}
+	loc = storageExpectation(t, profile)
+	if b := loc.BackupCopies[0]; b.Key != key || !b.CanDelete || b.State != "present" || b.CanUnregister {
+		t.Fatal("unable to resume by key", b)
+	}
+	if err := DeleteStorageBackup(profile, backup, key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(backup); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("remaining directory not removed", err)
+	}
+	if err := DeleteStorageBackup(profile, backup, key); err != nil {
+		t.Fatal("lost completed receipt", err)
+	}
+	// Local state can initially contain arbitrary top-level files. Once
+	// deletion begins, only the initially approved entries may remain.
+	hold, err := os.Open(local.Directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Close()
+	if err := DeleteStorageBackup(profile, local.Directory, local.Key); err == nil {
+		t.Fatal("expected interrupted local removal")
+	}
+	if err := hold.Close(); err != nil {
+		t.Fatal(err)
+	}
+	extra = filepath.Join(local.Directory, "new-after-deletion")
+	writeStorageFixture(t, extra, []byte("keep"))
+	if err := DeleteStorageBackup(profile, local.Directory, local.Key); err == nil {
+		t.Fatal("unexpected local file removed on retry")
+	}
+	assertStorageFile(t, extra, []byte("keep"))
+	if err := os.Remove(extra); err != nil {
+		t.Fatal(err)
+	}
+	if err := DeleteStorageBackup(profile, local.Directory, local.Key); err != nil {
+		t.Fatal(err)
+	}
+
+	// A pre-existing detached journal keeps its namespace through a reset.
+	detached := filepath.Join(root, "detached")
+	id := strings.Repeat("b", 32)
+	writeStorageFixture(t, filepath.Join(detached, storageMarker), []byte(id))
+	identity, err := identifyStorageBackup(detached)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity.Marker = id
+	archive := filepath.Join(profile, "storage-recovery-archive-"+id)
+	if err = os.Mkdir(archive, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err = writeStorageJSON(filepath.Join(archive, locationFile), storageRecord{ID: id, Directory: detached, DirectoryIdentity: &identity}); err != nil {
+		t.Fatal(err)
+	}
+	detachedKey := storageExpectation(t, profile).BackupCopies[0].Key
+	hold, err = os.Open(detached)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Close()
+	if err = DeleteStorageBackup(profile, detached, detachedKey); err == nil {
+		t.Fatal("expected interrupted detached removal")
+	}
+	if err = ResetBrokenStorageForRebuild(profile); err != nil {
+		t.Fatal("unrelated detached deletion blocked reset", err)
+	}
+	if err = hold.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = DeleteStorageBackup(profile, detached, detachedKey); err != nil {
+		t.Fatal("reset lost the immutable detached receipt", err)
+	}
 }
 
 func TestDirectStorageMoveWaitsForDesktopHistory(t *testing.T) {

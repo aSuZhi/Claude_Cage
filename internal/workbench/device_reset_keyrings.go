@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/Lee-xeo/Claude-Cage/internal/durable"
@@ -437,7 +438,9 @@ func validateArchiveManifest(m deviceResetArchive, id string) error {
 		m.InventoryVersion < 0 || m.InventoryVersion > 2 || m.KeyGeneration != "" && !validClaudeSubject(m.KeyGeneration) ||
 		m.CleanKeyrings && (!validClaudeSubject(m.KeyGeneration) || len(m.LegacyScopes) != 0) ||
 		m.InstanceName != "" && (!filepath.IsLocal(m.InstanceName) || filepath.Base(m.InstanceName) != m.InstanceName || m.InstanceName == "." || strings.ContainsAny(m.InstanceName, "/\\:")) ||
-		m.ContainerArchiveID != "" && (m.ContainerArchiveID != id || m.RuntimeKind != "container") {
+		m.ContainerArchiveID != "" && (m.ContainerArchiveID != id || m.RuntimeKind != "container") ||
+		m.ContainerEngineID != "" && (m.ContainerArchiveID == "" || strings.ContainsAny(m.ContainerEngineID, "/\\:\x00") ||
+			strings.IndexFunc(m.ContainerEngineID, unicode.IsSpace) != -1) {
 		return errors.New("整机归档清单无效")
 	}
 	switch m.RuntimeKind {

@@ -92,13 +92,117 @@ func (r *lostRebuildReceipt) PrepareFresh(context.Context, *guestprofile.Profile
 	case "create-running":
 		r.running = true
 		return "N", nil
+	case "create-commit":
+		return "N", nil
+	case "create-before-start":
+		r.names["saved-N"], r.active = "N", "C"
+		return "N", nil
 	case "create-storage":
 	default:
 		panic("unexpected guest creation after a lost reply")
 	}
 	return "N", errors.New("storage.json failed after create")
 }
-func (*lostRebuildReceipt) DeleteArchive(context.Context, string) error { panic("unexpected deletion") }
+func (r *lostRebuildReceipt) WithRebuildPair(_ context.Context, archiveID, original, created string, publish func() error) error {
+	if created == "" || r.active != created || original == "" || r.names[archiveID] != original {
+		return errors.New("container pair changed")
+	}
+	if publish != nil {
+		return publish()
+	}
+	return nil
+}
+func (r *lostRebuildReceipt) DeleteArchiveIf(ctx context.Context, archiveID, original, created string) error {
+	return r.WithRebuildPair(ctx, archiveID, original, created, func() error {
+		r.removed = append(r.removed, r.names[archiveID])
+		delete(r.names, archiveID)
+		return nil
+	})
+}
+
+func TestContainerRebuildCommitPinsBothIdentities(t *testing.T) {
+	const archiveID = "aabbccdd"
+	for _, policy := range []string{"irreversible", "reversible"} {
+		for _, holder := range []string{"unchanged", "before-start", "active-replaced", "archive-replaced", "archive-missing", "active-missing"} {
+			t.Run(policy+"/"+holder, func(t *testing.T) {
+				s := testServer(t)
+				p, err := guestprofile.Create(s.profile, guestprofile.Options{Hostname: "ORIGINAL"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				r := &lostRebuildReceipt{memoryArchiveRuntime: memoryArchiveRuntime{active: "A", names: map[string]string{}, mode: "create-commit"}}
+				if holder == "before-start" {
+					r.mode = "create-before-start"
+				}
+				s.deviceReset.startEnv = func(bool) error {
+					m, err := s.hostArchive(archiveID)
+					if err != nil || m.State != "staging" || m.ContainerEngineID != "A" || r.active != "N" || r.names[archiveID] != "A" {
+						t.Fatal("start without the original intent and created container", m, err, r)
+					}
+					r.running = true
+					switch holder {
+					case "active-replaced":
+						r.names["saved-N"], r.active = "N", "C"
+					case "archive-replaced":
+						r.names["saved-A"], r.names[archiveID] = "A", "C"
+					case "archive-missing":
+						delete(r.names, archiveID)
+					case "active-missing":
+						r.active = ""
+					}
+					return nil
+				}
+				m := deviceResetArchive{ID: archiveID, RuntimeKind: "container", State: "staging"}
+				irreversible := policy == "irreversible"
+				err = s.executeContainerRebuild(t.Context(), r, p, deviceResetSummary{}, m, irreversible)
+				saved, readErr := s.hostArchive(archiveID)
+				if holder == "unchanged" {
+					if err != nil || r.active != "N" || !r.running || len(r.stopped) != 0 {
+						t.Fatal(err, r)
+					}
+					if irreversible {
+						if !slices.Equal(r.removed, []string{"A"}) || r.names[archiveID] != "" || !errors.Is(readErr, errHostArchiveAbsent) {
+							t.Fatal("wrong irreversible commit", saved, readErr, r)
+						}
+					} else if len(r.removed) != 0 || r.names[archiveID] != "A" || readErr != nil || saved.State != "ready" || saved.ContainerEngineID != "A" {
+						t.Fatal("wrong reversible commit", saved, readErr, r)
+					}
+					return
+				}
+				if err == nil || readErr != nil || saved.State != "staging" || saved.ContainerEngineID != "A" ||
+					len(r.stopped) != 0 || len(r.removed) != 0 || len(r.restores) != 0 {
+					t.Fatal("identity conflict committed or displaced a container", saved, err, readErr, r)
+				}
+				if (holder == "active-replaced" || holder == "before-start") && (r.active != "C" || r.names["saved-N"] != "N" || r.names[archiveID] != "A") ||
+					holder == "archive-replaced" && (r.active != "N" || r.names["saved-A"] != "A" || r.names[archiveID] != "C") {
+					t.Fatal("competing container modified", r)
+				}
+			})
+		}
+	}
+}
+
+func TestArchiveManifestEngineID(t *testing.T) {
+	const id = "aabbccdd"
+	for _, tc := range []struct {
+		kind, archive, engine string
+		valid                 bool
+	}{
+		{"container", id, "old-container", true},
+		{"container", id, "", true}, // Older manifests had no engine ID.
+		{"container", id, "  ", false},
+		{"container", id, "old\ncontainer", false},
+		{"container", id, "old/container", false},
+		{"container", id, `old\container`, false},
+		{"container", "", "old-container", false},
+		{"qemu", id, "old-container", false},
+	} {
+		m := deviceResetArchive{ID: id, State: "staging", RuntimeKind: tc.kind, ContainerArchiveID: tc.archive, ContainerEngineID: tc.engine}
+		if err := validateArchiveManifest(m, id); (err == nil) != tc.valid {
+			t.Fatal(m, err)
+		}
+	}
+}
 
 func TestContainerRebuildVerifiesLostRenameReceipt(t *testing.T) {
 	const id = "ab123456"
@@ -247,7 +351,7 @@ func TestContainerArchiveProfileOnlyRoundTrip(t *testing.T) {
 				t.Fatal(p, err, e)
 			}
 			b, err := s.hostArchive(second)
-			if err != nil || b.State != "ready" || b.ContainerArchiveID != second || !b.HasGuestProfile {
+			if err != nil || b.State != "ready" || b.ContainerArchiveID != second || b.ContainerEngineID != "B" || !b.HasGuestProfile {
 				t.Fatal(b, err)
 			}
 		})
@@ -289,7 +393,7 @@ func (r *memoryArchiveRuntime) RestoreIntoVacantName(_ context.Context, id, expe
 func TestDeviceResetContainerSwapPreservesBothIdentities(t *testing.T) {
 	const target = "12345678"
 	const swap = "87654321"
-	for _, mode := range []string{"offline", "storage", "profile-move", "cannot-return"} {
+	for _, mode := range []string{"offline", "storage", "profile-move", "cannot-return", "changed-engine-id"} {
 		t.Run(mode, func(t *testing.T) {
 			s := testServer(t)
 			r := &memoryArchiveRuntime{active: "A", names: map[string]string{target: "B"}, mode: mode}
@@ -298,6 +402,9 @@ func TestDeviceResetContainerSwapPreservesBothIdentities(t *testing.T) {
 				t.Fatal(err)
 			}
 			m := deviceResetArchive{ID: target, RuntimeKind: "container", ContainerArchiveID: target, State: "ready", HasGuestProfile: true}
+			if mode == "changed-engine-id" {
+				m.ContainerEngineID = "original-B"
+			}
 			if err := saveArchiveManifest(src, m); err != nil {
 				t.Fatal(err)
 			}

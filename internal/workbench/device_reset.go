@@ -101,6 +101,7 @@ type deviceResetArchive struct {
 	HasBaseBuiltBy     bool                  `json:"has_base_built_by,omitempty"`
 	HasGuestProfile    bool                  `json:"has_guest_profile,omitempty"`
 	ContainerArchiveID string                `json:"container_archive_id,omitempty"`
+	ContainerEngineID  string                `json:"container_engine_id,omitempty"`
 	PreviousProfile    *guestprofile.Profile `json:"previous_profile,omitempty"`
 }
 
@@ -1089,7 +1090,8 @@ type rebuildContainerRuntime interface {
 	RestoreArchiveReplacing(context.Context, string, string, string) error
 	StopIfCurrent(context.Context, string) error
 	PrepareFresh(context.Context, *guestprofile.Profile, *guestidentity.Identity, io.Writer) (string, error)
-	DeleteArchive(context.Context, string) error
+	WithRebuildPair(context.Context, string, string, string, func() error) error
+	DeleteArchiveIf(context.Context, string, string, string) error
 }
 
 func (s *Server) executeContainerRebuild(ctx context.Context, env rebuildContainerRuntime, nextProfile *guestprofile.Profile, beforeSummary deviceResetSummary, manifest deviceResetArchive, irreversible bool) error {
@@ -1114,6 +1116,7 @@ func (s *Server) executeContainerRebuild(ctx context.Context, env rebuildContain
 		return err
 	}
 	manifest.ContainerArchiveID = manifest.ID // Reserve the name even if the engine loses its rename reply.
+	manifest.ContainerEngineID = current.ContainerID
 	archiveDir, err := s.publishArchiveIntent(manifest)
 	if err != nil {
 		return err
@@ -1128,6 +1131,9 @@ func (s *Server) executeContainerRebuild(ctx context.Context, env rebuildContain
 		defer cancel()
 		active, activeErr := env.State(back)
 		archived, archiveErr := env.ArchiveContainerID(back, manifest.ID)
+		if startAttempted && (!active.Exists || active.ContainerID != createdID || archived != current.ContainerID) {
+			return errors.Join(cause, errors.New("重建中的容器身份已变化，已保留两侧现场与归档意图"), activeErr, archiveErr)
+		}
 		var restoreErr error
 		if activeErr == nil && archiveErr == nil && archived == current.ContainerID {
 			if createdID == "" {
@@ -1184,7 +1190,15 @@ func (s *Server) executeContainerRebuild(ctx context.Context, env rebuildContain
 		return rollback(fmt.Errorf("创建新容器失败：%w", err))
 	}
 	startAttempted = true
-	startErr := s.hookStartEnv(false)
+	if err := env.WithRebuildPair(ctx, manifest.ID, current.ContainerID, createdID, nil); err != nil {
+		return rollback(err)
+	}
+	var startErr error
+	if s.deviceReset.startEnv != nil {
+		startErr = s.deviceReset.startEnv(false)
+	} else {
+		startErr = s.startEnvironmentForContainer(false, false, &containerenv.RebuildTarget{ActiveID: createdID, ArchiveID: manifest.ID, OldID: current.ContainerID})
+	}
 	var netErr networkCheckError
 	if startErr != nil && !errors.As(startErr, &netErr) {
 		return rollback(fmt.Errorf("启动新容器失败：%w", startErr))
@@ -1192,8 +1206,8 @@ func (s *Server) executeContainerRebuild(ctx context.Context, env rebuildContain
 
 	finalArchiveID := manifest.ID
 	if irreversible {
-		if err := env.DeleteArchive(ctx, manifest.ID); err != nil {
-			return err
+		if err := env.DeleteArchiveIf(ctx, manifest.ID, current.ContainerID, createdID); err != nil {
+			return rollback(err)
 		}
 		if err := os.RemoveAll(archiveDir); err != nil {
 			return err
@@ -1203,9 +1217,11 @@ func (s *Server) executeContainerRebuild(ctx context.Context, env rebuildContain
 		}
 		finalArchiveID = ""
 	} else {
-		manifest.State = "ready"
-		if err := saveArchiveManifest(archiveDir, manifest); err != nil {
-			return err
+		if err := env.WithRebuildPair(ctx, manifest.ID, current.ContainerID, createdID, func() error {
+			manifest.State = "ready"
+			return saveArchiveManifest(archiveDir, manifest)
+		}); err != nil {
+			return rollback(err)
 		}
 	}
 
@@ -1546,7 +1562,7 @@ func (s *Server) deleteDeviceArchive(ctx context.Context, id string) error {
 				if err != nil {
 					return err
 				}
-				if err = env.DeleteArchive(ctx, id); err != nil {
+				if err = env.DeleteArchiveIf(ctx, id, manifest.ContainerEngineID, ""); err != nil {
 					return err
 				}
 			}

@@ -26,6 +26,7 @@ import (
 )
 
 var loadConfig = cage.Load
+var errRebuildIdentity = errors.New("活动容器与本次新建容器身份不符")
 
 // previousDNSFile keeps the DNS options of previous-profile.json, whose
 // configuration JSON does not carry them.
@@ -115,6 +116,10 @@ func (s *Server) guestControlWithStderr(ctx context.Context, script string) ([]b
 	return s.link().output(ctx, script, "", true)
 }
 func (s *Server) attach() error {
+	return s.attachContainer(nil)
+}
+
+func (s *Server) attachContainer(target *containerenv.RebuildTarget) error {
 	if err := s.requireStorageReady(); err != nil {
 		return err
 	}
@@ -131,6 +136,9 @@ func (s *Server) attach() error {
 		state, err := environment.State(ctx)
 		if err != nil {
 			return err
+		}
+		if target != nil && (!state.Exists || state.ContainerID != target.ActiveID) {
+			return errRebuildIdentity
 		}
 		if !state.Running {
 			return errors.New("环境尚未启动")
@@ -149,6 +157,8 @@ func (s *Server) attach() error {
 			}
 			return errors.New("容器网络与文件连接尚未就绪，请重试启动")
 		}
+	} else if target != nil {
+		return errRebuildIdentity
 	} else if !s.vmRunning() {
 		return errors.New("环境尚未启动")
 	}
@@ -251,6 +261,10 @@ func (s *Server) monitor(ctx context.Context) {
 }
 
 func (s *Server) runCage(args ...string) error {
+	return s.runCageForContainer(nil, args...)
+}
+
+func (s *Server) runCageForContainer(target *containerenv.RebuildTarget, args ...string) error {
 	boot := len(args) > 0 && args[0] == "vm-start"
 	if boot {
 		if err := s.requireCurrentLinuxTransferMount(); err != nil {
@@ -291,6 +305,15 @@ func (s *Server) runCage(args ...string) error {
 		cmd.Env = append(cmd.Env, cage.InstallTLS12Env+"=1")
 	}
 	if boot {
+		value := ""
+		if target != nil {
+			raw, err := json.Marshal(target)
+			if err != nil {
+				return err
+			}
+			value = string(raw)
+		}
+		cmd.Env = append(cmd.Env, containerenv.RebuildTargetEnv+"="+value)
 		if v := resolvedGuestTheme(s.profile); v != "" {
 			cmd.Env = append(cmd.Env, cage.GuestThemeEnv+"="+v)
 		}
@@ -347,6 +370,10 @@ func (s *Server) startEnvironment(syncTimezone bool) error {
 }
 
 func (s *Server) startEnvironmentDisk(syncTimezone, rebuild bool) error {
+	return s.startEnvironmentForContainer(syncTimezone, rebuild, nil)
+}
+
+func (s *Server) startEnvironmentForContainer(syncTimezone, rebuild bool, target *containerenv.RebuildTarget) error {
 	s.desktopViews.reset()
 	s.browserViews.reset()
 	s.link().session.close()
@@ -384,6 +411,9 @@ func (s *Server) startEnvironmentDisk(syncTimezone, rebuild bool) error {
 		if err != nil {
 			return err
 		}
+		if target != nil && (!state.Exists || state.ContainerID != target.ActiveID) {
+			return errRebuildIdentity
+		}
 		if state.Running && !state.MountsReady {
 			s.mu.Lock()
 			s.ready = false
@@ -393,6 +423,9 @@ func (s *Server) startEnvironmentDisk(syncTimezone, rebuild bool) error {
 			return failure
 		}
 	} else {
+		if target != nil {
+			return errRebuildIdentity
+		}
 		// A container's share is sshfs over a quoted path, a VM's is Lima's.
 		if err := mountableEnvironmentDir(s.environmentDir()); err != nil {
 			return err
@@ -438,7 +471,7 @@ func (s *Server) startEnvironmentDisk(syncTimezone, rebuild bool) error {
 		}
 	}
 
-	if !rebuild {
+	if !rebuild && target == nil {
 		attachErr := s.attach()
 		if guestComponentsUnavailable(attachErr) {
 			return s.synchronizeEnvironment()
@@ -507,7 +540,7 @@ func (s *Server) startEnvironmentDisk(syncTimezone, rebuild bool) error {
 	} else if probeErr != nil {
 		s.setMessage("代理出口无法通过检查，正在启动离线环境…")
 	}
-	if !containerenv.Configured(s.profile) && !s.limaEnvironmentPrepared() {
+	if target == nil && !containerenv.Configured(s.profile) && !s.limaEnvironmentPrepared() {
 		s.setMessage("首次准备 Linux 环境与开发工具，可能需要数分钟…")
 		job := s.jobs.execution()
 		job.setSetupProgress(&SetupProgress{Phase: "image", System: linuxSystem, Label: "正在准备 " + guestProgressName(linuxSystem) + " 镜像"})
@@ -522,15 +555,18 @@ func (s *Server) startEnvironmentDisk(syncTimezone, rebuild bool) error {
 	if rebuild {
 		boot = append(boot, "--reset")
 	}
-	if err = s.runCage(boot...); err != nil {
+	if err = s.runCageForContainer(target, boot...); err != nil {
 		return err
 	}
 	for i := 0; i < 8; i++ {
 		if s.operationContext().Err() != nil {
 			return s.operationContext().Err()
 		}
-		if err = s.attach(); err == nil {
+		if err = s.attachContainer(target); err == nil {
 			return s.checkNetworkIfWanted()
+		}
+		if errors.Is(err, errRebuildIdentity) {
+			return err
 		}
 		time.Sleep(time.Second)
 	}

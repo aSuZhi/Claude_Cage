@@ -43,6 +43,7 @@ type storageRecord struct {
 	Backups           []string                         `json:"backups,omitempty"`
 	CleanBackups      map[string]string                `json:"clean_backups,omitempty"`
 	BackupIdentities  map[string]storageBackupIdentity `json:"backup_identities,omitempty"`
+	BackupOrigins     map[string]string                `json:"backup_origins,omitempty"` // migration that first registered a carried backup
 	LastDeletedBackup string                           `json:"last_deleted_backup,omitempty"`
 	LastBackupAction  string                           `json:"last_backup_action,omitempty"`
 	DirectoryIdentity *storageBackupIdentity           `json:"directory_identity,omitempty"`
@@ -84,6 +85,9 @@ func writeStorageJSON(path string, value any) error {
 	data, err := json.Marshal(value)
 	if err != nil {
 		return err
+	}
+	if filepath.Base(path) == settledStorageFile && len(data) > 4<<20 {
+		return errors.New("存储备份结算记录超出可读取的大小上限")
 	}
 	f, err := os.CreateTemp(filepath.Dir(path), ".storage-config-*")
 	if err != nil {
@@ -182,7 +186,24 @@ func storagePrivatePathsLocked(profile string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	private := append([]string(nil), r.Backups...)
+	copies, _, err := storageHistoryLocked(profile)
+	if err != nil {
+		return nil, err
+	}
+	var private []string
+	for i := len(copies) - 1; i >= 0; i-- {
+		b := copies[i]
+		if b.isSettled() {
+			continue
+		}
+		private = append(private, b.Directory)
+		identity := b.deleteIdentity()
+		renamed, err := storageBackupSiblings(b.Directory, &identity, false)
+		if err != nil {
+			return nil, err
+		}
+		private = append(private, renamed...)
+	}
 	if r.Directory != "" {
 		private = append(private, r.Directory)
 	} else if _, e := os.Readlink(storageAnchor(profile)); e == nil {
@@ -191,15 +212,6 @@ func storagePrivatePathsLocked(profile string) ([]string, error) {
 			return nil, e
 		}
 		private = append(private, real)
-	}
-	copies, _, err := storageHistoryLocked(profile)
-	if err != nil {
-		return nil, err
-	}
-	for _, copy := range copies {
-		if copy.settled == "" && (copy.pending || copy.source != "") {
-			private = append(private, copy.Directory)
-		}
 	}
 	return private, nil
 }
@@ -571,6 +583,12 @@ func MoveStorageUnderHistoryLock(ctx context.Context, profile, directory string,
 	}
 	id := fmt.Sprintf("%x", token)
 	next := storageRecord{Directory: directory, ID: id, Backups: append([]string(nil), previous.Backups...), CleanBackups: previous.CleanBackups, BackupIdentities: previous.BackupIdentities}
+	if len(next.Backups) > 0 {
+		next.BackupOrigins = make(map[string]string, len(next.Backups))
+		for _, backup := range next.Backups {
+			next.BackupOrigins[backup] = previous.backupOrigin(backup)
+		}
+	}
 	anchorBackup := filepath.Join(profile, "state-backup-"+id)
 	src := anchor
 	info, statErr := os.Lstat(anchor)
@@ -876,6 +894,22 @@ func ResetBrokenStorageForRebuild(profile string) error {
 		return err
 	}
 
+	// Detaching a live registration would change its key. Finish its
+	// authorized deletion first so a markerless remainder stays resumable.
+	dir, err := os.OpenRoot(profile)
+	if err != nil {
+		return err
+	}
+	ledger, err := readStorageSettlements(dir)
+	dir.Close()
+	if err != nil {
+		return err
+	}
+	for _, receipt := range ledger.Receipts {
+		if receipt.Active && receipt.Action == "deleting" {
+			return fmt.Errorf("请先完成冷备份的删除，再重建存储：%s", receipt.Directory)
+		}
+	}
 	anchor := storageAnchor(profile)
 	anchorInfo, anchorErr := os.Lstat(anchor)
 	if anchorErr != nil && !errors.Is(anchorErr, os.ErrNotExist) {

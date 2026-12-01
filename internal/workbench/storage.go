@@ -223,9 +223,14 @@ func (s *Server) deleteStorageBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	var input struct {
 		Backup      string `json:"backup"`
+		Key         string `json:"key"`
 		MissingOnly bool   `json:"missing_only"`
 	}
 	if !readJSON(w, r, &input) {
+		return
+	}
+	if len(input.Key) != 64 || strings.Trim(input.Key, "0123456789abcdef") != "" {
+		http.Error(w, "备份登记标识无效，请刷新存储列表后重试", http.StatusBadRequest)
 		return
 	}
 	s.launchRequest(w, r, "storage", func() error {
@@ -237,7 +242,7 @@ func (s *Server) deleteStorageBackup(w http.ResponseWriter, r *http.Request) {
 			if input.MissingOnly {
 				remove = cage.UnregisterMissingStorageBackup
 			}
-			if err := remove(s.profile, input.Backup); err != nil {
+			if err := remove(s.profile, input.Backup, input.Key); err != nil {
 				return err
 			}
 			return s.settleArchiveRemoval(s.operationContext())

@@ -102,18 +102,30 @@ func TestDetachedStoragePathsRemainPrivateUntilSettlement(t *testing.T) {
 	if _, err := os.Lstat(unusedProfile); !os.IsNotExist(err) {
 		t.Fatal("lookup created an unused profile", err)
 	}
-	move := storageMove{Next: storageRecord{ID: strings.Repeat("f", 32), Directory: target, Backups: []string{source}}}
+	writeStorageFixture(t, filepath.Join(source, "state", "retained"), []byte("retained"))
+	id, err := identifyStorageBackup(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	renamed := source + "-renamed"
+	if err := os.Rename(source, renamed); err != nil {
+		t.Fatal(err)
+	}
+	move := storageMove{Next: storageRecord{ID: strings.Repeat("f", 32), Directory: target, Backups: []string{source},
+		BackupIdentities: map[string]storageBackupIdentity{source: {DirectoryID: id.DirectoryID}}}}
 	if err := writeStorageJSON(filepath.Join(profile, pendingFile), move); err != nil {
 		t.Fatal(err)
 	}
 	check := func() {
 		t.Helper()
 		protected, err := StoragePrivatePaths(profile)
-		if err != nil || !slices.Contains(protected, source) || !slices.Contains(protected, target) {
+		if err != nil || !slices.Contains(protected, source) || !slices.Contains(protected, target) || !slices.Contains(protected, renamed) {
 			t.Fatal("recoverable storage not excluded from project grants", protected, err)
 		}
-		if err = ValidateStorageTarget(profile, filepath.Join(target, "empty")); err == nil {
-			t.Fatal("allowed new storage under an unresolved copy")
+		for _, dir := range []string{target, renamed} {
+			if err = ValidateStorageTarget(profile, filepath.Join(dir, "empty")); err == nil {
+				t.Fatal("allowed new storage under an unresolved copy", dir)
+			}
 		}
 	}
 	check()

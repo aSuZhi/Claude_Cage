@@ -81,7 +81,9 @@ try {
   }
   assert.equal(await target.isDisabled(), true);
   assert.equal(writes.length, 3);
-  location = { ...location, directory: writes.at(-1).directory, backup: location.directory };
+  const key = (n) => String(n).repeat(64);
+  location = { ...location, directory: writes.at(-1).directory, backup: location.directory,
+    backup_copies: [{ key: key(1), directory: location.directory, state: "present", can_delete: true }] };
   state.status.job = { ...state.status.job, running: false };
   await panel.getByText(migrated, { exact: true }).waitFor();
   await page.waitForFunction(() => !document.querySelector('.environment-storage input').disabled);
@@ -93,7 +95,7 @@ try {
     const action = route.request().postDataJSON();
     deletions.push(action);
     location = { ...location, backup: "", backup_manual: false, backup_unregister: false,
-      backup_copies: location.backup_copies?.filter(copy => copy.directory !== action.backup) };
+      backup_copies: location.backup_copies.filter(copy => copy.key !== action.key) };
     state.status.job = { kind: "storage", id: "cleanup-" + deletions.length, running: false };
     return route.fulfill({ json: state.status.job });
   });
@@ -106,13 +108,14 @@ try {
   await removeBackup.click();
   await page.getByRole("dialog", { name: "删除存储备份？" }).getByRole("button", { name: "确认删除" }).click();
   await removeBackup.waitFor({ state: "hidden" });
-  assert.deepEqual(deletions, [{ backup: destination }]);
-  location = { ...location, backup: destination, backup_manual: true };
+  assert.deepEqual(deletions, [{ backup: destination, key: key(1) }]);
+  location = { ...location, backup: destination, backup_manual: true,
+    backup_copies: [{ key: key(2), directory: destination, manual: true, state: "present" }] };
   await page.reload();
   await openStorageSettings();
   await panel.getByText("旧备份未登记目录身份，请核对路径后手动清理。").waitFor();
   assert.equal(await removeBackup.count(), 0);
-  location.backup_unregister = true;
+  location.backup_copies[0] = { ...location.backup_copies[0], state: "missing", can_unregister: true };
   await page.reload();
   await openStorageSettings();
   const unregister = panel.getByRole("button", { name: "注销备份记录", exact: true });
@@ -124,34 +127,48 @@ try {
   await unregister.click();
   await prompt.getByRole("button", { name: "确认移除" }).click();
   await unregister.waitFor({ state: "hidden" });
-  assert.deepEqual(deletions[1], { backup: destination, missing_only: true });
+  assert.deepEqual(deletions[1], { backup: destination, key: key(2), missing_only: true });
   const existing = destination + "-copy";
-  const missing = destination + "-removed";
   const offline = destination + "-offline";
   location.backup_copies = [
-    { directory: existing, detached: true, state: "present", can_delete: true },
-    { directory: missing, detached: true, state: "missing", can_unregister: true },
-    { directory: offline, detached: true, state: "missing", diagnostic: "备份仍存在，已在同一父目录改名为 moved-copy" },
+    { directory: existing, key: key(3), detached: true, state: "present", can_delete: true },
+    { directory: existing, key: key(4), detached: true, state: "unavailable", diagnostic: "请连接原磁盘" },
+    { directory: offline, key: key(5), detached: true, state: "missing", diagnostic: "备份仍存在，已在同一父目录改名为 moved-copy" },
   ];
   await page.reload();
   await openStorageSettings();
-  await panel.getByText(existing, { exact: true }).waitFor();
+  await panel.getByText(`${existing} [${key(3).slice(0, 12)}]`, { exact: true }).waitFor();
+  await panel.getByText(`${existing} [${key(4).slice(0, 12)}]`, { exact: true }).waitFor();
   await panel.getByText("未找到目录", { exact: false }).first().waitFor();
   assert.equal(await removeBackup.count(), 1);
-  assert.equal(await unregister.count(), 1);
+  assert.equal(await unregister.count(), 0);
   await removeBackup.click();
-  assert.ok((await confirm.innerText()).includes(existing));
+  assert.ok((await confirm.innerText()).includes(`${existing} [${key(3).slice(0, 12)}]`));
   await confirm.getByRole("button", { name: "确认删除", exact: true }).click();
-  await panel.getByText(existing, { exact: true }).waitFor({ state: "hidden" });
+  await panel.getByText(existing, { exact: true }).waitFor();
+  assert.equal(await removeBackup.count(), 0);
+  const secondCopy = location.backup_copies.find(copy => copy.key === key(4));
+  assert.ok(secondCopy, "deleting the first disk removed the second registration");
+  Object.assign(secondCopy, { state: "missing", can_unregister: true, diagnostic: "" });
+  await page.reload();
+  await openStorageSettings();
   await unregister.click();
-  assert.ok((await prompt.innerText()).includes(missing));
+  assert.ok((await prompt.innerText()).includes(existing));
   await prompt.getByRole("button", { name: "确认移除", exact: true }).click();
-  await panel.getByText(missing, { exact: true }).waitFor({ state: "hidden" });
+  await panel.getByText(existing, { exact: true }).waitFor({ state: "hidden" });
   await panel.getByText(offline, { exact: true }).waitFor();
   await panel.getByText(/已在同一父目录改名为 moved-copy/).waitFor();
   assert.equal(await removeBackup.count(), 0);
   assert.equal(await unregister.count(), 0);
-  assert.deepEqual(deletions.slice(2), [{ backup: existing }, { backup: missing, missing_only: true }]);
+  assert.deepEqual(deletions.slice(2), [
+    { backup: existing, key: key(3) }, { backup: existing, key: key(4), missing_only: true },
+  ]);
+  location = { directory: migrated, backup: destination, backup_unregister: true };
+  await page.reload();
+  await openStorageSettings();
+  await panel.getByText(destination, { exact: true }).waitFor();
+  assert.equal(await removeBackup.count(), 0);
+  assert.equal(await unregister.count(), 0);
   assert.deepEqual(errors, []);
   console.log(`Storage migration, confirmed deletion, explicit unregistration and independent detached copies passed (${platform}, ${process.env.CAGE_TEST_BROWSER || "chromium"}, ${page.viewportSize().width}px)`);
 } catch (error) {

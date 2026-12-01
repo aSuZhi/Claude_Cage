@@ -13,8 +13,102 @@ import (
 	"time"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"github.com/lima-vm/lima/v2/pkg/guestidentity"
 )
+
+func TestBoundContainerStartupAndArchiveCommit(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const oldID, newID = "original", "created"
+	config := fixtureConfig()
+	config.Engine, config.Socket, config.Executable = "podman", "", bash
+	if _, err := Configure(dir, config); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(RebuildTargetEnv, `{"active_id":"created","archive_id":"aabbccdd","old_id":"original"}`)
+	r, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := r.Name() + "-archive-aabbccdd"
+	write := func(path, data string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("container", "if test \"$1\" = ls; then test ! -f "+r.Name()+" || echo "+r.Name()+"; exit 0; fi\n"+
+		"test \"$1\" = inspect || exit 2\nif test -f \"$2\"; then cat \"$2\"; else echo 'no such container' >&2; exit 1; fi\n")
+	for _, tc := range []struct {
+		name, active, archived string
+		running, rebuild, ok   bool
+	}{
+		{"matched", newID, oldID, false, true, true},
+		{"other-active", "other", oldID, false, true, false},
+		{"missing-active", "", oldID, false, true, false},
+		{"other-archive", newID, "other", false, true, false},
+		{"missing-archive", newID, "", false, true, false},
+		{"running-archive", newID, oldID, true, true, false},
+		{"explicit-other", "", "other", false, false, false},
+		{"explicit-missing", "", "", false, false, true},
+		{"explicit-matched", "", oldID, false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for name, id := range map[string]string{r.Name(): tc.active, archive: tc.archived} {
+				if id == "" {
+					if err := os.Remove(name); err != nil && !os.IsNotExist(err) {
+						t.Fatal(err)
+					}
+					continue
+				}
+				entry := engineContainer{Name: name, ID: id}
+				entry.Config.Labels = map[string]string{profileLabel: r.identity}
+				entry.State.Running = name == archive && tc.running
+				raw, err := json.Marshal([]engineContainer{entry})
+				if err != nil {
+					t.Fatal(err)
+				}
+				write(name, string(raw))
+			}
+			active, err := r.inspectContainer(t.Context())
+			if tc.active == newID && (err != nil || active == nil || active.ID != newID) || tc.active != newID && err == nil {
+				t.Fatal("startup accepted the wrong active identity", active, err)
+			}
+			expected := ""
+			if tc.rebuild {
+				expected = newID
+			}
+			committed := ""
+			err = r.commitCheckedArchive(t.Context(), archive, oldID, expected, func(id string) error { committed = id; return nil })
+			if (err == nil) != tc.ok || tc.ok && tc.archived != "" && committed != oldID || (!tc.ok || tc.archived == "") && committed != "" {
+				t.Fatal("incorrect engine commit", committed, err)
+			}
+		})
+	}
+	if err := host.EnsurePrivateDir(r.InstanceDir()); err != nil {
+		t.Fatal(err)
+	}
+	for _, identity := range []string{"other", newID} {
+		raw, _ := json.Marshal(map[string]string{"container_id": identity, "engine": "podman"})
+		if err := host.ReplacePrivate(filepath.Join(r.InstanceDir(), "storage.json"), raw, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.checkRebuildStart(t.Context()); (err == nil) != (identity == newID) {
+			t.Fatal("wrong storage identity check", identity, err)
+		}
+	}
+	if err := os.Remove(archive); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.checkRebuildStart(t.Context()); err == nil {
+		t.Fatal("startup accepted a lost archive")
+	}
+}
 
 func TestCreateReceiptSurvivesLaterFailure(t *testing.T) {
 	bash, err := exec.LookPath("bash")

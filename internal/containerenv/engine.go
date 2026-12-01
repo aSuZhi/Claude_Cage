@@ -124,6 +124,17 @@ func (w *limitedWriter) Write(data []byte) (int, error) {
 }
 
 func (r *Runtime) inspectContainer(ctx context.Context) (*engineContainer, error) {
+	active, err := r.findProfileContainer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if r.rebuild != nil && (active == nil || active.ID != r.rebuild.ActiveID || strings.TrimPrefix(active.Name, "/") != r.Name()) {
+		return nil, errors.New("活动容器与本次新建容器身份不符")
+	}
+	return active, nil
+}
+
+func (r *Runtime) findProfileContainer(ctx context.Context) (*engineContainer, error) {
 	// Query containers matching this profile label, ignoring explicit device-reset
 	// archives (<name>-archive-<id>). An empty result is absence, while engine or
 	// permission failures remain errors rather than triggering creation.

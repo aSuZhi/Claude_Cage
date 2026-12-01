@@ -16,6 +16,16 @@ import (
 
 const profileLabel = "cn.cage.profile"
 
+// RebuildTargetEnv carries the transaction's pinned identities into vm-start
+// and its network worker. Ordinary starts leave it empty.
+const RebuildTargetEnv = "CAGE_CONTAINER_REBUILD_TARGET"
+
+type RebuildTarget struct {
+	ActiveID  string `json:"active_id"`
+	ArchiveID string `json:"archive_id"`
+	OldID     string `json:"old_id"`
+}
+
 type Config struct {
 	Engine      string `json:"engine"`
 	Executable  string `json:"executable"`
@@ -29,6 +39,7 @@ type Runtime struct {
 	profile  string
 	config   Config
 	identity string
+	rebuild  *RebuildTarget
 }
 
 var imageIDPattern = regexp.MustCompile(`^(?:sha256:|[a-zA-Z0-9][a-zA-Z0-9./:_-]*@sha256:)[a-f0-9]{64}$`)
@@ -87,7 +98,16 @@ func Load(profile string) (*Runtime, error) {
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
-	return newRuntime(profile, config), nil
+	r := newRuntime(profile, config)
+	if raw := os.Getenv(RebuildTargetEnv); raw != "" {
+		var target RebuildTarget
+		if json.Unmarshal([]byte(raw), &target) != nil || !archiveIDPattern.MatchString(target.ArchiveID) ||
+			target.ActiveID == "" || target.OldID == "" || target.OldID == target.ActiveID {
+			return nil, errors.New("容器重建身份记录无效")
+		}
+		r.rebuild = &target
+	}
+	return r, nil
 }
 
 func Configure(profile string, config Config) (*Runtime, error) {

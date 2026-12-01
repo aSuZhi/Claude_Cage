@@ -68,6 +68,9 @@ func (r *Runtime) Prepare(ctx context.Context, log io.Writer) error {
 		if container.HostConfig.CgroupParent != r.resourceSlice() {
 			return errors.New("已有容器缺少宿主资源边界；未重建或删除原数据")
 		}
+		if r.rebuild != nil {
+			return r.checkRebuildStart(ctx)
+		}
 		return r.recordStorage(ctx, container.ID)
 	}
 	for _, device := range []string{"/dev/fuse", "/dev/net/tun"} {
@@ -138,4 +141,23 @@ func (r *Runtime) recordStorage(ctx context.Context, containerID string) error {
 		return err
 	}
 	return host.ReplacePrivate(filepath.Join(r.InstanceDir(), "storage.json"), raw, nil)
+}
+
+func (r *Runtime) checkRebuildStart(ctx context.Context) error {
+	archivedID, err := r.ArchiveContainerID(ctx, r.rebuild.ArchiveID)
+	if err != nil || archivedID != r.rebuild.OldID {
+		return errors.Join(errors.New("归档容器与本次重建身份不符"), err)
+	}
+	raw, err := host.ReadPrivateBytes(filepath.Join(r.InstanceDir(), "storage.json"), 64<<10)
+	if err != nil {
+		return err
+	}
+	var record struct {
+		ContainerID string `json:"container_id"`
+		Engine      string `json:"engine"`
+	}
+	if json.Unmarshal(raw, &record) != nil || record.ContainerID != r.rebuild.ActiveID || record.Engine != r.config.Engine {
+		return errors.New("容器存储记录与本次新建容器身份不符")
+	}
+	return nil
 }

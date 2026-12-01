@@ -107,7 +107,7 @@ else:
 		t.Fatal(err)
 	}
 	left := s.listDeviceResetArchives()
-	if len(left) != 1 || !left[0].cleanFor(gen) {
+	if len(left) != 1 || !left[0].cleanFor(gen) || left[0].ContainerEngineID != "active-fixture" {
 		t.Fatal("container swap lost its proof", left)
 	}
 	b, err = os.ReadFile(filepath.Join(fixture, "names.json"))
@@ -115,6 +115,31 @@ else:
 	if err != nil || json.Unmarshal(b, &names) != nil || names[r.Name()] != "retired-fixture" || names[r.Name()+"-archive-"+left[0].ID] != "active-fixture" {
 		t.Fatal("identity-less active container was discarded")
 	}
+	archiveName := r.Name() + "-archive-" + left[0].ID
+	saveNames := func() {
+		t.Helper()
+		raw, err := json.Marshal(names)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(fixture, "names.json"), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	names[archiveName] = "unrelated-fixture"
+	saveNames()
+	if err = s.deleteDeviceArchive(t.Context(), left[0].ID); err == nil {
+		t.Fatal("explicit delete accepted replacement at archive name")
+	}
+	if engineID, err := r.ArchiveContainerID(t.Context(), left[0].ID); err != nil || engineID != "unrelated-fixture" {
+		t.Fatal("deleted replacement container", engineID, err)
+	}
+	if m, err := s.hostArchive(left[0].ID); err != nil || m.ContainerEngineID != "active-fixture" {
+		t.Fatal("deleted host evidence after engine conflict", m, err)
+	}
+	delete(names, archiveName)
+	saveNames()
+	// A prior successful engine deletion with a lost host receipt can finish.
 	if err = s.deleteDeviceArchive(context.Background(), left[0].ID); err != nil {
 		t.Fatal(err)
 	}

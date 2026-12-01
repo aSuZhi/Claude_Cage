@@ -50,6 +50,9 @@ func configureContainer(configPath string) error {
 func containerOperation(configPath string, args []string, cfg cage.Config, keepProxy bool) (bool, error) {
 	profile := filepath.Dir(configPath)
 	if !containerenv.Configured(profile) {
+		if os.Getenv(containerenv.RebuildTargetEnv) != "" {
+			return true, errors.New("本次新建容器配置缺失")
+		}
 		return false, nil
 	}
 	switch args[0] {

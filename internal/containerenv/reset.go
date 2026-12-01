@@ -213,8 +213,30 @@ func restoreStoppedArchive(ctx context.Context, engine restoreEngine, source, ac
 	return nil
 }
 
-// DeleteArchive permanently removes a stopped archived container.
-func (r *Runtime) DeleteArchive(ctx context.Context, archiveID string) error {
+// WithRebuildPair verifies both names under lifecycle.lock. A reversible
+// rebuild publishes its ready manifest before releasing the same lock.
+func (r *Runtime) WithRebuildPair(ctx context.Context, archiveID, oldID, newID string, publish func() error) error {
+	if newID == "" {
+		return errors.New("缺少本次新建容器身份")
+	}
+	return r.withCheckedArchive(ctx, archiveID, oldID, newID, func(string) error {
+		if publish != nil {
+			return publish()
+		}
+		return nil
+	})
+}
+
+// DeleteArchiveIf accepts an absent archive only for an explicit deletion.
+// A rebuild must prove both immutable IDs before removing the original.
+func (r *Runtime) DeleteArchiveIf(ctx context.Context, archiveID, oldID, newID string) error {
+	return r.withCheckedArchive(ctx, archiveID, oldID, newID, func(id string) error {
+		_, err := r.output(ctx, "rm", "--", id)
+		return err
+	})
+}
+
+func (r *Runtime) withCheckedArchive(ctx context.Context, archiveID, oldID, newID string, commit func(string) error) error {
 	target, err := r.archiveContainerName(archiveID)
 	if err != nil {
 		return err
@@ -224,18 +246,40 @@ func (r *Runtime) DeleteArchive(ctx context.Context, archiveID string) error {
 		return err
 	}
 	defer unlock()
+	return r.commitCheckedArchive(ctx, target, oldID, newID, commit)
+}
+
+// Called with the lifecycle lock held.
+func (r *Runtime) commitCheckedArchive(ctx context.Context, target, oldID, newID string, commit func(string) error) error {
+	if newID != "" {
+		if oldID == "" || oldID == newID {
+			return errors.New("新旧容器身份未确认")
+		}
+		active, err := r.inspectNamed(ctx, r.Name())
+		if err != nil {
+			return err
+		}
+		if active == nil || active.ID != newID {
+			return errors.New("活动容器与本次新建容器身份不符，已保留归档")
+		}
+	}
 	archived, err := r.inspectNamed(ctx, target)
 	if err != nil {
 		return err
 	}
 	if archived == nil {
+		if newID != "" {
+			return errors.New("本次归档容器缺失，已保留归档记录")
+		}
 		return nil
 	}
-	if archived.State.Running {
-		return errors.New("归档容器仍在运行，拒绝删除")
+	if oldID != "" && archived.ID != oldID {
+		return errors.New("归档容器身份已变化，已保留归档")
 	}
-	_, err = r.output(ctx, "rm", "--", archived.ID)
-	return err
+	if archived.State.Running {
+		return errors.New("归档容器仍在运行，已保留归档")
+	}
+	return commit(archived.ID)
 }
 
 // PrepareFresh creates a brand-new stopped container using the supplied

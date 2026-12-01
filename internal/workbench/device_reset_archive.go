@@ -237,7 +237,8 @@ func (s *Server) swapContainerArchive(ctx context.Context, env archiveContainerR
 		return err
 	}
 	targetID, err := env.ArchiveContainerID(ctx, m.ID)
-	if err != nil || (targetID == "") != (m.ContainerArchiveID == "") || targetID != "" && targetID == current.ContainerID {
+	if err != nil || (targetID == "") != (m.ContainerArchiveID == "") || targetID != "" && targetID == current.ContainerID ||
+		m.ContainerEngineID != "" && m.ContainerEngineID != targetID {
 		return errors.Join(errors.New("待恢复容器身份未确认"), err)
 	}
 	if err = checkVacantArchive(ctx, env, swapID); err != nil {
@@ -247,6 +248,7 @@ func (s *Server) swapContainerArchive(ctx context.Context, env archiveContainerR
 	swap.ID, swap.State, swap.CreatedAt, swap.RuntimeKind = swapID, "staging", time.Now().Unix(), "container"
 	if current.Exists {
 		swap.ContainerArchiveID = swapID
+		swap.ContainerEngineID = current.ContainerID
 	}
 	if identity != nil {
 		swap.PreviousHostname = identity.Hostname

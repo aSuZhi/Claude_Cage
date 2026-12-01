@@ -21,10 +21,10 @@ func TestContainerArchiveIgnoreAndValidation(t *testing.T) {
 		profile:  profile,
 		identity: "abc123def456",
 		config: Config{
-			Engine:     "podman",
-			Executable: script,
-			Image:      "example/cage@sha256:" + strings.Repeat("a", 64),
-			CPUs:       2,
+			Engine:      "podman",
+			Executable:  script,
+			Image:       "example/cage@sha256:" + strings.Repeat("a", 64),
+			CPUs:        2,
 			MemoryBytes: 2 << 30,
 		},
 	}
@@ -90,7 +90,7 @@ exit 0
 	if archived != r.Name()+"-archive-deadbeef1234" {
 		t.Fatalf("archived name = %q", archived)
 	}
-	if err := r.DeleteArchive(t.Context(), "deadbeef1234"); err != nil {
+	if err := r.DeleteArchiveIf(t.Context(), "deadbeef1234", "c-arch", ""); err != nil {
 		t.Fatalf("DeleteArchive: %v", err)
 	}
 	calls, _ := os.ReadFile(logFile)

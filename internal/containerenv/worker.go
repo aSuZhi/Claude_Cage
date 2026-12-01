@@ -94,6 +94,11 @@ func (r *Runtime) Start(ctx context.Context, configPath string, log io.Writer) e
 		return err
 	}
 	defer unlock()
+	if r.rebuild != nil {
+		if err := r.checkRebuildStart(ctx); err != nil {
+			return err
+		}
+	}
 	if err := r.ensureResourceSlice(ctx); err != nil {
 		return err
 	}
