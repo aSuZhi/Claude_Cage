@@ -24,10 +24,14 @@ import (
 )
 
 //go:embed linux-app-desktop.sh
-var linuxAppDesktop string
+var linuxAppDesktopSource string
+
+var linuxAppDesktop = cage.WithDesktopLifecycle(linuxAppDesktopSource)
 
 //go:embed linux-app-session.sh
-var linuxAppSession string
+var linuxAppSessionSource string
+
+var linuxAppSession = cage.WithDesktopLifecycle(linuxAppSessionSource)
 
 const appDesktopLauncher = "/usr/local/lib/desktop-app-start.sh"
 
@@ -528,7 +532,7 @@ func (s *Server) changeDesktopApp(t desktopAppTarget, action string) error {
 		script := plan.script
 		if action == "update" {
 			s.setMessage("正在把 " + title + " 更新到官方最新版本，可在操作详情查看进度…")
-			script = "set -e\nsudo systemctl stop desktop-" + t.id + ".service 2>/dev/null || :\n" + cage.InstallTLS12Prelude(tls12Compat) + script
+			script = "set -e\n" + cage.StopDesktop("desktop-"+t.id) + "\n" + cage.InstallTLS12Prelude(tls12Compat) + script
 		} else {
 			s.setMessage("正在下载并安装 " + title + "，可在操作详情查看进度…")
 			script = cage.InstallTLS12Prelude(tls12Compat) + script

@@ -203,8 +203,8 @@ func TestAgentDoctorAndCallPointAtRunnableCommands(t *testing.T) {
 	}
 
 	empty := checks()
-	if empty["config_missing"] != "init" || empty["service_unavailable"] != "init" || empty["account_missing"] != "account.create" {
-		t.Fatalf("empty profile does not lead with init then account.create: %v", empty)
+	if empty["config_missing"] != "init" || empty["service_unavailable"] != "init" || empty["account_missing"] != "open_desktop" {
+		t.Fatalf("empty profile does not lead with init then native enrollment: %v", empty)
 	}
 	if _, err := os.Stat(filepath.Dir(path)); !os.IsNotExist(err) {
 		t.Fatal("doctor created the profile")
@@ -225,7 +225,7 @@ func TestAgentDoctorAndCallPointAtRunnableCommands(t *testing.T) {
 		t.Fatal(code)
 	}
 	initialized := checks()
-	if _, ok := initialized["config_missing"]; ok || initialized["service_unavailable"] != "service.start" || initialized["account_missing"] != "account.create" {
+	if _, ok := initialized["config_missing"]; ok || initialized["service_unavailable"] != "service.start" || initialized["account_missing"] != "open_desktop" {
 		t.Fatalf("initialized profile without service: %v", initialized)
 	}
 	if err := os.WriteFile(filepath.Join(filepath.Dir(path), "account.json"), []byte("{}"), 0600); err != nil {

@@ -203,7 +203,7 @@ if ! systemctl is-active --quiet cage-editor.socket && systemctl is-active --qui
   sudo systemctl stop cage-editor.service
 fi
 if ! systemctl is-active --quiet cage-editor.service; then
-  sudo /usr/local/bin/cage-editor-migrate
+  sudo /usr/bin/env -C / /usr/bin/python3 -I /usr/local/bin/cage-editor-migrate
 fi
 sudo systemctl reset-failed cage-editor.socket cage-editor-forward.service cage-editor.service cage-webvnc.socket 2>/dev/null || true
 sudo systemctl start cage-editor.socket cage-webvnc.socket

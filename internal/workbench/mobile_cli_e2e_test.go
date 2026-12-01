@@ -44,7 +44,7 @@ func fixtureChannelServer(t *testing.T, home string) string {
 	}
 	rewrite := fmt.Sprintf("        script = script.replace(%q, %q).replace(%q, %q).replace(%q, %q)\n",
 		terminalChannelDirectory, filepath.Join(home, "lib", "cage-cli-channel"),
-		"/usr/bin/sudo -n /usr/bin/python3", "/usr/bin/python3",
+		"/usr/bin/sudo -n /usr/bin/env -C / /usr/bin/python3", "/usr/bin/python3",
 		"st.st_uid==0", fmt.Sprintf("st.st_uid==%d", os.Getuid()))
 	rewrite += fmt.Sprintf("        script = script.replace(%q,%q)\n", fixtureBundleLine, fixtureBundleLine+"\nruntime+=bytes.fromhex(\""+fmt.Sprintf("%x", fixtureRuntimePolicy)+"\").decode()")
 	return strings.Replace(guestSessionServer, "        child = subprocess.Popen", rewrite+"        child = subprocess.Popen", 1)
@@ -156,7 +156,7 @@ func mobileTestSSHRewrite(t *testing.T, s *Server, home string, env []string, re
 							_ = req.Reply(true, nil)
 							// The fake guest may install only into its private fixture home.
 							in.Command = strings.ReplaceAll(in.Command, terminalChannelDirectory, filepath.Join(home, "lib", "cage-cli-channel"))
-							in.Command = strings.ReplaceAll(in.Command, "/usr/bin/sudo -n /usr/bin/python3", "/usr/bin/python3")
+							in.Command = strings.ReplaceAll(in.Command, "/usr/bin/sudo -n /usr/bin/env -C / /usr/bin/python3", "/usr/bin/python3")
 							in.Command = strings.ReplaceAll(in.Command, "st.st_uid==0", fmt.Sprintf("st.st_uid==%d", os.Getuid()))
 							in.Command = strings.ReplaceAll(in.Command, fixtureBundleLine, fixtureBundleLine+"\nruntime+=bytes.fromhex(\""+fmt.Sprintf("%x", fixtureRuntimePolicy)+"\").decode()")
 							in.Command = strings.Replace(in.Command, shellescape.Quote(guestSessionServer), shellescape.Quote(fixtureServer), 1)

@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "username": "Offline fixture",
+  "salt": "7vPE3oW5er6UCHNR2Bw6Fg==",
+  "nonce": "x/HvDIeJcO4BSOke",
+  "sealed_key": "Vkkp5La+bXWOvq2hAy0TwLvspOuIbYq6jb40eFmVHHuShphsLfzqGirvsfKSjCiN",
+  "recovery": {
+    "nonce": "h4GGprJWk/9replR",
+    "sealed_key": "MszmCJcqzR7HZ8gte4Rvzii8Q13mQc0tZ6AlNKBUt/zLpaFmgQzE3Z2QuhhhKwmE"
+  }
+}

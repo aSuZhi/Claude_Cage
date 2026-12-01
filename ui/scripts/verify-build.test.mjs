@@ -9,7 +9,7 @@ import { verifyBuild } from "./verify-build.mjs";
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 
 test("build verification rejects corrupted or missing frontend resources", async (t) => {
-  for (const problem of ["none", "zero JS", "invalid JS", "zero CSS", "missing script", "missing entry"]) {
+  for (const problem of ["none", "zero JS", "invalid JS", "invalid catalog", "zero CSS", "missing script", "missing entry"]) {
     await t.test(problem, async () => {
       const directory = await mkdtemp(join(tmpdir(), "cage-web-integrity-"));
       try {
@@ -19,8 +19,9 @@ test("build verification rejects corrupted or missing frontend resources", async
         await writeFile(join(directory, "mobile.html"), problem === "missing entry" ? '<div id="root"></div>' : html);
         if (problem !== "missing script") await writeFile(join(directory, "assets/main.js"), problem === "zero JS" ? Buffer.alloc(100) : problem === "invalid JS" ? "export const =;" : "export const valid = true;");
         await writeFile(join(directory, "assets/main.css"), problem === "zero CSS" ? Buffer.alloc(10) : "body { color: black }");
+        if (problem === "invalid catalog") await writeFile(join(directory, "assets/fr.json"), "{");
         if (problem !== "none") {
-          await assert.rejects(verifyBuild(directory), /(?:NUL bytes|Invalid JavaScript|Missing build resource|Missing entry script)/);
+          await assert.rejects(verifyBuild(directory), /(?:NUL bytes|Invalid JavaScript|Invalid JSON|Missing build resource|Missing entry script)/);
         } else {
           assert.equal(await verifyBuild(directory), 4);
           const manifest = JSON.parse(await readFile(join(directory, "build-integrity.json"), "utf8"));

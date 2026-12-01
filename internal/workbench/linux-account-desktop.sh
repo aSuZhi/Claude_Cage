@@ -6,6 +6,7 @@ id=$1
 code=$2
 scope=$3
 if [[ $id == default && $scope == delete ]]; then
+  cage_lock_desktop cage-claude-desktop
   state=$(systemctl show --property=ActiveState --value cage-claude-desktop.service 2>/dev/null || :)
   if [[ $state != "" && $state != inactive && $state != failed ]]; then
     sudo systemctl stop cage-claude-desktop.service 2>/dev/null || ! systemctl is-active --quiet cage-claude-desktop.service
@@ -24,6 +25,7 @@ if [[ $id == default && $scope == delete ]]; then
 fi
 [[ $id =~ ^[0-9a-f]{24}$ && ( $code == default || $code =~ ^[0-9a-f]{24}$ ) ]]
 unit="desktop-$id"
+cage_lock_desktop "$unit"
 base="$HOME/.local/share/desktop-profiles/$id"
 runtime="/run/$unit"
 if [[ $scope == delete ]]; then

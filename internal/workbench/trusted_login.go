@@ -309,7 +309,7 @@ func (a *localAccount) trustedLogin(action, password, devices string) error {
 			if a.record.TrustedDevice == "" {
 				return errors.New("升级本地密钥需要输入一次账户密码，再重新开启记住登录")
 			}
-			fresh, _, err := a.rotateLegacy(key, secret, false)
+			fresh, err := a.rotateLegacy(key, secret, false)
 			if err != nil {
 				return err
 			}

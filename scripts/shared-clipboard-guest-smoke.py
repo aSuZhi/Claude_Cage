@@ -15,7 +15,7 @@ import time
 ssh = ['ssh', '-F', os.environ['CAGE_CLIPBOARD_QA_SSH_CONFIG'], '-l', 'cage-control', os.environ['CAGE_CLIPBOARD_QA_SSH_TARGET']]
 directory = '/tmp/cage-clipboard-ui-qa'
 helper = '/usr/local/bin/cage-shared-clipboard'
-bridge = subprocess.Popen(ssh + ['cd / && exec sudo -n /usr/bin/python3 -I ' + helper], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+bridge = subprocess.Popen(ssh + ['cd / && exec sudo -n /usr/bin/env -C / /usr/bin/python3 -I ' + helper], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 events = queue.Queue()
 threading.Thread(target=lambda: [events.put(json.loads(line)) for line in bridge.stdout], daemon=True).start()
 owners = []

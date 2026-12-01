@@ -27,6 +27,7 @@ import { translate, useTranslation } from "./interface-language.mjs";
 import { localizeBackendMessage } from "./backend-message.mjs";
 import { LanguageSettings } from "./language-settings";
 
+const recoveryReissueNotice = "账户密钥已升级，旧恢复密钥已失效。请在 Cage 桌面窗口的「设置 → 账户」验证密码并生成新的恢复密钥。";
 const AccountContext = createContext(null);
 export const useAccount = () => useContext(AccountContext);
 const localDesktop = () => getClientContext().desktop_gateway && !isRemoteClient();
@@ -62,14 +63,14 @@ export function AccountProvider({ children }) {
     const current = ++sequence.current;
     const value = await api(`/account/${action}`, input);
     const { recovery_key: recoveryKey, ...view } = value;
-    if (recoveryKey) {
+    if (recoveryKey && ["create", "recovery-generate", "recovery-reset"].includes(action)) {
       // A status read started during this write must not replace its result or
       // discard the only response containing the newly generated secret.
       ++sequence.current;
       setRecovery({ key: recoveryKey, binding: view.device_binding, username: view.username, reset: action === "recovery-reset" });
       setAccount(view);
     } else if (action !== "logout" && sequence.current === current) setAccount(view);
-    return value;
+    return view;
   };
   useEffect(() => {
     if (recovery && account && (recovery.binding !== account.device_binding || (!recovery.reset && !account.unlocked))) setRecovery(null);
@@ -399,7 +400,7 @@ export function AccountGate({ children }) {
         {account && !account.trusted_local && <p className="account-recovery-note">
           {creating
             ? tr("注册后会生成恢复密钥。请保存到密码管理器，忘记密码时可用它恢复。")
-            : account?.recovery_ready ? tr("忘记密码时，可使用已保存的恢复密钥重置。") : tr("此账户尚未设置恢复密钥。能登录时，请到「设置 → 账户」补设。")}
+            : account?.recovery_reissue_required ? tr(recoveryReissueNotice) : account?.recovery_ready ? tr("忘记密码时，可使用已保存的恢复密钥重置。") : tr("此账户尚未设置恢复密钥。能登录时，请到「设置 → 账户」补设。")}
         </p>}
       </section>
       {nativeAvailable() && (
@@ -508,6 +509,7 @@ function AccountRecoveryRow({ disabled, onDirty }) {
     <section className="settings-row account-security-row" aria-label={tr("账户恢复")}>
       <div className="settings-row-copy">
         <strong>{tr("恢复密钥")}</strong>
+        {account.recovery_reissue_required && <small role="status">{tr(recoveryReissueNotice)}</small>}
         {error && <small className="account-inline-error" role="alert">{tr(error)}</small>}
       </div>
       {showForm ? (
@@ -597,7 +599,7 @@ export function AccountMenu({ onSettings, onConfirm, onStatus, busy }) {
         <AccountAvatar account={account} />
         <span className="account-trigger-name">
           <strong>{account.username}</strong>
-          <small>{account.trusted_local ? tr("受信任的本机") : isRemoteClient() ? tr("云端账户") : tr("本地账户")}</small>
+          <small>{account.recovery_reissue_required ? tr("重新生成恢复密钥") : account.trusted_local ? tr("受信任的本机") : isRemoteClient() ? tr("云端账户") : tr("本地账户")}</small>
         </span>
         <ChevronDown size={15} />
       </button>

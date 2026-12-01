@@ -3,8 +3,6 @@ package workbench
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -44,30 +42,24 @@ func TestMigrateRealGNOMELoginCollection(t *testing.T) {
 		return out
 	}
 	session(old, "store")
-	// The D-Bus session has ended. Model only the service-manager response.
-	transfer := func(expected string, body []byte) []byte {
-		helper := strings.Replace(desktopKeyringIO, `["/usr/bin/systemctl", "show", "--property=ActiveState", "--value", unit + ".service"]`, `["/usr/bin/printf", "inactive"]`, 1)
-		cmd := exec.Command("/usr/bin/python3", "-I", "-c", helper, "default", expected)
+	// Exercise the real directory fds, leases, renameat2 and fsync. Only
+	// system services and the root-owned lock location are mapped locally.
+	transfer := func(_ context.Context, scope, op string, body []byte) ([]byte, error) {
+		helper := strings.Replace(desktopKeyringIO, "if __name__ == \"__main__\":", `stopped = lambda unit: None
+no_users = lambda path, fds: None
+def lifecycle(unit):
+    path = os.path.join(os.environ["HOME"], "test-lifecycle-lock")
+    os.makedirs(path, exist_ok=True)
+    fd = os.open(path, DIR_FLAGS)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+if __name__ == "__main__":`, 1)
+		cmd := exec.Command("/usr/bin/python3", "-I", "-c", helper, scope, op)
 		cmd.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
 		cmd.Stdin = bytes.NewReader(body)
-		raw, err := cmd.Output()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return raw
+		return cmd.Output()
 	}
-	raw := transfer("read", nil)
-	if len(raw) < 2 || raw[0] != '1' {
-		t.Fatal("missing GNOME login.keyring")
-	}
-	candidate, err := rewrapLoginKeyring(raw[1:], []byte(old), []byte(next))
-	if err != nil {
+	if err := migrateDesktopKeyring(t.Context(), "default", []byte(old), []byte(next), transfer); err != nil {
 		t.Fatal(err)
-	}
-	digest := sha256.Sum256(raw[1:])
-	result := transfer(hex.EncodeToString(digest[:]), candidate)
-	if !bytes.Equal(result[1:], candidate) {
-		t.Fatal("guest failed to persist collection")
 	}
 	if strings.TrimSpace(string(session(next, "lookup"))) != "fixture-value" {
 		t.Fatal("new password did not recover the original item")

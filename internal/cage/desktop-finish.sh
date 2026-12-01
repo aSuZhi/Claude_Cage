@@ -4,6 +4,7 @@ set -eu
 umask 077
 runtime=$1
 unit=$2
+cage_lock_desktop "${unit%.service}" finish
 if [[ -d "$runtime" ]]; then
   touch "$runtime/stopping" 2>/dev/null || :
 fi

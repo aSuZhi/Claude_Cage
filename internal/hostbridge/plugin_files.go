@@ -1,6 +1,7 @@
 package hostbridge
 
 import (
+	"errors"
 	"io"
 	"io/fs"
 	"os"
@@ -25,7 +26,10 @@ func OpenPluginRoot(dir string) (*os.Root, error) {
 	}
 	defer parent.Close()
 	current, err := parent.Stat(".")
-	if err != nil || !os.SameFile(info, current) {
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(info, current) {
 		return nil, os.ErrInvalid
 	}
 	base := filepath.Base(dir)
@@ -41,7 +45,11 @@ func OpenPluginRoot(dir string) (*os.Root, error) {
 		return nil, err
 	}
 	current, err = root.Stat(".")
-	if err != nil || !os.SameFile(info, current) {
+	if err != nil {
+		root.Close()
+		return nil, err
+	}
+	if !os.SameFile(info, current) {
 		root.Close()
 		return nil, os.ErrInvalid
 	}
@@ -64,6 +72,7 @@ func ReadPluginFile(root *os.Root, name string, limit int64) ([]byte, os.FileMod
 		return nil, 0, os.ErrInvalid
 	}
 	var part string
+	var leaf os.FileInfo
 	for _, component := range strings.Split(filepath.ToSlash(name), "/") {
 		part = filepath.Join(part, component)
 		entry, err := root.Lstat(part)
@@ -73,22 +82,48 @@ func ReadPluginFile(root *os.Root, name string, limit int64) ([]byte, os.FileMod
 		if entry.Mode()&os.ModeSymlink != 0 {
 			return nil, 0, os.ErrInvalid
 		}
-		if part == filepath.FromSlash(name) && !entry.Mode().IsRegular() {
-			return nil, 0, os.ErrInvalid
+		if part == filepath.FromSlash(name) {
+			if !entry.Mode().IsRegular() {
+				return nil, 0, os.ErrInvalid
+			}
+			leaf = entry
 		}
 	}
 	file, err := root.OpenFile(filepath.FromSlash(name), os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, 0, errors.New("plugin file disappeared during open")
+	}
 	if err != nil {
 		return nil, 0, err
 	}
 	defer file.Close()
 	st, err := file.Stat()
-	if err != nil || !st.Mode().IsRegular() || st.Size() > limit {
+	if err != nil {
+		return nil, 0, err
+	}
+	if !st.Mode().IsRegular() || !os.SameFile(leaf, st) || st.Size() > limit {
 		return nil, 0, os.ErrInvalid
 	}
 	data, err := io.ReadAll(io.LimitReader(file, limit+1))
-	if int64(len(data)) > limit {
+	if err != nil {
+		return nil, 0, err
+	}
+	after, err := file.Stat()
+	if err != nil {
+		return nil, 0, err
+	}
+	if int64(len(data)) != st.Size() || after.Size() != st.Size() || !after.ModTime().Equal(st.ModTime()) {
 		return nil, 0, os.ErrInvalid
 	}
-	return data, st.Mode(), err
+	named, err := root.Lstat(filepath.FromSlash(name))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, 0, errors.New("plugin file disappeared during read")
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	if !os.SameFile(st, named) {
+		return nil, 0, errors.New("plugin file replaced during read")
+	}
+	return data, st.Mode(), nil
 }

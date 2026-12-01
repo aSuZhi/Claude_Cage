@@ -16,10 +16,14 @@ import (
 )
 
 //go:embed linux-account-desktop.sh
-var linuxAccountDesktop string
+var linuxAccountDesktopSource string
+
+var linuxAccountDesktop = cage.WithDesktopLifecycle(linuxAccountDesktopSource)
 
 //go:embed linux-account-session.sh
-var linuxAccountSession string
+var linuxAccountSessionSource string
+
+var linuxAccountSession = cage.WithDesktopLifecycle(linuxAccountSessionSource)
 
 const accountDesktopLauncher = "/usr/local/lib/desktop-account-start.sh"
 

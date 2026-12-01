@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/env -S -C / /usr/bin/python3 -I
 """Attach an authenticated phone view to the desktop application's display."""
 import fcntl
 import json

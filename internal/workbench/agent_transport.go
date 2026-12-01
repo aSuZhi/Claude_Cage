@@ -136,6 +136,11 @@ func AgentRequest(ctx context.Context, configPath string, target AgentTarget, me
 	if err != nil {
 		return result, &AgentError{Code: "outcome_unknown", Message: "The request was interrupted. Inspect the original target before repeating a mutation.", NextAction: "status"}
 	}
+	if method == http.MethodPost && u.Path == "/api/account/unlock" && response.StatusCode == http.StatusOK {
+		if err = publicUnlockResponse(response); err != nil {
+			return result, err
+		}
+	}
 	defer response.Body.Close()
 	result.HTTPStatus = response.StatusCode
 	result.ContentType = response.Header.Get("Content-Type")
@@ -187,7 +192,8 @@ func AgentRequest(ctx context.Context, configPath string, target AgentTarget, me
 }
 
 func AgentCallTarget(ctx context.Context, configPath string, target AgentTarget, operation string, input json.RawMessage) (json.RawMessage, error) {
-	if operation == "settings.restore" || operation == "tailscale.install" {
+	action, accountOperation := strings.CutPrefix(operation, "account.")
+	if operation == "settings.restore" || operation == "tailscale.install" || (accountOperation && recoveryIssuer(action)) {
 		return nil, nativeControlRequired()
 	}
 	for _, op := range AgentOperations() {

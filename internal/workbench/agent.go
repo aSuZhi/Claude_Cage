@@ -57,7 +57,6 @@ func AgentOperations() []AgentOperation {
 	}
 	get("status", "Environment readiness, network checks and current job; while the account is locked returns only readiness and job progress with account_locked=true", "/api/status")
 	get("account.status", "Account presence and lock state; no credentials", "/api/account")
-	post("account.create", "Create an account only on an empty profile; user chooses the password. Returns a recovery_key once; deliver it privately to the user for secure storage", "/api/account/create", object(map[string]string{"username": "string", "password": "string", "confirm_password": "string", "avatar": "string"}))
 	post("account.unlock", "Unlock using a user-provided password via private input", "/api/account/unlock", object(map[string]string{"password": "string"}))
 	get("settings.get", "Read settings without proxy credentials", "/api/settings")
 	post("settings.patch", "Merge specified fields under the operation lock; dry_run validates without writing; save_static_draft saves a pending non-mainland static IP baseline while keeping egress closed if live exit probing fails", "/api/agent/settings", object(map[string]string{"patch": "object", "dry_run": "boolean", "save_static_draft": "boolean"}))
@@ -147,7 +146,7 @@ func AgentOperations() []AgentOperation {
 	for _, action := range []string{"candidate", "commit", "cancel", "disconnect", "local-stop"} {
 		post("client."+action, "Use the desktop chooser's same explicit connection/candidate protocol", "/api/client/"+action, from(switchRequest{}))
 	}
-	post("client.trusted-login", "Use resume/enable/disable/protect through the desktop's native trusted-login owner; a fresh profile registers with account.create first", "/api/client/trusted-login", object(map[string]string{"action": "string", "password": "string", "connection_id": "string"}))
+	post("client.trusted-login", "Use resume/enable/disable/protect through the desktop's native trusted-login owner; register a fresh profile in the native desktop first", "/api/client/trusted-login", object(map[string]string{"action": "string", "password": "string", "connection_id": "string"}))
 	post("native.submit", "Desktop queue actions: clientPreferences, chooseFolder, notificationStatus, or accountDevice status", "/api/agent/native", object(map[string]string{"request": "object", "connection_id": "string"}))
 
 	get("diagnostics.status", "Read log collection status", "/api/diagnostics")
@@ -173,7 +172,7 @@ func agentResponseError(code int, recovery string) *AgentError {
 	if code == http.StatusLocked && recovery == accountMissingRecovery {
 		e.Code = "account_missing"
 		e.Message = "Create the Cage account before configuring the environment."
-		e.NextAction = "account.create"
+		e.NextAction = "open_desktop"
 	}
 	return e
 }

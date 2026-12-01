@@ -8,6 +8,7 @@ id=$1
 action=$2
 [[ $id =~ ^[0-9a-f]{24}$ ]]
 unit="desktop-$id"
+cage_lock_desktop "$unit"
 runtime="/run/$unit"
 record="/usr/local/lib/desktop-apps/$id/app.json"
 base="$HOME/.local/share/desktop-apps/$id"

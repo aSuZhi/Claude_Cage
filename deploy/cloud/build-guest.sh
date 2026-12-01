@@ -107,7 +107,7 @@ for ((attempt=0; attempt<50; attempt++)); do
 done
 engine exec "$cage_container_id" sh -c 'systemctl is-active --quiet ssh && systemctl is-active --quiet dbus'
 if [[ -n "${CAGE_DEBIAN_MIRROR:-}" ]]; then
-  engine exec "$cage_container_id" python3 -c \
+  engine exec "$cage_container_id" /usr/bin/env -C / /usr/bin/python3 -I -c \
     'from pathlib import Path; import sys; p=Path("/etc/apt/sources.list.d/debian.sources"); p.write_text(p.read_text().replace("http://deb.debian.org", sys.argv[1]))' \
     "$CAGE_DEBIAN_MIRROR"
 fi

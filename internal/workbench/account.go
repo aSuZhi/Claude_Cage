@@ -1,8 +1,36 @@
 package workbench
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
+	"strconv"
 )
+
+func recoveryIssuer(action string) bool {
+	return action == "create" || action == "recovery-generate" || action == "recovery-reset"
+}
+
+// Older workloads could attach a long-lived credential to an ordinary unlock.
+// Project their reply onto the public status schema before forwarding or saving it.
+func publicUnlockResponse(resp *http.Response) error {
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, accountRecordLimit*2+1))
+	var view accountView
+	if err != nil || len(body) > accountRecordLimit*2 || json.Unmarshal(body, &view) != nil {
+		return errors.New("账户解锁状态无效")
+	}
+	body, err = json.Marshal(view)
+	if err != nil {
+		return err
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	resp.ContentLength = int64(len(body))
+	resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
+	return nil
+}
 
 func (s *Server) accountStatus(w http.ResponseWriter, r *http.Request) {
 	jsonReply(w, s.accountView(r))
@@ -22,6 +50,10 @@ func (s *Server) accountAction(w http.ResponseWriter, r *http.Request) {
 	action := r.PathValue("action")
 	if action != "create" && action != "unlock" && action != "profile" && action != "password" && action != "lock" && action != "logout" && action != "suspend" && action != "device-enroll" && action != "device-revoke" && action != "device-unlock" && action != "recovery-generate" && action != "recovery-reset" {
 		http.NotFound(w, r)
+		return
+	}
+	if recoveryIssuer(action) && !s.hasNativeControlView(r) {
+		http.Error(w, "请在 Cage 原生桌面窗口管理恢复密钥", http.StatusForbidden)
 		return
 	}
 	if action != "create" && action != "unlock" && action != "device-unlock" && action != "recovery-reset" {
@@ -80,7 +112,7 @@ func (s *Server) accountAction(w http.ResponseWriter, r *http.Request) {
 		}
 		recoveryKey, err = s.account.resetPassword(input.RecoveryKey, input.Password)
 	case "unlock":
-		recoveryKey, err = s.account.unlockWithRecovery(input.Password)
+		err = s.account.unlock(input.Password)
 	case "profile":
 		err = s.account.updateProfile(input.Username, input.Avatar)
 	case "password":

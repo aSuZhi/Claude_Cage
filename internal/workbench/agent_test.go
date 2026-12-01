@@ -66,7 +66,7 @@ func TestAgentAuthenticationAndLockedAccount(t *testing.T) {
 	}
 }
 
-// A profile without an account asks for account.create, not account.unlock.
+// An empty profile directs the user to native enrollment.
 func TestAgentMissingAccountAsksForCreate(t *testing.T) {
 	s := agentTestController(t)
 	s.account.lock()
@@ -75,7 +75,7 @@ func TestAgentMissingAccountAsksForCreate(t *testing.T) {
 	s.account.mu.Unlock()
 	_, err := AgentCall(context.Background(), s.configPath, "settings.get", nil)
 	var ae *AgentError
-	if !errors.As(err, &ae) || ae.Code != "account_missing" || ae.NextAction != "account.create" || ae.HTTPStatus != 423 {
+	if !errors.As(err, &ae) || ae.Code != "account_missing" || ae.NextAction != "open_desktop" || ae.HTTPStatus != 423 {
 		t.Fatalf("missing account: %#v", err)
 	}
 	if w := request(s, "GET", "/api/settings", "", "", true); w.Code != 423 || w.Header().Get("X-Cage-Recovery") != accountMissingRecovery {
@@ -378,7 +378,7 @@ func TestAgentTrustedLoginOmitsRejectedCreate(t *testing.T) {
 		if op.Name != "client.trusted-login" {
 			continue
 		}
-		if strings.Contains(strings.ReplaceAll(op.Description, "account.create", ""), "create") || !strings.Contains(op.Description, "account.create") {
+		if strings.Contains(op.Description, "account.create") || !strings.Contains(op.Description, "native desktop") {
 			t.Fatalf("trusted-login advertises an action the launcher rejects: %q", op.Description)
 		}
 		return

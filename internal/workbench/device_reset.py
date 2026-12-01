@@ -604,7 +604,27 @@ def main():
     try:
         request = json.loads(sys.stdin.read() or "{}")
         resetter = DeviceResetter(work_home, browser_home, live_system=True)
-        result = dispatch(resetter, request)
+        if request.get("action") in ("reset", "restore"):
+            # Bulk operations can stop multiple Desktops and move their homes.
+            # Exclude every per-instance start, stop and rekey until completion.
+            import fcntl
+            lock = "/run/cage-desktop-lock.all"
+            try:
+                os.mkdir(lock, 0o755)
+                os.chmod(lock, 0o755)
+            except FileExistsError:
+                pass
+            fd = os.open(lock, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                st = os.fstat(fd)
+                if st.st_uid != 0 or st.st_mode & 0o022:
+                    raise Refused("unsafe_desktop_lock")
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                result = dispatch(resetter, request)
+            finally:
+                os.close(fd)
+        else:
+            result = dispatch(resetter, request)
         sys.stdout.write(json.dumps(result, ensure_ascii=False))
         return 0
     except Refused as exc:

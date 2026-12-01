@@ -476,7 +476,7 @@ func agentDoctor(ctx context.Context, path string, clientOnly bool) map[string]a
 		}
 		add(code, "blocked", next)
 		if _, err := os.Lstat(filepath.Join(profile, "account.json")); code == "service_unavailable" && !clientOnly && os.IsNotExist(err) {
-			add("account_missing", "blocked", "account.create")
+			add("account_missing", "blocked", "open_desktop")
 		}
 	} else {
 		var account struct {
@@ -485,7 +485,7 @@ func agentDoctor(ctx context.Context, path string, clientOnly bool) map[string]a
 		}
 		_ = json.Unmarshal(data, &account)
 		if !account.Exists {
-			add("account_missing", "blocked", "account.create")
+			add("account_missing", "blocked", "open_desktop")
 		} else if !account.Unlocked {
 			add("account_locked", "blocked", "account.unlock")
 		} else {

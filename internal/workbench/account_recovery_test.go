@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -184,7 +185,7 @@ func TestRecoveryHTTPRegistrationEnrollmentAndLockedReset(t *testing.T) {
 	}
 	defer a.lock()
 	s.account = a
-	w := request(s, "POST", "/api/account/create", s.origin, `{"username":"recovery_qa","password":"original-test-password","confirm_password":"original-test-password"}`, true)
+	w := nativeAccountPost(s, "/api/account/create", `{"username":"recovery_qa","password":"original-test-password","confirm_password":"original-test-password"}`)
 	var created struct {
 		accountView
 		RecoveryKey string `json:"recovery_key"`
@@ -209,7 +210,7 @@ func TestRecoveryHTTPRegistrationEnrollmentAndLockedReset(t *testing.T) {
 			t.Fatal("recovery bypassed session/origin boundary", w.Code)
 		}
 	}
-	w = request(s, "POST", "/api/account/recovery-generate", s.origin, `{"password":"original-test-password"}`, true)
+	w = nativeAccountPost(s, "/api/account/recovery-generate", `{"password":"original-test-password"}`)
 	var generated struct {
 		RecoveryKey string `json:"recovery_key"`
 	}
@@ -217,15 +218,15 @@ func TestRecoveryHTTPRegistrationEnrollmentAndLockedReset(t *testing.T) {
 		t.Fatal("enrollment failed", w.Code)
 	}
 	a.lock()
-	if w = request(s, "POST", "/api/account/recovery-generate", s.origin, `{"password":"original-test-password"}`, true); w.Code != http.StatusLocked {
+	if w = nativeAccountPost(s, "/api/account/recovery-generate", `{"password":"original-test-password"}`); w.Code != http.StatusLocked {
 		t.Fatal("locked enrollment accepted", w.Code)
 	}
 	body, _ := json.Marshal(map[string]string{"recovery_key": generated.RecoveryKey, "password": "recovered-test-password", "confirm_password": "different-password"})
-	if w = request(s, "POST", "/api/account/recovery-reset", s.origin, string(body), true); w.Code != 400 {
+	if w = nativeAccountPost(s, "/api/account/recovery-reset", string(body)); w.Code != 400 {
 		t.Fatal("mismatched confirmation accepted")
 	}
 	body, _ = json.Marshal(map[string]string{"recovery_key": generated.RecoveryKey, "password": "recovered-test-password", "confirm_password": "recovered-test-password"})
-	w = request(s, "POST", "/api/account/recovery-reset", s.origin, string(body), true)
+	w = nativeAccountPost(s, "/api/account/recovery-reset", string(body))
 	if w.Code != 200 || a.view().Unlocked {
 		t.Fatal("locked reset failed or unlocked workspace", w.Code)
 	}
@@ -235,4 +236,15 @@ func TestRecoveryHTTPRegistrationEnrollmentAndLockedReset(t *testing.T) {
 	if w = request(s, "POST", "/api/account/unlock", s.origin, `{"password":"recovered-test-password"}`, true); w.Code != 200 {
 		t.Fatal("new password did not unlock", w.Code)
 	}
+}
+
+func nativeAccountPost(s *Server, path, body string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(http.MethodPost, s.origin+path, strings.NewReader(body))
+	r.Header.Set("Origin", s.origin)
+	r.Header.Set("Content-Type", "application/json")
+	r.AddCookie(&http.Cookie{Name: s.cookieName(), Value: s.session})
+	r.AddCookie(&http.Cookie{Name: s.cookieName() + "-desktop", Value: trustedViewProof(s.token)})
+	w := httptest.NewRecorder()
+	s.handler().ServeHTTP(w, r)
+	return w
 }

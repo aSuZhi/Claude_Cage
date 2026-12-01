@@ -572,7 +572,7 @@ func TestRemotePluginViewGatewayProxyEnforcesStrictCSPAndBlocksInternalRoutes(t 
 
 	// The gateway's target session has a native credential. No incoming
 	// agent, including one carrying a marked desktop request, may borrow it.
-	for _, path := range []string{"/api/host-tools", "/api/restore", "/api/host-tools/drafts/install", "/api/tailscale/install", "/api/client/plugins/sync", "/api/client/plugins/bridge"} {
+	for _, path := range []string{"/api/account/create", "/api/account/recovery-generate", "/api/account/recovery-reset", "/api/host-tools", "/api/restore", "/api/host-tools/drafts/install", "/api/tailscale/install", "/api/client/plugins/sync", "/api/client/plugins/bridge"} {
 		for _, role := range []string{"browser", "agent", "desktop"} {
 			req := httptest.NewRequest(http.MethodPost, s.origin+path, strings.NewReader(`{}`))
 			req.Header.Set("Origin", s.origin)

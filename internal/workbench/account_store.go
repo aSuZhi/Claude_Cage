@@ -28,9 +28,10 @@ import (
 )
 
 type accountRecord struct {
-	DesktopMigration *desktopMigration  `json:"desktop_migration,omitempty"`
-	Rekey            []accountRekeyFile `json:"rekey,omitempty"`
-	Recovery         *accountRecovery   `json:"recovery,omitempty"`
+	RecoveryReissueRequired bool               `json:"recovery_reissue_required,omitempty"`
+	DesktopMigration        *desktopMigration  `json:"desktop_migration,omitempty"`
+	Rekey                   []accountRekeyFile `json:"rekey,omitempty"`
+	Recovery                *accountRecovery   `json:"recovery,omitempty"`
 	// MacLogin is the sealed login of the removed macOS guest. It is carried
 	// through every rewrite unread, so an existing record loses nothing.
 	MacLogin              json.RawMessage          `json:"mac_login,omitempty"`
@@ -61,17 +62,18 @@ type localAccount struct {
 }
 
 type accountView struct {
-	RecoveryReady         bool              `json:"recovery_ready"`
-	TrustedLocal          bool              `json:"trusted_local,omitempty"`
-	TrustedLogin          bool              `json:"trusted_login,omitempty"`
-	Exists                bool              `json:"exists"`
-	Unlocked              bool              `json:"unlocked"`
-	Username              string            `json:"username"`
-	Avatar                string            `json:"avatar,omitempty"`
-	BackgroundRunning     bool              `json:"background_running"`
-	DeviceBinding         string            `json:"device_binding"`
-	Devices               map[string]string `json:"devices,omitempty"`
-	RequireAuthentication bool              `json:"require_authentication"`
+	RecoveryReissueRequired bool              `json:"recovery_reissue_required,omitempty"`
+	RecoveryReady           bool              `json:"recovery_ready"`
+	TrustedLocal            bool              `json:"trusted_local,omitempty"`
+	TrustedLogin            bool              `json:"trusted_login,omitempty"`
+	Exists                  bool              `json:"exists"`
+	Unlocked                bool              `json:"unlocked"`
+	Username                string            `json:"username"`
+	Avatar                  string            `json:"avatar,omitempty"`
+	BackgroundRunning       bool              `json:"background_running"`
+	DeviceBinding           string            `json:"device_binding"`
+	Devices                 map[string]string `json:"devices,omitempty"`
+	RequireAuthentication   bool              `json:"require_authentication"`
 }
 
 func loadLocalAccount(profile string) (*localAccount, error) {
@@ -191,7 +193,8 @@ func (a *localAccount) viewFor(desktop bool) accountView {
 	v := accountView{Exists: a.record != nil, Unlocked: len(a.key) == 32 && (!a.trustedSession || desktop)}
 	v.DeviceBinding = fmtAccountBinding(a.path)
 	if a.record != nil {
-		v.RecoveryReady = a.record.Recovery != nil
+		v.RecoveryReady = a.record.Recovery != nil && !a.record.RecoveryReissueRequired
+		v.RecoveryReissueRequired = a.record.RecoveryReissueRequired
 		v.TrustedLocal = a.record.TrustedDevice != ""
 		v.TrustedLogin = a.record.TrustedUnlock != nil
 		v.Username = a.record.Username
@@ -327,56 +330,47 @@ func (a *localAccount) createAccount(name, password, avatar string) (string, err
 	if err = sealAccountKey(record, password, key); err != nil {
 		return "", err
 	}
-	recoveryKey, err := newAccountRecovery(record, key)
+	recoveryKey, err := a.issueRecovery(record, key)
 	if err != nil {
 		return "", err
 	}
-	if err = a.saveRecord(record); err != nil {
-		return "", errors.New("账户未能保存，请检查磁盘空间与目录权限")
-	}
-	a.record = record
 	a.setKey(append([]byte(nil), key...))
 	return recoveryKey, nil
 }
 
 func (a *localAccount) unlock(password string) error {
-	_, err := a.unlockWithRecovery(password)
-	return err
-}
-
-func (a *localAccount) unlockWithRecovery(password string) (string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if err := a.resumeRekey(); err != nil {
-		return "", err
+		return err
 	}
 	if a.record == nil {
-		return "", errors.New("请先创建本地账户")
+		return errors.New("请先创建本地账户")
 	}
 	if time.Now().Before(a.nextAttempt) {
-		return "", errors.New("请稍后再试")
+		return errors.New("请稍后再试")
 	}
 	key, err := openAccountKey(a.record, password)
 	if err != nil {
 		a.nextAttempt = time.Now().Add(time.Second)
-		return "", err
+		return err
 	}
 	a.nextAttempt = time.Time{}
 	if a.record.Version == 1 {
 		defer clear(key)
-		fresh, recovery, err := a.rotateLegacy(key, password, false)
+		fresh, err := a.rotateLegacy(key, password, false)
 		if err != nil {
-			return "", err
+			return err
 		}
 		a.setKey(fresh)
-		return recovery, nil
+		return nil
 	}
 	if err = a.clearAuthenticationRequirement(); err != nil {
 		clear(key)
-		return "", err
+		return err
 	}
 	a.setKey(key)
-	return "", nil
+	return nil
 }
 
 func (a *localAccount) updateProfile(name, avatar string) error {

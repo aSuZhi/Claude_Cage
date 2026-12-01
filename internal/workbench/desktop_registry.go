@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"al.essio.dev/pkg/shellescape"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 )
 
 //go:embed desktop-inspection.py
@@ -324,7 +325,7 @@ func (s *Server) deleteAccountDesktop(w http.ResponseWriter, r *http.Request) {
 	if id == "default" {
 		scope = "default"
 	}
-	if err := s.account.forgetDesktopScope(scope); err != nil {
+	if err := s.confirmDesktopDeletion(r.Context(), scope); err != nil {
 		requestError(w, err)
 		return
 	}
@@ -519,7 +520,7 @@ func (s *Server) reconcileDesktops(ctx context.Context, observed map[string]desk
 
 func (s *Server) stopDesktopInstance(ctx context.Context, id string) error {
 	if id == "default" {
-		_, err := s.guest(ctx, "sudo systemctl stop cage-claude-desktop.service")
+		_, err := s.guest(ctx, cage.StopDesktop("cage-claude-desktop"))
 		return err
 	}
 	return s.changeAccountDesktop(ctx, id, claudeAccount{}, "stop")

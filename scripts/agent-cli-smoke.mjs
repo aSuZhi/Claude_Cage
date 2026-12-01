@@ -1,7 +1,7 @@
 // Exercise the shipped entry point against a disposable profile, without a VM.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
@@ -51,14 +51,25 @@ try {
   call(['init']);
   const originalConfig = await readFile(config, 'utf8');
   call(['init']); assert.equal(await readFile(config, 'utf8'), originalConfig);
+  assert.equal(call(['doctor']).data.checks.find(check => check.code === 'account_missing')?.next_action, 'open_desktop');
+  await writeFile(join(profile, 'profile', 'account.json'), await readFile(new URL('../internal/workbench/testdata/legacy-agent-account.json', import.meta.url)), {flag: 'wx', mode: 0o600});
   call(['service.start']);
   controllerPID = JSON.parse(await readFile(join(profile, 'profile', 'control.json'), 'utf8')).pid;
   call(['service.start']);
   assert.equal(JSON.parse(await readFile(join(profile, 'profile', 'control.json'), 'utf8')).pid, controllerPID);
-  const missing = call(['call', 'settings.get'], undefined, 3).error;
-  assert.equal(missing.code, 'account_missing');
-  assert.equal(missing.next_action, 'account.create');
-  call(['call', 'account.create', '--input', '-'], { username: 'agent_acceptance', password: 'Ephemeral-Test-Password-123!', confirm_password: 'Ephemeral-Test-Password-123!' });
+  assert.equal(call(['call', 'settings.get'], undefined, 3).error.code, 'account_locked');
+  assert.equal(call(['call', 'account.create'], undefined, 1).error.code, 'native_transport_required');
+  const unlocked = call(['call', 'account.unlock', '--input', '-'], {password: 'old-fixture-password'});
+  assert.equal(unlocked.data.recovery_reissue_required, true);
+  assert.ok(!JSON.stringify(unlocked).includes('recovery_key'));
+  for (const action of ['create', 'recovery-generate', 'recovery-reset']) {
+    assert.equal(call(['request', 'POST', '/api/account/' + action, '--input', '-'], {}, 1).error.code, 'native_transport_required');
+  }
+  const publicView = join(profile, 'unlock-status.json');
+  call(['request', 'POST', '/api/account/unlock', '--input', '-', '--output', publicView], { password: 'old-fixture-password' });
+  const savedView = JSON.parse(await readFile(publicView, 'utf8'));
+  assert.equal(savedView.recovery_reissue_required, true);
+  assert.equal(Object.hasOwn(savedView, 'recovery_key'), false);
   const before = call(['call', 'settings.get']).data;
   const patch = { balanced_display: !before.balanced_display };
   call(['call', 'settings.patch', '--input', '-'], { patch, dry_run: true });
@@ -81,7 +92,10 @@ try {
   console.log('PASS: real CLI discovery, offline doctor, no implicit writes, idempotent init/start, account locking, private input, dry run, settings patch, tracked completion, proxy status and diagnostic export.');
 } finally {
   if (controllerPID) {
-    try { process.kill(controllerPID, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+    const record = JSON.parse(await readFile(join(profile, 'profile', 'control.json'), 'utf8'));
+    assert.equal(record.pid, controllerPID);
+    const stop = spawnSync(binary, ['prepare-update', '--json'], {env:{...process.env, CLAUDE_CAGE_CONFIG:config},encoding:'utf8',timeout:30000});
+    assert.equal(stop.status, 0, 'Fixture controller did not accept its private handoff');
     // Wait for this test's controller to release its record before cleanup.
     let retired = false;
     for (let attempt = 0; attempt < 100; attempt++) {

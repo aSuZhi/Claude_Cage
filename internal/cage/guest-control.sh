@@ -180,15 +180,30 @@ cage_publish_control_keys() {
 cat > "$stage/check-ssh-policy" <<'CAGE_CHECK_SSH'
 #!/bin/sh
 set -eu
+[ "$#" -le 1 ] || exit 64
 stage=$(mktemp -d /run/cage-ssh-check.XXXXXX)
 trap 'rm -rf "$stage"' EXIT
 /usr/sbin/sshd -t
 for role in cage-control cage-relay cage-maint; do
+  # Provisioning verifies the key it is about to publish. A later independent
+  # check reads each installed key; only a clean image uses the first-boot default.
+  keyfile="/var/lib/$role/.ssh/authorized_keys"
+  if [ "$#" = 1 ]; then
+    key_type=$1
+  elif [ -e "$keyfile" ] || [ -L "$keyfile" ]; then
+    key_type=$(awk 'NR==1 && NF>=3 {type=$2;next} {bad=1} END {if (!type || bad) exit 1; print type}' "$keyfile")
+  else
+    key_type=ssh-ed25519
+  fi
+  case "$key_type" in
+    ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com) ;;
+    *) echo "Unsupported control public key type" >&2; exit 1;;
+  esac
   for addr in 127.0.0.1 10.0.2.2 192.168.5.2 172.17.0.1; do
     peer=$addr
     [ "$addr" != 127.0.0.1 ] || peer=localhost
     /usr/sbin/sshd -T -C "user=$role,host=$peer,addr=$addr" > "$stage/effective"
-    awk -v role="$role" -v addr="$addr" '
+    awk -v role="$role" -v addr="$addr" -v key_type="$key_type" '
       BEGIN {
         want["authenticationmethods"]="publickey"; want["pubkeyauthentication"]="yes"
         want["authorizedkeyscommand"]="none"; want["authorizedkeysfile"]="%h/.ssh/authorized_keys"
@@ -205,6 +220,16 @@ for role in cage-control cage-relay cage-maint; do
           want["permitlisten"]=(relay ? "none" : "127.0.0.1:18961")
         }
       }
+      $1=="pubkeyacceptedalgorithms" {
+        ++lists
+        n=split($2, algs, ",")
+        for (i=1;i<=n;i++) {
+          if (algs[i] !~ /^[a-zA-Z0-9][a-zA-Z0-9_.@+-]*$/) malformed=1
+          if (algs[i] ~ /-cert-v01@openssh\.com$/) cert=1
+          if (key_type=="ssh-rsa" ? algs[i] ~ /^rsa-sha2-(256|512)$/ : algs[i]==key_type) supported=1
+        }
+        if (NF!=2) malformed=1
+      }
       $1 in want {
         key=$1; sub(/^[^ ]+ /, "")
         if (key=="authorizedkeysfile" && $0=="/var/lib/" role "/.ssh/authorized_keys") $0=want[key]
@@ -212,6 +237,10 @@ for role in cage-control cage-relay cage-maint; do
         ++seen[key]
       }
       END {
+        if (lists!=1 || !supported || cert || malformed) {
+          print "Unsafe sshd policy for " role " from " addr ": pubkeyacceptedalgorithms" > "/dev/stderr"
+          exit 1
+        }
         for (key in want) if (seen[key]!=1 || matches[key]!=1) {
           print "Unsafe sshd policy for " role " from " addr ": expected " key " " want[key] > "/dev/stderr"
           exit 1
@@ -225,6 +254,6 @@ chmod 0555 "$stage/check-ssh-policy"
 mv -fT "$stage/check-ssh-policy" "$base/check-ssh-policy"
 
 cage_reload_control_ssh() {
-  /usr/local/lib/cage-control/check-ssh-policy
+  /usr/local/lib/cage-control/check-ssh-policy "$1"
   systemctl reload ssh
 }

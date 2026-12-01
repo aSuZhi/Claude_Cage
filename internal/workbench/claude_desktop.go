@@ -97,14 +97,14 @@ func (s *Server) claudeDesktopAction(w http.ResponseWriter, r *http.Request) {
 			s.mu.Unlock()
 			script := cage.InstallTLS12Prelude(tls12Compat) + cage.ClaudeDesktopInstallScript()
 			if action == "update" {
-				script = "set -e\nsudo systemctl stop cage-claude-desktop.service\n" + script
+				script = "set -e\n" + cage.StopDesktop("cage-claude-desktop") + "\n" + script
 			}
 			return RunMaintenanceScript(s.operationContext(), s.configPath, script, s.jobs.execution(), s.jobs.execution())
 		case "start":
 			return s.startClaudeDesktop()
 		default:
 			s.setMessage("正在关闭 Claude Desktop…")
-			return s.runDesktopScript("sudo systemctl stop cage-claude-desktop.service", 30*time.Second)
+			return s.runDesktopScript(cage.StopDesktop("cage-claude-desktop"), 30*time.Second)
 		}
 	})
 }

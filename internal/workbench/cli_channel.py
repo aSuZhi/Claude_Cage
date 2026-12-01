@@ -708,7 +708,7 @@ if value in (old_template, {**old_template, "channelsEnabled": True}):
     os.replace(name, p)
 '''
     try:
-        subprocess.run(["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c", migration], cwd="/", timeout=10,
+        subprocess.run(["/usr/bin/sudo", "-n", "/usr/bin/env", "-C", "/", "/usr/bin/python3", "-I", "-c", migration], cwd="/", timeout=10,
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
     except (OSError, subprocess.SubprocessError) as error:
         raise ValueError("未能升级旧版 Claude 权限策略，请在工作台同步环境组件后重试") from error

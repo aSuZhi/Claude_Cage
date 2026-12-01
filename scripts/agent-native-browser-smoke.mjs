@@ -89,9 +89,10 @@ async function completed(id) {
 try {
   await cli(['init']);
   await writeFile(join(profile, 'profile', 'initialization.json'), JSON.stringify({ version: 1, completed: true }), { mode: 0o600 });
+  await writeFile(join(profile, 'profile', 'account.json'), await readFile(new URL('../internal/workbench/testdata/legacy-agent-account.json', import.meta.url)), {flag: 'wx', mode: 0o600});
   await cli(['service.start']);
   pid = JSON.parse(await readFile(join(profile, 'profile', 'control.json'), 'utf8')).pid;
-  await cli(['call', 'account.create', '--input', '-'], { username: 'Agent browser acceptance', password: 'Ephemeral-Browser-Password-123!', confirm_password: 'Ephemeral-Browser-Password-123!' });
+  await cli(['call', 'account.unlock', '--input', '-'], {password: 'old-fixture-password'});
   browser = await chromium.launch({ headless: true, executablePath: process.env.CAGE_TEST_BROWSER_PATH });
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
   const fixture = await fixtureSession(context);

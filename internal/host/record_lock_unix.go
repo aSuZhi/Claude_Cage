@@ -18,4 +18,8 @@ func checkSecretHandle(_ *os.File, info os.FileInfo) error {
 	return nil
 }
 
-func OpenSharedRead(path string) (*os.File, error) { return os.Open(path) }
+func OpenSharedRead(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+}
+
+func SharingConflict(error) bool { return false }

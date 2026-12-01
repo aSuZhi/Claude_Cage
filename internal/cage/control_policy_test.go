@@ -52,15 +52,17 @@ func TestEffectiveSSHPolicyRejectsUpstreamOverrides(t *testing.T) {
      $1=="Match" { use=index("," $3 ",", "," role ",")>0; next }
      use && NF>=2 { k=tolower($1); if (!(k in setting)) setting[k]=$2 }
      END {
+       if (setting["pubkeyacceptedalgorithms"]=="-*-cert-v01@openssh.com") setting["pubkeyacceptedalgorithms"]="ssh-ed25519,rsa-sha2-512"
        if (!("forcecommand" in setting)) setting["forcecommand"]="none"
        if (!("permittty" in setting)) setting["permittty"]="yes"
        for (k in setting) print k,setting[k]
      }' policy
 }
 `
+	check = strings.Replace(check, "keyfile=\"/var/lib/$role/.ssh/authorized_keys\"", "keyfile=\"./$role.key\"", 1)
 	check = strings.ReplaceAll(check, "/usr/sbin/sshd", "fake_sshd")
 	check = strings.Replace(check, "/run/cage-ssh-check.XXXXXX", "./stage.XXXXXX", 1)
-	for _, bad := range []string{"", "disableforwarding yes", "gatewayports yes", "authorizedkeyscommand /vendor", "permitlisten any", "authenticationmethods any", "permituserrc yes"} {
+	for _, bad := range []string{"", "disableforwarding yes", "gatewayports yes", "authorizedkeyscommand /vendor", "permitlisten any", "authenticationmethods any", "permituserrc yes", "pubkeyacceptedalgorithms rsa-sha2-512", "pubkeyacceptedalgorithms ssh-ed25519,ssh-rsa-cert-v01@openssh.com"} {
 		cmd := exec.Command(bash, "--noprofile", "--norc", "-c", stub+check)
 		cmd.Dir = dir
 		cmd.Env = append(os.Environ(), "OVERRIDE="+bad)
@@ -88,4 +90,23 @@ func TestEffectiveSSHPolicyRejectsUpstreamOverrides(t *testing.T) {
 			t.Fatalf("override %q: %v %s", bad, err, out)
 		}
 	}
+	// A pre-existing RSA identity requires a raw SHA-2 RSA signature. The
+	// standalone self-check reads the actual role key when no arg is supplied.
+	if err = os.WriteFile(filepath.Join(dir, "cage-relay.key"), []byte("restrict,port-forwarding ssh-rsa fixture\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, allowed := range []bool{true, false} {
+		alg := "rsa-sha2-512"
+		if !allowed {
+			alg = "ssh-ed25519"
+		}
+		cmd := exec.Command(bash, "--noprofile", "--norc", "-c", stub+check)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "OVERRIDE=pubkeyacceptedalgorithms "+alg)
+		out, err := cmd.CombinedOutput()
+		if (err == nil) != allowed {
+			t.Fatalf("deployed RSA key, %s: %v %s", alg, err, out)
+		}
+	}
+
 }

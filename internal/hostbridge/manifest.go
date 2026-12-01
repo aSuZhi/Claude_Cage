@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"path"
 	"regexp"
 	"runtime"
@@ -219,6 +220,9 @@ func parseManifest(data []byte) (Manifest, error) {
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&m); err != nil {
 		return Manifest{}, fmt.Errorf("%s: %w", ManifestFile, err)
+	}
+	if err := decoder.Decode(new(json.RawMessage)); err != io.EOF {
+		return Manifest{}, fmt.Errorf("%s: unexpected data after manifest", ManifestFile)
 	}
 	if err := m.check(); err != nil {
 		return Manifest{}, fmt.Errorf("%s: %w", ManifestFile, err)

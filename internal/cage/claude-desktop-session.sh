@@ -1,6 +1,7 @@
 #!/bin/bash -p
 export PATH=/usr/local/bin:/usr/bin:/bin
 set -euo pipefail
+cage_lock_desktop cage-claude-desktop service
 # Keep dbus-daemon and other children from announcing readiness for the app.
 if [ "${CAGE_DESKTOP_SESSION:-}" != 1 ]; then
   export CAGE_DESKTOP_SESSION=1 CAGE_NOTIFY_SOCKET="$NOTIFY_SOCKET"

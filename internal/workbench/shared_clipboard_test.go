@@ -31,7 +31,7 @@ func TestClipboardBootstrapExcludesWorkHome(t *testing.T) {
 	}
 	// Replace only sudo and the guest interpreter, retaining cd, flags and the
 	// real compressed bootstrap. No elevated test process is needed.
-	const interpreter = "/usr/bin/sudo -n /usr/bin/python3"
+	const interpreter = "/usr/bin/sudo -n /usr/bin/env -C / /usr/bin/python3"
 	if !strings.Contains(command, interpreter) {
 		t.Fatal("unexpected privileged interpreter")
 	}

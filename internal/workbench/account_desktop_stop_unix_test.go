@@ -57,7 +57,7 @@ func TestAccountDesktopSessionStopMarkerDistinguishesCleanStopFromCrash(t *testi
 	if err != nil {
 		t.Skip("bash unavailable")
 	}
-	sessionScript := linuxAccountSession
+	sessionScript := strings.Replace(linuxAccountSession, `cage_lock_desktop "${RUNTIME_DIRECTORY##*/}" service`, ":", 1)
 	cases := []struct {
 		name           string
 		staleMarker    bool

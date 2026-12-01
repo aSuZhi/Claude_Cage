@@ -8,8 +8,6 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-
-	"github.com/Lee-xeo/Claude-Cage/internal/loopback"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -21,8 +19,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/loopback"
 	"github.com/Lee-xeo/Claude-Cage/internal/mobilelink"
 	"github.com/Lee-xeo/Claude-Cage/internal/relay"
+	"github.com/Lee-xeo/Claude-Cage/internal/testrelay"
 )
 
 // Build ./cmd/cage and pass its absolute path in CAGE_MOBILE_E2E_BINARY.
@@ -38,6 +39,41 @@ func TestIsolatedWorkbench(t *testing.T) {
 	dir := t.TempDir()
 	profile := filepath.Join(dir, "profile")
 	if err := os.Mkdir(profile, 0700); err != nil {
+		t.Fatal(err)
+	}
+	fixture, err := os.ReadFile("../../internal/workbench/testdata/legacy-agent-account.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = host.CreatePrivateFile(filepath.Join(profile, "account.json"), fixture); err != nil {
+		t.Fatal(err)
+	}
+	// Use an explicit grant for this fixture's own otherwise empty project.
+	workspace := filepath.Join(dir, "project")
+	if err = os.Mkdir(workspace, 0700); err != nil {
+		t.Fatal(err)
+	}
+	prefs, err := json.Marshal(map[string]string{"workspace": workspace})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = host.CreatePrivateFile(filepath.Join(profile, "workbench.json"), prefs); err != nil {
+		t.Fatal(err)
+	}
+	// Reconnect to recorded history without requiring a guest terminal.
+	const id = "b4fc408f-a017-4b2e-b95c-744e01af058e"
+	historyDir := filepath.Join(profile, "mobile-cli-sessions")
+	if err = host.EnsurePrivateDir(historyDir); err != nil {
+		t.Fatal(err)
+	}
+	history, err := json.Marshal(map[string]any{
+		"id": id, "cli_id": "d9b68316-5fd3-4d07-9eb7-027c42740922", "workspace": workspace, "revision": 1,
+		"turns": []map[string]string{{"id": "turn", "status": "complete", "text": "saved fixture turn"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = host.CreatePrivateFile(filepath.Join(historyDir, id+".json"), history); err != nil {
 		t.Fatal(err)
 	}
 	config := filepath.Join(profile, "config.json")
@@ -142,7 +178,7 @@ func TestIsolatedWorkbench(t *testing.T) {
 	}
 	var current atomic.Pointer[relay.Server]
 	current.Store(r)
-	rs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { current.Load().ServeHTTP(w, req) }))
+	rs := testrelay.New(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { current.Load().ServeHTTP(w, req) }))
 	defer rs.Close()
 	defer r.Close()
 	tokenFile, inviteFile := filepath.Join(dir, "admin"), filepath.Join(dir, "invitation")
@@ -213,18 +249,23 @@ func TestIsolatedWorkbench(t *testing.T) {
 	mobileClient.Jar.SetCookies(mobileEntry, []*http.Cookie{{Name: "cage_mobile_link_" + mobileEntry.Port(), Value: view.NativeSession()}})
 	clients[mobileOrigin] = mobileClient
 	call(mobileOrigin, "GET", "/api/mobile/cli/projects", nil, 423)
-	pass := hex.EncodeToString(adminBytes[:16])
-	call(desktopOrigin, "POST", "/api/account/create", map[string]string{"username": "isolated-mobile", "password": pass, "confirm_password": pass}, 200)
+	pass := "old-fixture-password"
+	call(desktopOrigin, "POST", "/api/account/unlock", map[string]string{"password": pass}, 200)
 	var projects struct{ Projects []struct{ Path string } }
 	if json.Unmarshal(call(mobileOrigin, "GET", "/api/mobile/cli/projects", nil, 200), &projects) != nil || len(projects.Projects) == 0 {
 		t.Fatal("no projects from isolated workbench")
 	}
 	before := awaitFile(filepath.Join(profile, "workbench.json"))
-	const id = "b4fc408f-a017-4b2e-b95c-744e01af058e"
+
+	call(mobileOrigin, "POST", "/api/mobile/cli/sessions", map[string]string{"id": "e562c130-0457-464b-aadd-8a7162fc4830", "workspace": projects.Projects[0].Path}, 409)
 	input := map[string]string{"id": id, "workspace": projects.Projects[0].Path}
-	call(mobileOrigin, "POST", "/api/mobile/cli/sessions", input, 200)
+	reopened := call(mobileOrigin, "POST", "/api/mobile/cli/sessions", input, 200)
+	if !bytes.Contains(reopened, []byte("saved fixture turn")) {
+		t.Fatal("reopening lost the existing turn")
+	}
+	call(mobileOrigin, "POST", "/api/account/recovery-generate", map[string]string{}, 404)
 	if !strings.Contains(string(call(mobileOrigin, "GET", "/api/mobile/cli/sessions", nil, 200)), id) {
-		t.Fatal("created session missing")
+		t.Fatal("reopened session missing")
 	}
 	var snapshot struct{ Revision json.Number }
 	if json.Unmarshal(call(mobileOrigin, "GET", "/api/mobile/cli/sessions/"+id, nil, 200), &snapshot) != nil || snapshot.Revision == "" {
@@ -284,7 +325,7 @@ func TestIsolatedWorkbench(t *testing.T) {
 	afterRelayRestart := connectSaved()
 	stopHost()
 	afterRelayRestart.Close()
-	start("host", "--state", stateHost, "--serve-saved")
+	start("host", "--state", stateHost, "--serve-saved", "--relay", rs.URL)
 	afterHostRestart := connectSaved()
 	if err := run(ctx, []string{"revoke", "--state", stateHost}, io.Discard, io.Discard); err != nil {
 		t.Fatal(err)

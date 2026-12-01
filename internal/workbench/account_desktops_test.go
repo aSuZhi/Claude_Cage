@@ -335,7 +335,11 @@ func TestLinuxAccountDesktopDeleteScript(t *testing.T) {
 	}
 	runDelete := func(id string) {
 		t.Helper()
-		cmd := exec.Command("/bin/bash", "-c", linuxAccountDesktop, "--", id, "default", "delete")
+		driver := strings.ReplaceAll(linuxAccountDesktop, "/run/cage-desktop-lock.", filepath.Join(home, "lock."))
+		driver = strings.ReplaceAll(driver, "/usr/bin/sudo -n /bin/mkdir", "/bin/mkdir")
+		driver = strings.ReplaceAll(driver, "$(/usr/bin/stat -c '%u:%a' -- \"$1\") == 0:755", "-d $1")
+		driver = strings.ReplaceAll(driver, "/usr/bin/flock", "flock")
+		cmd := exec.Command("/bin/bash", "-c", driver, "--", id, "default", "delete")
 		cmd.Env = []string{"HOME=" + home, "PATH=" + bin + ":/usr/bin:/bin"}
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("delete %s failed: %v\n%s", id, err, out)

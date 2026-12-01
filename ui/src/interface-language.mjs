@@ -1,12 +1,12 @@
 import { useSyncExternalStore } from "react";
 import languages from "../../internal/uilocale/languages.json";
-import { setMessages, translate } from "./message-catalog.mjs";
+import { fetchCatalog, setMessages, translate } from "./message-catalog.mjs";
 
 export { languages, translate };
 export const defaultLanguage = "zh-CN";
 export const systemLanguage = "system";
 
-const catalogs = import.meta.glob("./locales/*.json", { import: "default" });
+const catalogs = import.meta.glob("./locales/*.json", { eager: true, query: "?url", import: "default" });
 const listeners = new Set();
 let state = { language: systemLanguage, active: defaultLanguage };
 
@@ -25,9 +25,9 @@ export function activeInterfaceLanguage() {
 
 export async function prepareInterfaceLanguage(active) {
   if (active === defaultLanguage) return {};
-  const load = catalogs[`./locales/${active}.json`];
-  if (!load) throw new Error(translate("请选择支持的界面语言。"));
-  return load();
+  const url = catalogs[`./locales/${active}.json`];
+  if (!url) throw new Error(translate("请选择支持的界面语言。"));
+  return fetchCatalog(url);
 }
 
 export async function applyInterfaceLanguage(preference, catalog) {

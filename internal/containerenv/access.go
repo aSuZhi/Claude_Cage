@@ -78,7 +78,7 @@ grep -Fxq "AllowUsers $work cage-control cage-relay cage-maint" /etc/ssh/sshd_co
 umask 077
 IFS= read -r key
 ssh-keygen -A </dev/null
-cage_reload_control_ssh </dev/null
+cage_reload_control_ssh "${key%% *}" </dev/null
 keyfile=$(mktemp /etc/ssh/.cage-key.XXXXXX)
 printf '%s\n' "$key" > "$keyfile"
 chmod 0644 "$keyfile"

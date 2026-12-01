@@ -40,8 +40,10 @@ func TestDesktopFinishMarksStoppingBeforeSignalingApp(t *testing.T) {
 		t.Skip("bash unavailable")
 	}
 	dir := t.TempDir()
+	// This fixture owns neither systemd nor the guest lifecycle locks.
+	finishBody := strings.Replace(desktopFinish, `cage_lock_desktop "${unit%.service}" finish`, ":", 1)
 	// Missing runtime directory is ignored cleanly.
-	missing := exec.Command(bash, "-c", desktopFinish, "desktop-finish.sh", filepath.Join(dir, "missing"), "cage-claude-desktop.service")
+	missing := exec.Command(bash, "-c", finishBody, "desktop-finish.sh", filepath.Join(dir, "missing"), "cage-claude-desktop.service")
 	if out, err := missing.CombinedOutput(); err != nil {
 		t.Fatalf("missing runtime dir failed: %v %s", err, out)
 	}
@@ -88,7 +90,7 @@ while true; do sleep 0.05; done`)
 	if err := os.WriteFile(filepath.Join(fakeProc, pid, "cgroup"), []byte("0::/system.slice/cage-claude-desktop.service\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	script := strings.ReplaceAll(desktopFinish, `"/proc/$app/cgroup"`, `"`+fakeProc+`/$app/cgroup"`)
+	script := strings.ReplaceAll(finishBody, `"/proc/$app/cgroup"`, `"`+fakeProc+`/$app/cgroup"`)
 	script = strings.ReplaceAll(script, `[[ -d /proc/$app ]]`, `kill -0 "$app" 2>/dev/null`)
 	finish := exec.Command(bash, "-c", script, "desktop-finish.sh", runtimeDir, "cage-claude-desktop.service")
 	if out, err := finish.CombinedOutput(); err != nil {
@@ -163,7 +165,7 @@ stub_desktop_files() { exec >/dev/null 2>&1; exec sleep 30; }
 stub_app() { ` + appBody + `; }
 stub_python() { cat >/dev/null; }
 `
-			script := claudeDesktopSession
+			script := strings.Replace(claudeDesktopSession, "cage_lock_desktop cage-claude-desktop service", ":", 1)
 			script = strings.ReplaceAll(script, "/run/cage-desktop", runtimeDir)
 			script = strings.ReplaceAll(script, "/usr/local/bin/cage-display-governor", filepath.Join(dir, "missing-governor"))
 			script = strings.ReplaceAll(script, "/usr/local/bin/cage-desktop-files", "stub_desktop_files")

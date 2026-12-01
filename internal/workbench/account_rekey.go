@@ -10,9 +10,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/durable"
 	"github.com/Lee-xeo/Claude-Cage/internal/host"
@@ -189,7 +191,7 @@ type desktopMigration struct {
 }
 
 func validateAccountMigration(r *accountRecord) error {
-	if r.Version == 1 && (r.DesktopMigration != nil || len(r.Rekey) > 0) {
+	if r.Version == 1 && (r.RecoveryReissueRequired || r.DesktopMigration != nil || len(r.Rekey) > 0) {
 		return errors.New("账户密钥迁移版本无效")
 	}
 	seen := map[string]bool{}
@@ -213,9 +215,21 @@ func validateAccountMigration(r *accountRecord) error {
 	return nil
 }
 
-// Only host-side Desktop bindings and installed application manifests may
-// claim an old keyring. An implicit UI default or a guest report is not evidence.
+// The pinned plugin file is opened with read/write/delete sharing on Windows.
+// An exclusive handle can still deny a read. Retry the entire inventory and
+// never publish a rotation based on a partial scan.
 func legacyDesktopScopes(dir string) ([]string, error) {
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for {
+		scopes, err := readLegacyDesktopScopes(dir)
+		if !host.SharingConflict(err) || !time.Now().Before(deadline) {
+			return scopes, err
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func readLegacyDesktopScopes(dir string) ([]string, error) {
 	list, err := (&Server{profile: dir}).loadClaudeAccounts()
 	if err != nil {
 		return nil, err
@@ -231,6 +245,9 @@ func legacyDesktopScopes(dir string) ([]string, error) {
 		}
 		scopes = append(scopes, scope)
 	}
+	// Older Desktop versions could create the default collection before
+	// the host learned an account identity or assigned it a label.
+	add("default")
 	for _, acct := range list.Accounts {
 		id := acct.DesktopInstanceID
 		if id == "" && (acct.DesktopStatus != "" || acct.DesktopDedicatedNetwork) {
@@ -246,33 +263,83 @@ func legacyDesktopScopes(dir string) ([]string, error) {
 		add(id)
 	}
 	plugins := filepath.Join(dir, "plugins")
-	entries, err := os.ReadDir(plugins)
-	if err != nil && !os.IsNotExist(err) {
+	apps, err := legacyPluginScopes(plugins)
+	if err != nil {
 		return nil, err
 	}
+	scopes = append(scopes, apps...)
+	slices.Sort(scopes)
+	return slices.Compact(scopes), nil
+}
+
+func legacyPluginScopes(plugins string) ([]string, error) {
+	before, err := os.Lstat(plugins)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if before.Mode().Type() != os.ModeDir {
+		return nil, errors.New("无法确认插件目录的身份")
+	}
+	root, err := os.OpenRoot(plugins)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		return nil, err
+	}
+	var scopes []string
 	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("插件目录含链接，无法确认 Desktop 清单：%s", entry.Name())
+		}
 		if !entry.IsDir() {
 			continue
 		}
-		m, err := hostbridge.LoadInstalledManifest(filepath.Join(plugins, entry.Name()))
-		if err != nil || m.Name != entry.Name() || m.Kind != hostbridge.KindGuest || m.Contributes == nil {
+		// Read metadata only. A valid host plugin is inapplicable regardless
+		// of whether runtime policy would permit executing its program.
+		m, err := hostbridge.LoadManifest(filepath.Join(plugins, entry.Name()))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("无法确认插件 %s 的 Desktop 清单：%w", entry.Name(), err)
+		}
+		if m.Name != entry.Name() || m.Name == "use-cage" && m.Kind == hostbridge.KindGuest {
+			return nil, fmt.Errorf("插件 %s 的清单标识不匹配", entry.Name())
+		}
+		if m.Kind != hostbridge.KindGuest || m.Contributes == nil {
 			continue
 		}
 		for _, app := range m.Contributes.DesktopApps {
 			scopes = append(scopes, "app:"+desktopAppInstance(m.Name, app.ID))
 		}
 	}
-	slices.Sort(scopes)
-	return slices.Compact(scopes), nil
+	after, err := os.Lstat(plugins)
+	if err != nil {
+		return nil, err
+	}
+	pinned, err := root.Stat(".")
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(before, pinned) || !os.SameFile(after, pinned) || !before.ModTime().Equal(pinned.ModTime()) {
+		return nil, errors.New("插件目录在密钥轮换期间发生变化，请重试")
+	}
+	return scopes, nil
 }
 
 // Publish the sealed new generation only after authenticating both old stores
 // and verifying their replacements. The account is the durable roll-forward
 // record. Its staged files contain only ciphertext encrypted with the new key.
-func (a *localAccount) rotateLegacy(old []byte, password string, reset bool) (fresh []byte, recovery string, err error) {
+func (a *localAccount) rotateLegacy(old []byte, password string, reset bool) (fresh []byte, err error) {
 	fresh = make([]byte, 32)
 	if _, err = rand.Read(fresh); err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	err = a.withDiskRecord(func() error {
 		dir := filepath.Dir(a.path)
@@ -297,12 +364,10 @@ func (a *localAccount) rotateLegacy(old []byte, password string, reset bool) (fr
 		if !verified {
 			return errors.New("轮换后的账户封装验证失败")
 		}
-		if reset || record.Recovery != nil {
-			recovery, err = newAccountRecovery(&record, fresh)
-			if err != nil {
-				return err
-			}
-		}
+		// Every legacy recovery grant wraps the retired key. Only a verified
+		// native recovery action may issue the next plaintext credential.
+		record.RecoveryReissueRequired = record.Recovery != nil || reset
+		record.Recovery = nil
 		if len(scopes) > 0 {
 			retired := base64.RawStdEncoding.AppendEncode(nil, old)
 			defer clear(retired)
@@ -362,9 +427,9 @@ func (a *localAccount) rotateLegacy(old []byte, password string, reset bool) (fr
 	})
 	if err != nil {
 		clear(fresh)
-		return nil, "", err
+		return nil, err
 	}
-	return fresh, recovery, nil
+	return fresh, nil
 }
 
 func (a *localAccount) resumeRekey() error {

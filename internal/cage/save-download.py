@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/env -S -C / /usr/bin/python3 -I
 """Publish one completed browser download into the fixed shared workspace."""
 import errno
 import json

@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/env -S -C / /usr/bin/python3 -I
 """Receive a validated PNG on stdin; never read host paths or use the network."""
 import ctypes as C
 import fcntl

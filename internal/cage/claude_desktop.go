@@ -2,6 +2,7 @@ package cage
 
 import (
 	_ "embed"
+	"strings"
 
 	"al.essio.dev/pkg/shellescape"
 )
@@ -13,13 +14,36 @@ var desktopOpener string
 var claudeDesktopInstall string
 
 //go:embed claude-desktop-session.sh
-var claudeDesktopSession string
+var claudeDesktopSessionSource string
+
+var claudeDesktopSession = WithDesktopLifecycle(claudeDesktopSessionSource)
 
 //go:embed claude-desktop-open.sh
 var claudeDesktopOpen string
 
 //go:embed claude-desktop-start.sh
-var claudeDesktopStart string
+var claudeDesktopStartSource string
+
+//go:embed desktop-lifecycle.sh
+var desktopLifecycleShell string
+
+// WithDesktopLifecycle supplies the same lock function to streamed and installed launchers.
+func WithDesktopLifecycle(script string) string {
+	header, body, ok := strings.Cut(script, "\n")
+	if ok && strings.HasPrefix(header, "#!") {
+		return header + "\n" + desktopLifecycleShell + "\n" + body
+	}
+	return desktopLifecycleShell + "\n" + script
+}
+
+// StopDesktop locks before consulting systemd. An absent transient unit is already stopped.
+func StopDesktop(unit string) string {
+	body := "set -eu\nunit=" + shellescape.Quote(unit) + "\ncage_lock_desktop \"$unit\"\n" + `state=$(systemctl show --property=ActiveState --value "$unit.service") || [ "$state" = inactive ]
+case "$state" in inactive|failed) ;; *) sudo -n systemctl stop "$unit.service";; esac`
+	return "/bin/bash --noprofile --norc -p -c " + shellescape.Quote(WithDesktopLifecycle(body))
+}
+
+var claudeDesktopStart = WithDesktopLifecycle(claudeDesktopStartSource)
 
 //go:embed guest-open.sh
 var guestOpen string
@@ -28,7 +52,9 @@ var guestOpen string
 var browserLogin string
 
 //go:embed desktop-finish.sh
-var desktopFinish string
+var desktopFinishSource string
+
+var desktopFinish = WithDesktopLifecycle(desktopFinishSource)
 
 //go:embed desktop-identity.py
 var desktopIdentity string

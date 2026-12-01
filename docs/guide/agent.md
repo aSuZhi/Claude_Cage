@@ -67,14 +67,13 @@ cage agent host.inspect
 
 `service.start` 继承调用者进程所在的权限与沙箱上下文，无法脱离调用者沙箱运行；在受限的 Agent 沙箱中仅放开 Cage 配置目录的写入权限不足以调用系统虚拟化接口或运行虚拟机。若 Agent 运行在受限沙箱内，请在宿主普通环境中启动原生 Cage 桌面应用，让后台服务在沙箱外运行后再由 Agent 连接操作。`host.inspect` 是在当前 CLI 进程内执行的本地探测：在 macOS 受限沙箱中读取 `kern.hv_support` 可能返回权限错误（如 `Operation not permitted`），这只说明当前调用上下文无权检测，不代表主机缺乏虚拟化或已运行的原生桌面后台不可用；不要据此触发重建、重装或误判主机不兼容，应在普通终端运行 `sysctl kern.hv_support` 核对，或结合已运行原生后台的 `status`、`guest.options` 判断状态（`guest.options` 返回 `available: false` 也反映当前环境就绪状态，而非硬件虚拟化检测结果）。
 
-账户存在且已解锁时继续下一步。否则让用户在 Cage 中创建或解锁；用户选择通过 Agent 提供密码时，可用下面的私有输入格式调用 `account.create` 或 `account.unlock`。命令行参数不接受密码。账户创建只适用于真正空白的 profile。密码由用户保管：用户让 Agent 代为生成时，Agent 须在创建前把密码私下交给用户，并在配置结束前保留在访问受限的位置。退出 Cage 窗口等操作会锁定本机账户，之后的配置需要用同一密码调用 `account.unlock`。
+全新配置由用户在 Cage 原生桌面窗口注册账户并保存恢复密钥。已有账户可通过用户授权的私有输入调用 `account.unlock`。解锁结果包含账户状态。若 `recovery_reissue_required` 为 true，请用户在原生桌面窗口的「设置 → 账户」中验证密码并重新生成恢复密钥。
 
 ```json
-{"username":"用户选择的名称","password":"用户提供的密码","confirm_password":"同一个密码"}
+{"password":"用户提供的密码"}
 ```
 
 ```sh
-cage agent call account.create --input /private/path/account.json
 cage agent call account.unlock --input -
 ```
 
@@ -214,13 +213,13 @@ cage agent job 012345abcdef --wait 30m
 
 | 稳定错误码或可见状态 | Agent 的下一步 |
 | --- | --- |
-| `config_missing` | 核对用户数据位置；真正首次使用才运行 `init`。此时后台检查也会指向 `init`，配置创建后再执行 `service.start` 和 `account.create`。 |
+| `config_missing` | 核对用户数据位置；真正首次使用才运行 `init`。此时后台检查也会指向 `init`，配置创建后再执行 `service.start` ，账户注册在原生桌面窗口完成。 |
 | `config_invalid`、`private_file_permissions` | 保留配置与磁盘，导出诊断，检查原文件和权限；不要覆盖整个 profile。 |
 | `service_unavailable` | 核对实际 CLI 与路径，执行顶层命令 `cage agent service.start`（不是 `call service.start`）或打开 Cage 应用；失败时导出离线诊断。 |
 | `authentication_failed` | 后台拒绝了这次会话。从 Cage 应用重新打开工作台后重试；`service.start` 会复用已有后台，不能恢复会话。 |
 | `controller_mismatch` | 使用与运行后台同一应用内的 CLI；更新需要保存并停止已有任务，Agent 不会自动接管。 |
 | `config_path_mismatch` | 同一目录的后台使用了另一个配置文件名；改用原后台的绝对配置路径，保留所有现有文件。 |
-| `account_missing` | 这份配置还没有账户：由用户在 Cage 创建，或通过私有输入调用 `account.create`；不要调用 `account.unlock`。 |
+| `account_missing` | 这份配置还没有账户：请用户在 Cage 原生桌面窗口注册账户并保存恢复密钥。 |
 | `account_locked` | 用户在 Cage 解锁，或通过私有输入调用 `account.unlock`。在途作业继续用 `job` 和 `status` 跟踪。 |
 | `proxy_core_missing` | 随附代理核心缺失，`proxy.status` 的 `core_error` 说明期望位置；代理导入、选择和重启会直接返回 `state_conflict`。重新安装完整应用；源码构建在 macOS 和 Linux 运行 `make cage-core`，Windows 使用 `scripts/build-windows.ps1`。 |
 | `request_rejected`、`invalid_input` | 读取本构建能力与错误说明，修正字段或节点/来源 ID；不要重复原请求。 |
@@ -273,7 +272,7 @@ cage agent call settings.get --scope selected --connection 当前连接代次
 | 用户可操作内容 | Agent 的相同入口 |
 | --- | --- |
 | 名称、头像、密码、锁定、退出 | account.profile：username/avatar；account.password：old_password/password/confirm_password；account.lock/logout/suspend。 |
-| 本机信任、记住登录、设置密码保护 | desktop 范围 client.trusted-login：action 为 resume/enable/disable/protect，按同一规则提供 password、connection_id。全新配置先用 account.create 注册用户名和密码。 |
+| 本机信任、记住登录、设置密码保护 | desktop 范围 client.trusted-login：action 为 resume/enable/disable/protect，按同一规则提供 password、connection_id。全新配置先在原生桌面窗口注册。 |
 | Touch ID 与快捷登录 | native.submit 提交 accountDevice，operation 为 status/enable/disable/unlock，kind 为 automatic/biometric；设备密钥由原生安全存储管理。Windows/Linux 不支持的操作与用户界面返回相同限制。 |
 | 外观、字体、配色、自定义主题 | appearance.get/set 读写完整对象，appearance.codex 读取本机 Codex 外观导入；读取后保留未修改字段。 |
 | 出口位置检测、测速、连接和日志 | settings.probe 输入完整设置草稿；proxy.delay 输入 node_id 测一个节点，返回 `delay`（默认目标超时后改用备用地址测得时，另返回实际使用的 `target`）；或输入 node_ids（最多 300 个，每次并发 4 个）批量测速，返回逐节点的 `results`（成功为 `delay`，失败为区分未载入、超时与上游失败的 `error`）和最快可用节点 `best`。批量测速不改变当前选择，需要切换时用 `best` 调用 proxy.select；proxy.connections/logs。dry_run 仅静态校验。 |

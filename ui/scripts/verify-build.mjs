@@ -15,6 +15,10 @@ export async function verifyBuild(directory = defaultDirectory) {
       if (name === "README" || name === "build-integrity.json") continue;
       const bytes = await readFile(join(directory, name));
       if (bytes.length === 0) throw new Error(`Empty build resource: ${name}`);
+      if (name.endsWith(".json")) {
+        try { JSON.parse(bytes.toString("utf8")); }
+        catch { throw new Error(`Invalid JSON build resource: ${name}`); }
+      }
       if (/\.(?:js|css|html)$/.test(name)) {
         if (bytes.includes(0)) throw new Error(`NUL bytes in build resource: ${name}`);
         if (name.endsWith(".js")) {

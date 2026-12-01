@@ -102,7 +102,7 @@ for target,source in [(d/"desktop-codex.py",connector),(p.with_suffix(".terminal
   t=f.name
  os.replace(t,target)
 `, cliChannelOwnershipCheck, len(cliChannelBundle())+1, content, terminalChannelDirectory, cliChannelDigest())
-	return shellescape.QuoteCommand([]string{"/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-c", script})
+	return shellescape.QuoteCommand([]string{"/usr/bin/sudo", "-n", "/usr/bin/env", "-C", "/", "/usr/bin/python3", "-I", "-c", script})
 }
 
 func (s *Server) installCLIChannel(ctx context.Context) error {

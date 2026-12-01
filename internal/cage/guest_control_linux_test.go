@@ -50,7 +50,7 @@ func TestSSHDGuestForwardingRoles(t *testing.T) {
 	}
 	check = strings.ReplaceAll(check, daemon, daemon+" -f "+shellescape.Quote(config))
 	check = strings.Replace(check, "/run/cage-ssh-check.XXXXXX", "./check.XXXXXX", 1)
-	for _, override := range []string{"", "DisableForwarding yes", "GatewayPorts yes", "AuthorizedKeysCommand /usr/bin/true\nAuthorizedKeysCommandUser root"} {
+	for _, override := range []string{"", "DisableForwarding yes", "GatewayPorts yes", "AuthorizedKeysCommand /usr/bin/true\nAuthorizedKeysCommandUser root", "PubkeyAcceptedAlgorithms rsa-sha2-512", "PubkeyAcceptedAlgorithms ssh-ed25519,ssh-ed25519-cert-v01@openssh.com"} {
 		prefix := ""
 		if override != "" {
 			prefix = "Match User cage-maint Address 10.0.2.2\n" + override + "\n"

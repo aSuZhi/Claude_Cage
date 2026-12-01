@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"math"
 	"net/mail"
 	"os"
@@ -16,6 +18,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 )
 
 var errNoClaudeAllocation = errors.New("暂无可分配的 Claude 账号。请在账号面板检查登录、参与状态和额度重置时间")
@@ -159,11 +163,39 @@ func (list *claudeAccountList) undismissDefault(subject string) {
 
 func (s *Server) loadClaudeAccounts() (claudeAccountList, error) {
 	list := claudeAccountList{Accounts: []claudeAccount{}, Scheduling: (claudeScheduling{}).defaults()}
-	data, err := os.ReadFile(filepath.Join(s.profile, "claude-accounts.json"))
+	path := filepath.Join(s.profile, "claude-accounts.json")
+	f, err := host.OpenSharedRead(path)
 	if os.IsNotExist(err) {
-		return list, nil
+		if _, statErr := os.Lstat(path); os.IsNotExist(statErr) {
+			return list, nil
+		} else if statErr != nil {
+			return list, statErr
+		}
+		return list, errors.New("Claude 账号清单存在但无法打开，请重试")
 	}
-	if err != nil || json.Unmarshal(data, &list) != nil || list.Accounts == nil {
+	if err != nil {
+		return list, fmt.Errorf("Claude 账号文件无法打开：%w", err)
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil {
+		return list, err
+	}
+	if !opened.Mode().IsRegular() {
+		return list, errors.New("Claude 账号清单不是普通文件")
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return list, fmt.Errorf("Claude 账号文件无法读取：%w", err)
+	}
+	current, err := os.Lstat(path)
+	if err != nil {
+		return list, fmt.Errorf("Claude 账号文件在读取期间不可用：%w", err)
+	}
+	if !os.SameFile(opened, current) || current.Size() != int64(len(data)) || !current.ModTime().Equal(opened.ModTime()) {
+		return list, errors.New("Claude 账号文件在读取期间已变化，请重试")
+	}
+	if json.Unmarshal(data, &list) != nil || list.Accounts == nil {
 		return list, errors.New("Claude 账号文件无法读取，请检查配置目录或恢复备份")
 	}
 	list.Scheduling = list.Scheduling.defaults()

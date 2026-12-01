@@ -246,9 +246,12 @@ func requestConnection(r *http.Request) string {
 	return r.URL.Query().Get("connection")
 }
 
-// These handlers can authorize a persistent host change. Verify the
+// These handlers authorize a persistent change or deliver a recovery credential. Verify the
 // incoming caller before using the gateway's authenticated cookie jar.
 func requiresNativeControl(path string) bool {
+	if action, ok := strings.CutPrefix(path, "/api/account/"); ok && recoveryIssuer(action) {
+		return true
+	}
 	switch path {
 	case "/api/restore", "/api/tailscale/install", "/api/host-tools", "/api/host-tools/sync",
 		"/api/host-tools/drafts/install", "/api/host-tools/drafts/discard",
@@ -397,6 +400,11 @@ func (s *Server) routeRemote(w http.ResponseWriter, r *http.Request) bool {
 			p.Out.URL.RawQuery = query.Encode()
 		},
 		ModifyResponse: func(response *http.Response) error {
+			if r.Method == http.MethodPost && path == "/api/account/unlock" && response.StatusCode == http.StatusOK {
+				if err := publicUnlockResponse(response); err != nil {
+					return err
+				}
+			}
 			response.Header.Del("Set-Cookie")
 			response.Header.Del("Content-Security-Policy")
 			response.Header.Del("Access-Control-Allow-Origin")

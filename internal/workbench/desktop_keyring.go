@@ -14,10 +14,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"al.essio.dev/pkg/shellescape"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"golang.org/x/crypto/cryptobyte"
 )
 
@@ -25,7 +27,12 @@ const keyringLimit = 16 << 20
 const keyringMagic = "GnomeKeyring\n\r\x00\n"
 
 //go:embed desktop-keyring.py
-var desktopKeyringIO string
+var desktopKeyringSource string
+
+//go:embed desktop-keyring-users.py
+var desktopKeyringUsers string
+
+var desktopKeyringIO = "WRITER_CHECK = " + strconv.Quote(desktopKeyringUsers) + "\n" + desktopKeyringSource
 
 func validKeyringScope(scope string) bool {
 	kind, id, ok := strings.Cut(scope, ":")
@@ -167,14 +174,28 @@ func rewrapLoginKeyring(raw, old, next []byte) ([]byte, error) {
 type keyringTransfer func(ctx context.Context, scope, expected string, replacement []byte) ([]byte, error)
 
 func (s *Server) desktopPassword(ctx context.Context, scope string) ([]byte, error) {
-	return s.account.desktopKey(ctx, scope, func(ctx context.Context, scope, expected string, next []byte) ([]byte, error) {
-		cmd := "cd / && exec " + shellescape.QuoteCommand([]string{"/usr/bin/python3", "-I", "-c", desktopKeyringIO, scope, expected})
-		out, _, err := s.link().QuickInput(ctx, cmd, next, keyringLimit+1)
-		if err != nil {
-			return nil, errors.New("无法迁移 Desktop 密钥环，请先关闭该 Desktop 后重试；原登录数据可保留")
+	return s.account.desktopKey(ctx, scope, s.transferDesktopKeyring)
+}
+
+func (s *Server) transferDesktopKeyring(ctx context.Context, scope, expected string, next []byte) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if !validKeyringScope(scope) {
+		return nil, errors.New("Desktop 密钥环作用域无效")
+	}
+	unit := "cage-claude-desktop"
+	if _, id, ok := strings.Cut(scope, ":"); ok {
+		unit = "desktop-" + id
+	}
+	cmd := cage.WithDesktopLifecycle("set -eu\ncage_lock_desktop " + shellescape.Quote(unit) + " migrate\ncd / && exec " + shellescape.QuoteCommand([]string{"/usr/bin/python3", "-I", "-c", desktopKeyringIO, scope, expected}))
+	out, message, err := s.link().QuickInput(ctx, cmd, next, keyringLimit+256)
+	if err != nil {
+		if strings.Contains(message, "CAGE_KEYRING_CONFLICT") {
+			return nil, errors.New("Desktop 密钥环仍被占用或发生并发保存。请先关闭使用它的程序，核对冲突版本后重试；宿主仍保留迁移凭据")
 		}
-		return out, nil
-	})
+		return nil, errors.New("无法确认 Desktop 密钥环已安全落盘，请关闭使用它的程序后重试。迁移凭据仍保留在宿主机")
+	}
+	return out, nil
 }
 
 func (a *localAccount) desktopKey(ctx context.Context, scope string, transfer keyringTransfer) ([]byte, error) {
@@ -223,39 +244,78 @@ func (a *localAccount) desktopKey(ctx context.Context, scope string, transfer ke
 	return key, nil
 }
 
-// A successful read contains one status byte followed by the exact file.
-// A short reply is never a receipt. Verify the republished bytes before
-// removing this scope from the host's pending set.
+// Every reply is issued after file and directory fsync. Bind it to the scope,
+// the opened file identity, and the digest of the exact ciphertext returned.
+func keyringReceipt(scope string, wire []byte) (token string, raw []byte, err error) {
+	header, raw, ok := bytes.Cut(wire, []byte{'\n'})
+	if ok && len(header) < 256 {
+		token, ok = strings.CutPrefix(string(header), "CAGE-KEYRING/2 "+scope+" ")
+		if ok && token == "absent" && len(raw) == 0 {
+			return token, nil, nil
+		}
+		id, sum, found := strings.Cut(token, ".")
+		if ok && found && validClaudeSubject(id) && len(raw) > 0 && len(raw) <= keyringLimit {
+			digest := sha256.Sum256(raw)
+			if sum == hex.EncodeToString(digest[:]) {
+				return token, raw, nil
+			}
+		}
+	}
+	return "", nil, errors.New("缺少有效的 Desktop 密钥环持久化回执")
+}
+
 func migrateDesktopKeyring(ctx context.Context, scope string, retired, key []byte, transfer keyringTransfer) error {
 	out, err := transfer(ctx, scope, "read", nil)
 	if err != nil {
 		return err
 	}
-	if bytes.Equal(out, []byte("0")) {
-		return nil
+	token, original, err := keyringReceipt(scope, out)
+	if err != nil || token == "absent" {
+		return err
 	}
-	if len(out) < 2 || out[0] != '1' {
-		return errors.New("客机返回的密钥环文件无效")
-	}
-	original := out[1:]
 	next, err := rewrapLoginKeyring(original, retired, key)
 	if err != nil || next == nil {
 		return err
 	}
-	digest := sha256.Sum256(original)
-	reply, err := transfer(ctx, scope, hex.EncodeToString(digest[:]), next)
+	out, err = transfer(ctx, scope, token, next)
 	if err != nil {
 		return err
 	}
-	if !bytes.HasPrefix(reply, []byte("1")) || !bytes.Equal(reply[1:], next) {
+	_, stored, err := keyringReceipt(scope, out)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(stored, next) {
 		return errors.New("客机密钥环写后校验失败")
 	}
 	return nil
 }
 
-func (a *localAccount) forgetDesktopScope(scope string) error {
+func (s *Server) confirmDesktopDeletion(ctx context.Context, scope string) error {
+	a := s.account
+	a.mu.Lock()
+	pending := a.record != nil && a.record.DesktopMigration != nil && slices.Contains(a.record.DesktopMigration.Pending, scope)
+	epoch := a.epoch
+	a.mu.Unlock()
+	if !pending {
+		return nil
+	}
+	out, err := s.transferDesktopKeyring(ctx, scope, "read", nil)
+	if err != nil {
+		return err
+	}
+	token, _, err := keyringReceipt(scope, out)
+	if err != nil {
+		return err
+	}
+	if token != "absent" {
+		return errors.New("删除后仍存在 Desktop 密钥环，已保留迁移凭据")
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.epoch != epoch || epoch == nil || epoch.Err() != nil {
+		return errors.New("账户已锁定，请重新登录")
+	}
 	return a.forgetDesktopScopeLocked(scope)
 }
 

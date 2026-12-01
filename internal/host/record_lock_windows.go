@@ -1,9 +1,16 @@
 package host
 
 import (
-	"golang.org/x/sys/windows"
+	"errors"
 	"os"
+
+	"golang.org/x/sys/windows"
 )
+
+// SharingConflict identifies temporary Windows handle conflicts during inventory.
+func SharingConflict(err error) bool {
+	return errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_LOCK_VIOLATION)
+}
 
 func lockRecord(f *os.File) error {
 	return windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, new(windows.Overlapped))

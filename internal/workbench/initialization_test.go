@@ -50,7 +50,7 @@ func TestInitializationBeginAndInstallAfterFirstAccountCreation(t *testing.T) {
 		t.Fatalf("expected no initialization record before account creation, stat error: %v", err)
 	}
 
-	w := request(s, http.MethodPost, "/api/account/create", s.origin, `{"username":"firstuser","password":"test-password","confirm_password":"test-password"}`, true)
+	w := nativeAccountPost(s, "/api/account/create", `{"username":"firstuser","password":"test-password","confirm_password":"test-password"}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("create first account: %d %s", w.Code, w.Body.String())
 	}

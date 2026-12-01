@@ -1,15 +1,25 @@
-"""Read or conditionally publish the stopped Desktop's encrypted GNOME login collection."""
+"""Conditionally rewrap a stopped GNOME collection. Only durable snapshots receive a receipt."""
+from contextlib import ExitStack, contextmanager
+import ctypes
 import fcntl
 import hashlib
 import os
 import re
 import secrets
+import signal
 import stat
 import subprocess
 import sys
 
 LIMIT = 16 << 20
 NAME = "login.keyring"
+BACKUP = ".cage-rekey-"
+class Conflict(ValueError):
+    """An observed writer or changed name precludes a migration receipt."""
+
+
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+FILE_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
 
 
 def target(scope):
@@ -27,81 +37,237 @@ def target(scope):
     return "desktop-" + instance, path
 
 
-def directory(relative):
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = os.open(os.environ["HOME"], flags)
+def lifecycle(unit):
+    # The control shell opens fd 8 on the same protected lock as every launcher.
+    bulk = os.stat("/run/cage-desktop-lock.all", follow_symlinks=False)
+    if not stat.S_ISDIR(bulk.st_mode) or bulk.st_uid or bulk.st_mode & 0o022 or not os.path.samestat(os.fstat(7), bulk):
+        raise ValueError("invalid bulk Desktop lock")
+    fcntl.flock(7, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    st = os.fstat(8)
+    named = os.stat("/run/cage-desktop-lock." + unit, follow_symlinks=False)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid or st.st_mode & 0o022 or not os.path.samestat(st, named):
+        raise ValueError("invalid Desktop lifecycle lock")
+    fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def stopped(unit):
+    result = subprocess.run(["/usr/bin/systemctl", "show", "--property=ActiveState", "--value", unit + ".service"],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=5)
+    if result.returncode not in (0, 4) or result.stdout.strip() not in (b"inactive", b"failed"):
+        raise Conflict("close the Desktop before migrating its keyring")
+
+
+def no_users(path, fds):
+    ids = []
+    for fd in fds:
+        st = os.fstat(fd)
+        ids.append(f"{st.st_dev}:{st.st_ino}")
+    # WRITER_CHECK is immutable source prepended by the embedding controller.
+    subprocess.run(["/usr/bin/sudo", "-n", "/usr/bin/env", "-C", "/", "/usr/bin/python3", "-I", "-c",
+                    WRITER_CHECK, path, str(os.getpid()), *ids],
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True, timeout=8)
+
+
+def same_name(fd, parent, name):
+    if not os.path.samestat(os.fstat(fd), os.stat(name, dir_fd=parent, follow_symlinks=False)):
+        raise Conflict("collection path changed")
+
+
+def absent(parent, name):
     try:
-        for part in relative.split("/"):
-            child = os.open(part, flags, dir_fd=fd)
-            os.close(fd)
-            fd = child
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
+        os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    raise Conflict("a missing collection entry appeared")
 
 
-def snapshot(fd):
-    n = os.open(NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-    with os.fdopen(n, "rb") as f:
+def sync_path(chain):
+    # Persist the nearest existing directory and the entries that lead to it.
+    for parent, name, fd in reversed(chain):
+        os.fsync(fd)
+        same_name(fd, parent, name)
+
+
+def stamp(st):
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+@contextmanager
+def collection(fd, name):
+    n = os.open(name, FILE_FLAGS, dir_fd=fd)
+    with os.fdopen(n, "rb") as file:
         st = os.fstat(n)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or not 0 < st.st_size <= LIMIT:
             raise ValueError("unsafe keyring file")
-        raw = f.read(LIMIT + 1)
-        if len(raw) != st.st_size:
-            raise ValueError("keyring changed during read")
-        return raw
+        # A read lease also excludes uncooperative in-place writers. If the
+        # filesystem cannot guarantee this, leave the old material pending.
+        fcntl.fcntl(n, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+        same_name(n, fd, name)
+        yield file
+
+
+def snapshot(file):
+    fd = file.fileno()
+    before = stamp(os.fstat(fd))
+    file.seek(0)
+    raw = file.read(LIMIT + 1)
+    if len(raw) != before[2] or before != stamp(os.fstat(fd)) or fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_RDLCK:
+        raise Conflict("keyring changed during read")
+    identity = hashlib.sha256(repr(before).encode("ascii")).hexdigest()
+    return identity + "." + hashlib.sha256(raw).hexdigest(), raw
+
+
+def rename_new(fd, source, dest):
+    # Never overwrite an intervening save. Both names are in one pinned
+    # directory. Debian's libc exposes the kernel's RENAME_NOREPLACE.
+    rename = ctypes.CDLL(None, use_errno=True).renameat2
+    if rename(fd, os.fsencode(source), fd, os.fsencode(dest), 1) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def settle_backup(fd, chain, path):
+    # Moving the old name first preserves exactly the inode displaced at the
+    # commit boundary. Its name records both hashes for crash recovery.
+    backups = [e for e in os.listdir(fd) if e.startswith(BACKUP)]
+    if not backups:
+        return
+    if len(backups) != 1 or not re.fullmatch(BACKUP + r"[0-9a-f]{64}\.[0-9a-f]{64}", backups[0]):
+        raise Conflict("conflicting keyring backups; retained both versions")
+    backup = backups[0]
+    old_hash, new_hash = backup[len(BACKUP):].split(".")
+    with collection(fd, backup) as previous, ExitStack() as stack:
+        try:
+            current = stack.enter_context(collection(fd, NAME))
+        except FileNotFoundError:
+            no_users(path, [fd, previous.fileno()])
+            same_name(previous.fileno(), fd, backup)
+            rename_new(fd, backup, NAME)
+            os.fsync(previous.fileno())
+            sync_path(chain)
+            same_name(previous.fileno(), fd, NAME)
+            return
+        no_users(path, [fd, current.fileno(), previous.fileno()])
+        if snapshot(current)[0].split(".")[1] != new_hash or snapshot(previous)[0].split(".")[1] != old_hash:
+            raise Conflict("concurrent save; retained collection and its backup")
+        os.fsync(current.fileno())
+        sync_path(chain)
+        same_name(current.fileno(), fd, NAME)
+        same_name(previous.fileno(), fd, backup)
+        os.unlink(backup, dir_fd=fd)
+        os.fsync(fd)
+
+
+def publish(stack, fd, chain, path, original, expected, raw, data):
+    if len(data) != len(raw):
+        raise ValueError("invalid replacement")
+    stage = ".cage-keyring-" + secrets.token_hex(16)
+    backup = BACKUP + expected.split(".")[1] + "." + hashlib.sha256(data).hexdigest()
+    n = os.open(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+    try:
+        with os.fdopen(n, "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+            staged = os.fstat(out.fileno())
+        candidate = stack.enter_context(collection(fd, stage))
+        if not os.path.samestat(staged, os.fstat(candidate.fileno())) or snapshot(candidate)[1] != data:
+            raise Conflict("staged collection changed")
+        same_name(original.fileno(), fd, NAME)
+        if snapshot(original)[0] != expected:
+            raise Conflict("concurrent keyring change")
+        rename_new(fd, NAME, backup)
+        try:
+            os.fsync(fd)
+            same_name(original.fileno(), fd, backup)
+            if snapshot(original)[1] != raw:
+                raise Conflict("concurrent keyring save")
+            rename_new(fd, stage, NAME)
+        except BaseException:
+            # If another writer won NAME, retain both names for recovery.
+            try:
+                rename_new(fd, backup, NAME)
+            except FileExistsError:
+                pass
+            os.fsync(fd)
+            raise
+        same_name(candidate.fileno(), fd, NAME)
+        settle_backup(fd, chain, path)
+        return candidate
+    finally:
+        try:
+            os.unlink(stage, dir_fd=fd)
+        except FileNotFoundError:
+            pass
 
 
 def exchange(scope, expected, source, reply):
     unit, relative = target(scope)
-    result = subprocess.run(["/usr/bin/systemctl", "show", "--property=ActiveState", "--value", unit + ".service"],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=5)
-    if result.returncode not in (0, 4) or result.stdout.strip() not in (b"inactive", b"failed"):
-        raise ValueError("close the Desktop before migrating its keyring")
-    try:
-        fd = directory(relative)
-    except FileNotFoundError:
-        if expected != "read":
-            raise
-        reply.write(b"0")
-        return
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
-            raw = snapshot(fd)
-        except FileNotFoundError:
-            if expected != "read":
-                raise
-            reply.write(b"0")
-            return
-        if expected != "read":
-            if hashlib.sha256(raw).hexdigest() != expected:
-                raise ValueError("keyring changed before publish")
-            data = source.read(LIMIT + 1)
-            if len(data) != len(raw):
-                raise ValueError("invalid replacement")
-            name = ".cage-keyring-" + secrets.token_hex(16)
-            stage = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+    lifecycle(unit)
+    stopped(unit)
+    home = os.environ["HOME"]
+    path = os.path.join(home, relative)
+    with ExitStack() as stack:
+        chain = []
+        parent = None
+        missing = None
+        for name in [home, *relative.split("/")]:
             try:
-                with os.fdopen(stage, "wb") as f:
-                    f.write(data)
-                    f.flush()
-                    os.fsync(f.fileno())
-                if snapshot(fd) != raw:
-                    raise ValueError("keyring changed during migration")
-                os.replace(name, NAME, src_dir_fd=fd, dst_dir_fd=fd)
-                os.fsync(fd)
-                raw = snapshot(fd)
-            finally:
-                try:
-                    os.unlink(name, dir_fd=fd)
-                except FileNotFoundError:
-                    pass
-        reply.write(b"1" + raw)
-    finally:
-        os.close(fd)
+                fd = os.open(name, DIR_FLAGS, dir_fd=parent)
+            except FileNotFoundError:
+                if parent is None:
+                    raise
+                missing = name
+                break
+            stack.callback(os.close, fd)
+            chain.append((parent, name, fd))
+            parent = fd
+        fcntl.flock(parent, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if missing is None:
+            settle_backup(parent, chain, path)
+            try:
+                original = stack.enter_context(collection(parent, NAME))
+            except FileNotFoundError:
+                missing = NAME
+        if missing is not None:
+            if expected != "read":
+                raise Conflict("collection disappeared")
+            no_users(path, [parent] if missing == NAME else [])
+            absent(parent, missing)
+            sync_path(chain)
+            absent(parent, missing)
+            receipt, raw = "absent", b""
+        else:
+            no_users(path, [parent, original.fileno()])
+            receipt, raw = snapshot(original)
+            if expected != "read":
+                if expected != receipt:
+                    raise Conflict("source identity or digest changed")
+                data = source.read(LIMIT + 1)
+                original = publish(stack, parent, chain, path, original, expected, raw, data)
+                receipt, raw = snapshot(original)
+                if raw != data:
+                    raise Conflict("published keyring changed")
+            os.fsync(original.fileno())
+            sync_path(chain)
+            same_name(original.fileno(), parent, NAME)
+            if snapshot(original)[0] != receipt:
+                raise Conflict("keyring changed before durability receipt")
+        # The lock excludes managed launchers. Recheck the actual unit and
+        # namespace too, before accepting data from a pre-upgrade instance.
+        stopped(unit)
+        for ancestor, name, fd in chain:
+            same_name(fd, ancestor, name)
+        if missing is not None:
+            absent(parent, missing)
+        else:
+            same_name(original.fileno(), parent, NAME)
+        reply.write(f"CAGE-KEYRING/2 {scope} {receipt}\n".encode("ascii") + raw)
 
 
 if __name__ == "__main__":
-    exchange(sys.argv[1], sys.argv[2], sys.stdin.buffer, sys.stdout.buffer)
+    signal.signal(signal.SIGIO, signal.SIG_IGN)
+    try:
+        exchange(sys.argv[1], sys.argv[2], sys.stdin.buffer, sys.stdout.buffer)
+    except (Conflict, FileExistsError, BlockingIOError, subprocess.CalledProcessError):
+        sys.exit("CAGE_KEYRING_CONFLICT")

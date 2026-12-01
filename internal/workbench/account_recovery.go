@@ -56,16 +56,29 @@ func (a *localAccount) generateRecovery(password string) (string, error) {
 		return "", err
 	}
 	defer clear(key)
+	a.nextAttempt = time.Time{}
 	record := *a.record
-	code, err := newAccountRecovery(&record, key)
+	return a.issueRecovery(&record, key)
+}
+
+// Caller holds the account mutex and has authenticated an explicit recovery
+// action. A crash before the new envelope is durable leaves the reminder set.
+func (a *localAccount) issueRecovery(record *accountRecord, key []byte) (string, error) {
+	code, err := newAccountRecovery(record, key)
 	if err != nil {
 		return "", err
 	}
-	if err = a.saveRecord(&record); err != nil {
-		return "", errors.New("恢复密钥未能保存，原有恢复方式保持有效")
+	record.RecoveryReissueRequired = true
+	if err = a.saveRecord(record); err != nil {
+		return "", err
 	}
-	a.record = &record
-	a.nextAttempt = time.Time{}
+	confirmed := *record
+	confirmed.RecoveryReissueRequired = false
+	if err = a.saveRecord(&confirmed); err != nil && a.record != &confirmed {
+		return "", err
+	}
+	// If only the second directory flush failed, the first durable envelope
+	// already authenticates this code. At worst its reminder reappears.
 	return code, nil
 }
 
@@ -98,36 +111,40 @@ func (a *localAccount) resetPassword(code, password string) (string, error) {
 		return "", errors.New("恢复密钥不正确或已失效，请核对保存的最新密钥")
 	}
 	defer clear(key)
+	before := a.diskDigest
+	defer func() {
+		if a.diskDigest == before {
+			return
+		}
+		a.nextAttempt = time.Time{}
+		if a.cancel != nil {
+			a.cancel()
+			a.cancel = nil
+		}
+		clear(a.key)
+		a.key = nil
+		a.trustedSession = false
+	}()
+	var record *accountRecord
 	if a.record.Version == 1 {
-		fresh, recovery, err := a.rotateLegacy(key, password, true)
-		clear(fresh)
-		return recovery, err
+		fresh, err := a.rotateLegacy(key, password, true)
+		if err != nil {
+			return "", err
+		}
+		defer clear(fresh)
+		key = fresh
+		rotated := *a.record
+		record = &rotated
+	} else {
+		var err error
+		record, err = a.passwordRecord(key, password)
+		if err != nil {
+			return "", err
+		}
 	}
-	record, err := a.passwordRecord(key, password)
-	if err != nil {
-		return "", err
-	}
-	next, err := newAccountRecovery(record, key)
-	if err != nil {
-		return "", err
-	}
-	// Revoke application unlock grants, while preserving the data key used by
-	// website credentials, desktop keyrings and all existing personal data.
 	record.TrustedUnlock = nil
 	record.TrustedDevice = ""
 	record.Devices = nil
 	record.RequireAuthentication = true
-	if err = a.saveRecord(record); err != nil {
-		return "", errors.New("新密码未能保存，原密码与恢复密钥仍然有效")
-	}
-	a.record = record
-	a.nextAttempt = time.Time{}
-	if a.cancel != nil {
-		a.cancel()
-		a.cancel = nil
-	}
-	clear(a.key)
-	a.key = nil
-	a.trustedSession = false
-	return next, nil
+	return a.issueRecovery(record, key)
 }

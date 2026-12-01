@@ -283,7 +283,7 @@ func (s *Server) runGuestDeviceReset(ctx context.Context, request map[string]any
 	if err != nil {
 		return nil, err
 	}
-	python := []string{"sudo", "-n", "/usr/bin/python3", "-I", "-c", deviceResetScript, p.WorkHomePath(), p.BrowserHomePath()}
+	python := []string{"sudo", "-n", "/usr/bin/env", "-C", "/", "/usr/bin/python3", "-I", "-c", deviceResetScript, p.WorkHomePath(), p.BrowserHomePath()}
 	return s.guest(ctx, "cd / && exec "+shellescape.QuoteCommand(python)+" <<'DEVICE_RESET_INPUT'\n"+string(input)+"\nDEVICE_RESET_INPUT\n")
 }
 

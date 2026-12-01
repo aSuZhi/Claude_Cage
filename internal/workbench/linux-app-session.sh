@@ -1,6 +1,7 @@
 #!/bin/bash -p
 export PATH=/usr/local/bin:/usr/bin:/bin
 set -euo pipefail
+cage_lock_desktop "${RUNTIME_DIRECTORY##*/}" service
 umask 077
 base=$1
 record=$2

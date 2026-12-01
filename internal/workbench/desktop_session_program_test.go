@@ -21,6 +21,11 @@ func TestDesktopSessionProgramsUseProtectedStagingBeforeCredentialInput(t *testi
 			if !strings.Contains(tc.launcher, "/bin/bash --noprofile --norc -p "+session) || strings.Contains(tc.launcher, "session.XXXX") || !strings.Contains(tc.session, "gnome-keyring-daemon --unlock") {
 				t.Fatal("credentialed session must enter the installed program")
 			}
+			lock := strings.Index(tc.launcher, `cage_lock_desktop "$unit"`)
+			service := strings.Index(tc.launcher, "sudo systemd-run")
+			if lock < 0 || service < lock || !strings.Contains(tc.session, `cage_lock_desktop "${RUNTIME_DIRECTORY##*/}" service`) {
+				t.Fatal("launcher and service must reserve the same instance before accessing its collection")
+			}
 			dir := t.TempDir()
 			// Only sudo and the root-owned destination are mapped to this fixture.
 			// Read scripts from a file to exercise stdin separately on Windows too.

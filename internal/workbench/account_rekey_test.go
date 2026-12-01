@@ -8,13 +8,16 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/durable"
+	"github.com/Lee-xeo/Claude-Cage/internal/testutil"
 )
 
 const legacyTestPassword = "old-fixture-password"
@@ -127,8 +130,8 @@ func TestLegacyAccountRekeysStoresAndMigratesOnlyRecordedDesktops(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	replacement, err := a.unlockWithRecovery(legacyTestPassword)
-	if err != nil || replacement == "" {
+	err = a.unlock(legacyTestPassword)
+	if err != nil || !a.view().RecoveryReissueRequired || a.view().RecoveryReady {
 		t.Fatal("rotation or recovery", err)
 	}
 	assertHostRotation(t, a, old)
@@ -158,14 +161,14 @@ func TestLegacyAccountRekeysStoresAndMigratesOnlyRecordedDesktops(t *testing.T) 
 			}
 			if expected != "read" {
 				want := sha256.Sum256(remote)
-				if expected != hex.EncodeToString(want[:]) {
+				if expected != strings.Repeat("1", 64)+"."+hex.EncodeToString(want[:]) {
 					t.Fatal("missing file CAS")
 				}
 				remote = bytes.Clone(input)
 				writes++
 				return nil, errors.New("lost reply after rename")
 			}
-			return append([]byte("1"), remote...), nil
+			return fixtureKeyringReceipt(scope, remote), nil
 		}
 		if _, err = a.desktopKey(t.Context(), scope, transfer); err == nil {
 			t.Fatal("lost reply acknowledged")
@@ -254,8 +257,8 @@ func TestAccountRotationRejectsDamagedStoreAndResumesPublishedGeneration(t *test
 		t.Fatal(err)
 	}
 	assertHostRotation(t, a, old)
-	if a.record.DesktopMigration != nil {
-		t.Fatal("retired secret retained with no Desktop state")
+	if a.record.DesktopMigration == nil || !slices.Equal(a.record.DesktopMigration.Pending, []string{"default"}) || !a.view().RecoveryReissueRequired || a.view().RecoveryReady {
+		t.Fatal("restarted migration lost the unbound default or recovery reissue reminder")
 	}
 	for _, f := range []accountSecretFile{vaultFile, pluginFile} {
 		if _, err = os.Stat(filepath.Join(dir, f.name+".rekey")); !os.IsNotExist(err) {
@@ -342,4 +345,104 @@ func TestLegacyQuickUnlockCannotActivateOldKey(t *testing.T) {
 		t.Fatal("legacy local upgrade", err)
 	}
 	assertHostRotation(t, b, retired)
+}
+
+func fixtureKeyringReceipt(scope string, data []byte) []byte {
+	if data == nil {
+		return []byte("CAGE-KEYRING/2 " + scope + " absent\n")
+	}
+	sum := sha256.Sum256(data)
+	return append([]byte("CAGE-KEYRING/2 "+scope+" "+strings.Repeat("1", 64)+"."+hex.EncodeToString(sum[:])+"\n"), data...)
+}
+
+func TestLegacyDefaultWaitsForDurableReceipt(t *testing.T) {
+	for _, absent := range []bool{true, false} {
+		t.Run(fmt.Sprint("absent=", absent), func(t *testing.T) {
+			a, _, _ := legacyProfile(t)
+			if err := a.unlock(legacyTestPassword); err != nil {
+				t.Fatal(err)
+			}
+			scoped, err := a.scopedKeyLocked("default")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var visible []byte
+			if !absent {
+				sample, _ := hex.DecodeString(keyringVector)
+				visible, err = rewrapLoginKeyring(sample, []byte("fixture-retired"), scoped)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, reply := range [][]byte{[]byte("0"), append([]byte("1"), visible...), fixtureKeyringReceipt("app:"+strings.Repeat("b", 24), visible), []byte("CAGE-KEYRING/2 default absent\nextra")} {
+				_, err = a.desktopKey(t.Context(), "default", func(context.Context, string, string, []byte) ([]byte, error) { return reply, nil })
+				if err == nil || a.record.DesktopMigration == nil {
+					t.Fatal("unconfirmed visible state retired key")
+				}
+			}
+			_, err = a.desktopKey(t.Context(), "default", func(context.Context, string, string, []byte) ([]byte, error) {
+				return nil, errors.New("directory fsync failed")
+			})
+			if err == nil {
+				t.Fatal("flush failure accepted")
+			}
+			b, err := loadLocalAccount(filepath.Dir(a.path))
+			if err != nil || b.record.DesktopMigration == nil {
+				t.Fatal("lost last pending scope", err)
+			}
+			if err = b.unlock(legacyTestPassword); err != nil {
+				t.Fatal(err)
+			}
+			_, err = b.desktopKey(t.Context(), "default", func(_ context.Context, scope, op string, data []byte) ([]byte, error) {
+				if op != "read" || data != nil {
+					t.Fatal("unexpected rewrite on retry")
+				}
+				return fixtureKeyringReceipt(scope, visible), nil
+			})
+			if err != nil || b.record.DesktopMigration != nil {
+				t.Fatal("durable confirmation not consumed", err)
+			}
+		})
+	}
+}
+
+func TestLegacyDesktopInventoryRefusesIncompleteManifest(t *testing.T) {
+	a, _, _ := legacyProfile(t)
+	profile := filepath.Dir(a.path)
+	s := &Server{profile: profile}
+	if err := s.saveClaudeAccounts(claudeAccountList{Accounts: []claudeAccount{}, DefaultDesktopRemoved: true}); err != nil {
+		t.Fatal(err)
+	}
+	installTestDesktopAppPlugin(t, s, "sample", "sample", "Test")
+	path := filepath.Join(profile, "plugins", "sample", "plugin.json")
+	good, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, _ := os.ReadFile(a.path)
+	for _, bad := range [][]byte{[]byte("{"), append(bytes.Clone(good), []byte(" extra")...)} {
+		if err = os.WriteFile(path, bad, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err = a.unlock(legacyTestPassword); err == nil {
+			t.Fatal("partial inventory accepted")
+		}
+		after, _ := os.ReadFile(a.path)
+		if !bytes.Equal(after, record) || a.record.Version != 1 {
+			t.Fatal("changed legacy account")
+		}
+	}
+	if err = os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err = a.unlock(legacyTestPassword); err != nil || a.record.DesktopMigration != nil {
+		t.Fatal("absent plugin or removed default became pending", err)
+	}
+}
+
+func TestGuestKeyringDurabilityAndWriterConflicts(t *testing.T) {
+	command := exec.Command(testutil.Python3(t), "-I", "-B", "desktop-keyring.test.py")
+	if out, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("keyring transactions: %s %v", out, err)
+	}
 }
