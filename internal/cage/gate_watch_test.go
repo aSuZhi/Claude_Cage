@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/guestprofile"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 )
 
@@ -54,6 +55,10 @@ func TestGateWatcherDecidesEveryProxyStoreChangeWithinOneTick(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stop()
+	client, err := OpenGateClient(instance)
+	if err != nil {
+		t.Fatal(err)
+	}
 	store := filepath.Join(managedproxy.Dir(profile), "sources.json")
 	original, err := os.ReadFile(store)
 	if err != nil {
@@ -61,14 +66,28 @@ func TestGateWatcherDecidesEveryProxyStoreChangeWithinOneTick(t *testing.T) {
 	}
 	restore := func() {
 		t.Helper()
-		if err := os.WriteFile(store, original, 0600); err != nil {
+		// Recreating a deleted record with os.WriteFile can give an elevated
+		// Windows token's default owner rather than the private record's user.
+		// Restore the exact sealed bytes with the production owner/ACL contract.
+		if err := host.ReplacePrivate(store, original, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
 	// Two ticks with an unchanged store keep the gate open (the reused decision).
 	openFor := func() {
 		t.Helper()
-		fixtureGrant(t, g)
+		trusted, err := host.ReadPrivateBytes(store, len(original))
+		if err != nil || !bytes.Equal(trusted, original) {
+			t.Fatalf("unchanged-store fixture is not a valid private record: %v", err)
+		}
+		// Use the real control ordering so a watcher that saw the previous
+		// invalid store finishes before this newly verified grant is published.
+		if _, err := client.BeginCheck(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.Grant(t.Context(), fixtureSafetyReport(g)); err != nil {
+			t.Fatal(err)
+		}
 		time.Sleep(2200 * time.Millisecond)
 		if g.Status().Mode == GateClosed {
 			t.Fatalf("unchanged proxy store closed the gate: %s", g.Status().Reason)
