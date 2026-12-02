@@ -1,116 +1,32 @@
-name: Publish Cage after an explicit release request
+name: Recover verified Windows 0.2.3 publication
 on:
   workflow_dispatch:
-    inputs:
-      bump:
-        description: Version increment (prerelease continues the alpha/beta sequence)
-        required: true
-        default: patch
-        type: choice
-        options: [prerelease, patch, minor, major]
-      version:
-        description: Exact requested version (for example 0.1.7-rc.1); overrides bump
-        required: false
-        type: string
-      notes_path:
-        description: Committed Markdown release notes under docs/ (optional)
-        required: false
-        type: string
 permissions:
-  contents: read
+  contents: write
+  actions: read
 concurrency:
   group: cage-explicit-release
   cancel-in-progress: false
 jobs:
-  readiness:
-    if: github.repository == 'aSuZhi/Claude_Cage' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-      - name: Check release configuration before creating a candidate
-        env:
-          CAGE_WINDOWS_SIGNING_PROVIDER: ${{ vars.CAGE_WINDOWS_SIGNING_PROVIDER }}
-          CAGE_ESIGNER_USERNAME: ${{ secrets.CAGE_ESIGNER_USERNAME }}
-          CAGE_ESIGNER_PASSWORD: ${{ secrets.CAGE_ESIGNER_PASSWORD }}
-          CAGE_ESIGNER_CREDENTIAL_ID: ${{ secrets.CAGE_ESIGNER_CREDENTIAL_ID }}
-          CAGE_ESIGNER_CERTIFICATE_SERIAL: ${{ vars.CAGE_ESIGNER_CERTIFICATE_SERIAL }}
-          CAGE_ESIGNER_TOTP_SECRET: ${{ secrets.CAGE_ESIGNER_TOTP_SECRET }}
-          CAGE_WINDOWS_PFX_BASE64: ${{ secrets.CAGE_WINDOWS_PFX_BASE64 }}
-          CAGE_WINDOWS_PFX_PASSWORD: ${{ secrets.CAGE_WINDOWS_PFX_PASSWORD }}
-        run: node scripts/check-release-readiness.mjs
-      - name: Validate versions and release behavior
-        run: |
-          node scripts/check-version.mjs
-          node --test scripts/release-version.test.mjs scripts/release-control.test.mjs scripts/prepare-release-assets.test.mjs scripts/esigner.test.mjs
-  prepare:
-    needs: readiness
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    outputs:
-      version: ${{ steps.candidate.outputs.version }}
-      commit_sha: ${{ steps.candidate.outputs.commit_sha }}
-      source_sha: ${{ steps.candidate.outputs.source_sha }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - name: Prepare or reuse this run's version-only candidate
-        id: candidate
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: node scripts/release-control.mjs prepare
-  windows:
-    needs: prepare
-    uses: ./.github/workflows/windows-build.yml
-    secrets: inherit
-    with:
-      ref: ${{ needs.prepare.outputs.commit_sha }}
-      release: true
-      artifact_name: release-windows
   publish:
-    needs: [prepare, windows]
+    if: github.repository == 'aSuZhi/Claude_Cage' && github.ref == 'refs/heads/codex/recover-release-46879986296'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    permissions:
-      contents: write
-    outputs:
-      tag: ${{ steps.release.outputs.tag }}
-      url: ${{ steps.release.outputs.url }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.commit_sha }}
+          path: publisher
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: bbaa8e5bbcaa5c67818d54de0ba36b2662c8bfc8
+          path: candidate
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - uses: actions/download-artifact@v4
-        with:
-          name: release-windows
-          path: _output/release-artifacts/windows
-      - name: Verify Windows assets, promote atomically, then publish the complete release
-        id: release
+      - name: Verify original Windows run and recover its exact release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
-          RELEASE_COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
-          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-        run: node scripts/release-control.mjs publish
+        run: node publisher/scripts/recover-release-46879986296.mjs
