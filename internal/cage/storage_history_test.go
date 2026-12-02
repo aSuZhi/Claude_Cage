@@ -12,7 +12,78 @@ import (
 
 	"github.com/Lee-xeo/Claude-Cage/internal/durable"
 	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/testutil"
 )
+
+func TestStorageRecoveryArchivePinsIdentityAndName(t *testing.T) {
+	for _, mutation := range []string{"none", "directory", "link"} {
+		t.Run(mutation, func(t *testing.T) {
+			profile, _ := newStorageFixture(t)
+			const name = "storage-recovery-archive-original"
+			writeStorageFixture(t, filepath.Join(profile, name, "payload"), []byte("original"))
+			writeStorageFixture(t, filepath.Join(profile, "replacement", "payload"), []byte("replacement"))
+			root, err := os.OpenRoot(profile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			read := false
+			err = readStorageRecoveryArchive(root, name, func(archive *os.Root, archiveName string) error {
+				read = true
+				if archiveName != name {
+					t.Fatal("archive name changed", archiveName)
+				}
+				if mutation != "none" {
+					if err := root.Rename(name, "original-moved"); err != nil {
+						t.Fatal(err)
+					}
+					if mutation == "directory" {
+						if err := root.Rename("replacement", name); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						testutil.LinkDirectory(t, filepath.Join(profile, "original-moved"), filepath.Join(profile, name))
+					}
+				}
+				contents, err := archive.ReadFile("payload")
+				if err != nil || string(contents) != "original" {
+					t.Fatalf("read escaped the pinned directory: %q %v", contents, err)
+				}
+				return nil
+			})
+			if !read {
+				t.Fatal("stable archive was not opened")
+			}
+			if mutation == "none" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "存储恢复归档目录已变化") {
+				t.Fatalf("archive name replacement was accepted: %v", err)
+			}
+		})
+	}
+}
+
+func TestStorageRecoveryArchiveRejectsLinkedDirectory(t *testing.T) {
+	profile, _ := newStorageFixture(t)
+	const name = "storage-recovery-archive-link"
+	writeStorageFixture(t, filepath.Join(profile, "target", "payload"), []byte("retain"))
+	testutil.LinkDirectory(t, filepath.Join(profile, "target"), filepath.Join(profile, name))
+	root, err := os.OpenRoot(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	err = readStorageRecoveryArchive(root, name, func(*os.Root, string) error {
+		t.Fatal("followed a linked archive")
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "存储恢复归档目录身份无效") {
+		t.Fatalf("linked archive was not rejected: %v", err)
+	}
+	assertStorageFile(t, filepath.Join(profile, "target", "payload"), []byte("retain"))
+}
 
 func TestStorageHistoryIncludesPendingAndDetachedOfflineCopies(t *testing.T) {
 	profile, dir := newStorageFixture(t)

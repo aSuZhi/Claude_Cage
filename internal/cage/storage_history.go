@@ -530,23 +530,42 @@ func storageHistoryLocked(profile string) ([]StorageBackup, *storageSettlements,
 		if entry.Type() != os.ModeDir {
 			return nil, nil, errors.New("存储恢复归档目录身份无效")
 		}
-		archive, err := root.OpenRoot(entry.Name())
-		if err != nil {
-			return nil, nil, err
-		}
-		info, statErr := entry.Info()
-		pinned, pinErr := archive.Stat(".")
-		if statErr != nil || pinErr != nil || !os.SameFile(info, pinned) {
-			archive.Close()
-			return nil, nil, errors.New("存储恢复归档目录已变化")
-		}
-		err = read(archive, entry.Name())
-		archive.Close()
-		if err != nil {
+		if err := readStorageRecoveryArchive(root, entry.Name(), read); err != nil {
 			return nil, nil, err
 		}
 	}
 	return copies, settled, nil
+}
+
+func readStorageRecoveryArchive(root *os.Root, name string, read func(*os.Root, string) error) error {
+	// Directory enumeration on Windows may omit the volume/file ID. Obtain
+	// a fresh no-follow identity through the pinned parent before opening it.
+	info, err := root.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if info.Mode().Type() != os.ModeDir {
+		return errors.New("存储恢复归档目录身份无效")
+	}
+	archive, err := root.OpenRoot(name)
+	if err != nil {
+		return err
+	}
+	defer archive.Close()
+	pinned, err := archive.Stat(".")
+	if err != nil || !os.SameFile(info, pinned) {
+		return errors.New("存储恢复归档目录已变化")
+	}
+	if err = read(archive, name); err != nil {
+		return err
+	}
+	// The opened root keeps reads pinned; also reject a changed name binding
+	// before returning records whose ledger keys include this archive name.
+	current, err := root.Lstat(name)
+	if err != nil || current.Mode().Type() != os.ModeDir || !os.SameFile(current, pinned) {
+		return errors.New("存储恢复归档目录已变化")
+	}
+	return nil
 }
 
 func WithStorageHistory(profile string, inspect func([]StorageBackup) error) error {
