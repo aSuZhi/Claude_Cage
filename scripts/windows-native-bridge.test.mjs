@@ -31,7 +31,7 @@ function bridge() {
 }
 
 test('native file replies remain pending beyond four minutes and through the backend deadline', async () => {
-  for (const action of ['uploadHostFiles', 'chooseUploadFiles', 'clipboardSyncRead', 'clipboardSyncWrite',
+  for (const action of ['uploadHostFiles', 'chooseUploadFiles', 'clipboardCopyContent',
     'saveBrowserDownload', 'browserDownloadAction', 'desktopFileAction', 'exportDiagnostics', 'importTheme', 'exportTheme', 'saveRecoveryKey',
     'shareLocalProject', 'chooseFolder', 'chooseGuestMedia']) {
     const fixture = bridge();
@@ -49,36 +49,53 @@ test('file failure reaches the caller and the following request can succeed', as
   const first = fixture.call({ action: 'saveBrowserDownload' });
   fixture.reply({ error: '磁盘空间不足' });
   await assert.rejects(first, /磁盘空间不足/);
-  const second = fixture.call({ action: 'clipboardSyncRead' });
+  const second = fixture.call({ action: 'clipboardReadContent' });
   fixture.reply({ result: { text: 'next copy' } });
   assert.equal((await second).text, 'next copy');
   assert.equal(fixture.timers.size, 0);
 });
 
-test('deferred file reads preserve the request flag and pending reply', async () => {
+test('manual file selection and explicit upload preserve the opaque selection and connection', async () => {
   const fixture = bridge();
-  const pending = fixture.call({ action: 'clipboardSyncRead', connection_id: 'local', defer_files: true });
-  assert.equal(fixture.sent.request.defer_files, true);
+  const selected = fixture.call({ action: 'clipboardReadContent', connection_id: 'local' });
   assert.equal(fixture.sent.request.connection_id, 'local');
-  fixture.reply({ result: { revision: 42, files_pending: true, count: 2 } });
-  const result = await pending;
-  assert.equal(result.revision, 42);
-  assert.equal(result.files_pending, true);
+  const selection = randomUUID();
+  fixture.reply({ result: { fileSelection: selection, count: 2 } });
+  const result = await selected;
+  assert.equal(result.fileSelection, selection);
   assert.equal(result.count, 2);
   assert.equal('files' in result, false);
+  const upload = fixture.call({ action: 'uploadHostFiles', connection_id: 'local', selection: result.fileSelection,
+    target: 'terminal', id: '0123456789abcdef' });
+  assert.equal(fixture.sent.request.selection, selection);
+  assert.equal(fixture.sent.request.connection_id, 'local');
+  assert.equal(fixture.sent.request.target, 'terminal');
+  fixture.reply({ result: { uploaded: 2 } });
+  assert.equal((await upload).uploaded, 2);
   assert.equal(fixture.timers.size, 0);
 });
 
-test('cancel and an interrupted file read settle independently', async () => {
+test('concurrent file and ordinary requests settle independently by reply ID', async () => {
   const fixture = bridge();
-  const read = fixture.call({ action: 'clipboardSyncRead' });
+  const upload = fixture.call({ action: 'uploadHostFiles' });
   const id = fixture.sent.id;
-  const cancel = fixture.call({ action: 'clipboardSyncCancel' });
+  const account = fixture.call({ action: 'accountDevice' });
   fixture.reply({ result: true });
-  assert.equal(await cancel, true);
-  fixture.reply({ id, error: '剪贴板文件传递已取消' });
-  await assert.rejects(read, /剪贴板文件传递已取消/);
+  assert.equal(await account, true);
+  fixture.reply({ id, error: '文件上传已取消' });
+  await assert.rejects(upload, /文件上传已取消/);
   assert.equal(fixture.timers.size, 0);
+});
+
+test('disabled clipboard synchronization retains a bounded timeout and surfaces native rejection', async () => {
+  for (const action of ['clipboardSyncRead', 'clipboardSyncWrite']) {
+    const fixture = bridge();
+    const pending = fixture.call({ action });
+    assert.equal([...fixture.timers.values()][0].delay, 240_000, action);
+    fixture.reply({ error: '剪贴板仅支持手动复制或粘贴' });
+    await assert.rejects(pending, /剪贴板仅支持手动复制或粘贴/);
+    assert.equal(fixture.timers.size, 0);
+  }
 });
 
 test('ordinary native commands retain their bounded timeout', async () => {
