@@ -44,15 +44,21 @@ var patterns = []struct {
 const bareHost = `(?i:(?:[a-z0-9_][a-z0-9_-]*\.)+(?:xn--[a-z0-9-]+|[a-z]{2,}(?:-[a-z0-9-]+)?)\b\.?(?::[0-9]+)?)`
 const operationLead = `(?:call |then |recovery=)`
 const localeLead = `(?:Locale=|LANG=|LC_ALL=|locale \()`
+const diagnosticLocale = `(?:(?:C|[a-zA-Z]{2,3}_[a-zA-Z]{2,3})\.UTF-8|C|POSIX)?`
+
+// Keep the complete settings mismatch only when both quoted values are locales
+// or empty. A hostname, appended domain label or port still takes the host path.
+const localeMismatch = `(?:LANG|LC_ALL) 不一致（期望 "` + diagnosticLocale + `"，实际 "` + diagnosticLocale + `"）`
 const cageFile = `(?:lima\.yaml|setup\.sh|main\.go)`
 const fileLead = `(?:writing|reading|opening) (?:` + cageFile + ` and )*`
 const sourceLead = `panic at `
 
-var hostInMessage = regexp.MustCompile(`\b((?:` + operationLead + `|` + localeLead + `|` + fileLead + `|` + sourceLead + `)?)(` + bareHost + `)`)
+var hostInMessage = regexp.MustCompile(localeMismatch + `|\b((?:` + operationLead + `|` + localeLead + `|` + fileLead + `|` + sourceLead + `)?)(` + bareHost + `)`)
 
 // A filename such as setup.sh can also be an endpoint. Preserve only complete,
 // known diagnostic forms. A port or a further domain label still masks the host.
 var publicDiagnostic = regexp.MustCompile(`^(?:` +
+	localeMismatch + `|` +
 	operationLead + `(?:network\.check|settings\.probe|proxy\.(?:route|select))|` +
 	localeLead + `(?:C|[a-zA-Z]{2,3}_[a-zA-Z]{2,3})\.UTF-8|` +
 	fileLead + cageFile + `|` + sourceLead + `main\.go:[0-9]+)$`)

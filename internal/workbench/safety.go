@@ -300,19 +300,35 @@ func filesystemBoundaryVerified(layout bool, boundary guestObservation, data, ch
 	return layout && boundary.PrivateFile == "unreachable" && boundary.SharedFile && data == challenge+":guest"
 }
 
+// Control SSH deliberately discards the work user's environment and startup
+// files. Load only the settings exported by Cage's guest shell profile, from
+// the applied guest file rather than the host's expected configuration. Read
+// values as data: sourcing this file would allow shell code and loader hooks.
+const guestSafetyEnvironment = `unset TZ LANG LC_ALL
+while IFS='=' read -r env_key env_value || [ -n "$env_key" ]; do
+  case $env_key in
+    TZ|LANG|LC_ALL) export "$env_key=$env_value" ;;
+  esac
+done < /etc/claude-cage/environment || exit 1
+unset env_key env_value
+`
+
 func (s *Server) guestObservation(ctx context.Context, input map[string]any) (guestObservation, error) {
 	var observation guestObservation
 	data, err := json.Marshal(input)
 	if err != nil {
 		return observation, err
 	}
-	command := "/usr/bin/python3 -I -c " + shellescape.Quote(guestSafetyProbe) + " " + shellescape.Quote(base64.StdEncoding.EncodeToString(data))
+	command := "exec /usr/bin/python3 -I -c " + shellescape.Quote(guestSafetyProbe) + " " + shellescape.Quote(base64.StdEncoding.EncodeToString(data))
+	if input["stage"] == "boundary" || input["stage"] == "environment" {
+		command = guestSafetyEnvironment + command
+	}
 	started := time.Now()
 	var output []byte
 	if s.safetyProbeControl != nil {
 		output, err = s.safetyProbeControl(ctx, command)
 	} else {
-		output, err = s.guestControl(ctx, "exec "+command, "safety-probe")
+		output, err = s.guestControl(ctx, command, "safety-probe")
 	}
 	if err != nil {
 		probe := classifyGuestProbeError(ctx, err)

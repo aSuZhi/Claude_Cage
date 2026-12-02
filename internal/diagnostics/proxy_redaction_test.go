@@ -35,10 +35,17 @@ func TestRedactBacktickQuotedLimaSocketPaths(t *testing.T) {
 }
 
 const setupHint = "run 'cage agent call network.check --wait 5m' Locale=en_US.UTF-8"
+const localeMismatchEvidence = `系统读回结果与已应用配置不一致：TZ 变量不一致（期望 "Asia/Tokyo"，实际 ""）；LANG 不一致（期望 "ja_JP.UTF-8"，实际 ""）；LC_ALL 不一致（期望 "ja_JP.UTF-8"，实际 "en_US.UTF-8"）`
 
 func TestRedactProxyAddresses(t *testing.T) {
 	for _, tc := range []struct{ input, want string }{
 		{setupHint, setupHint},
+		{localeMismatchEvidence, localeMismatchEvidence},
+		{`LANG 不一致（期望 "C.UTF-8"，实际 "C"）；LC_ALL 不一致（期望 "en_US.UTF-8"，实际 "POSIX"）`, `LANG 不一致（期望 "C.UTF-8"，实际 "C"）；LC_ALL 不一致（期望 "en_US.UTF-8"，实际 "POSIX"）`},
+		{`LANG 不一致（期望 "ja_JP.UTF-8:443"，实际 ""）`, `LANG 不一致（期望 "[host]"，实际 ""）`},
+		{`LC_ALL 不一致（期望 "ja_JP.UTF-8.example"，实际 ""）`, `LC_ALL 不一致（期望 "[host]"，实际 ""）`},
+		{`LANG 不一致（期望 ""，实际 "api.example.com"）`, `LANG 不一致（期望 ""，实际 "[host]"）`},
+		{localeMismatchEvidence + ` dial ja_JP.UTF-8:443 en_US.UTF-8.example`, localeMismatchEvidence + ` dial [host] [host]`},
 		{"cannot change locale (zh_CN.UTF-8)", "cannot change locale (zh_CN.UTF-8)"},
 		{"LANG=C.UTF-8 LC_ALL=C.UTF-8", "LANG=C.UTF-8 LC_ALL=C.UTF-8"},
 		{"LANG=C.UTF-8:443 LC_ALL=C.UTF-8.example dial C.UTF-8", "LANG=[host] LC_ALL=[host] dial [host]"},
@@ -207,7 +214,7 @@ func TestGuestRunnerRedactsProxyAddresses(t *testing.T) {
 	if err := os.WriteFile(script, []byte(GuestRunner()), 0600); err != nil {
 		t.Fatal(err)
 	}
-	input := setupHint + "\nLANG=C.UTF-8 LC_ALL=C.UTF-8.example\n" + proxyFailure + "\n[::ffff:192.0.2.8]:443 fe80::1%en0 0123456789abcdef01234567 token=private-token" +
+	input := setupHint + "\n" + localeMismatchEvidence + "\nLANG=C.UTF-8 LC_ALL=C.UTF-8.example\n" + proxyFailure + "\n[::ffff:192.0.2.8]:443 fe80::1%en0 0123456789abcdef01234567 token=private-token" +
 		"\nError: socket path `/Users/alice/deep folder/state/ssh.sock.1234` is too long: >= UNIX_PATH_MAX=104"
 	cmd := exec.Command("uv", "run", "--no-project", "python", script, "/bin/sh", "-c", `printf '%s\n' "$1"`, "sh", input)
 	var stderr bytes.Buffer
