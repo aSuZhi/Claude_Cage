@@ -1,12 +1,19 @@
 """Exercise the Linux reset protocol on Windows with local temporary files.
 
-Only missing POSIX fd syscalls, uid/mode metadata and directory fsync are
-adapted. Linux uses the kernel implementations, including renameat2.
+Only missing POSIX fd syscalls, uid/mode and change-time metadata, and directory
+fsync are adapted. Linux uses the kernel implementations, including renameat2.
 """
+import ctypes
 import os
 import stat
 from pathlib import Path
 from types import SimpleNamespace
+
+
+class FileBasicInfo(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_int64) for name in
+                ("CreationTime", "LastAccessTime", "LastWriteTime", "ChangeTime")] + [
+                    ("FileAttributes", ctypes.c_uint32)]
 
 
 class WindowsFDs:
@@ -14,6 +21,19 @@ class WindowsFDs:
     getuid = geteuid = getgid = staticmethod(lambda: 0)
 
     def __init__(self):
+        import msvcrt
+        self.get_osfhandle = msvcrt.get_osfhandle
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.file_info = kernel.GetFileInformationByHandleEx
+        self.file_info.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        self.file_info.restype = ctypes.c_int
+        self.open_info = kernel.CreateFileW
+        self.open_info.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+                                   ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+        self.open_info.restype = ctypes.c_void_p
+        self.close_info = kernel.CloseHandle
+        self.close_info.argtypes = [ctypes.c_void_p]
+        self.close_info.restype = ctypes.c_int
         self.handles, self.modes, self.owners = {}, {}, {}
         self.next_fd = 100000
         self.fsuid = 0
@@ -32,13 +52,29 @@ class WindowsFDs:
     def stat(self, name, *, dir_fd=None, follow_symlinks=True):
         p = self.lookup(name, dir_fd)
         st = os.stat(p, follow_symlinks=follow_symlinks)
-        result = self.info(st)
+        # Query metadata only; OPEN_REPARSE_POINT preserves lstat semantics.
+        flags = 0x02000000 | (0 if follow_symlinks else 0x00200000)
+        handle = self.open_info(str(p), 0x80, 7, None, 3, flags, None)
+        if handle == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            result = self.info(st, handle)
+        finally:
+            self.close_info(handle)
         if not follow_symlinks and st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             result.st_mode = stat.S_IFLNK | 0o777
         return result
 
-    def info(self, st):
+    def info(self, st, handle):
         fields = {k: getattr(st, k) for k in dir(st) if k.startswith("st_")}
+        # CPython Windows stat/fstat can disagree between CreationTime and
+        # ChangeTime (python/cpython#157671). Linux ctime means metadata change,
+        # so use real NTFS ChangeTime for both paths, never a cached/birth time.
+        basic = FileBasicInfo()
+        if not self.file_info(handle, 0, ctypes.byref(basic), ctypes.sizeof(basic)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        fields["st_ctime_ns"] = (basic.ChangeTime - 116444736000000000) * 100
+        fields["st_ctime"] = fields["st_ctime_ns"] / 1_000_000_000
         fields["st_mode"] = stat.S_IFMT(st.st_mode) | self.modes.get(st.st_ino, 0o700 if stat.S_ISDIR(st.st_mode) else 0o600)
         fields["st_uid"] = self.owners.get(st.st_ino, 0)
         return SimpleNamespace(**fields)
@@ -63,7 +99,7 @@ class WindowsFDs:
         return fd
 
     def fstat(self, fd):
-        return self.stat(self.handles[fd]) if fd in self.handles else self.info(os.fstat(fd))
+        return self.stat(self.handles[fd]) if fd in self.handles else self.info(os.fstat(fd), self.get_osfhandle(fd))
 
     def fchmod(self, fd, mode):
         self.modes[self.fstat(fd).st_ino] = mode

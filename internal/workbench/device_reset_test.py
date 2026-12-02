@@ -715,5 +715,68 @@ r.reset({'items':['claude_code']})"""
                 self.assertEqual(len(self.resetter.list_batches()),1)
 
 
+@unittest.skipUnless(os.name == "nt", "Windows metadata adaptation")
+class WindowsManifestMetadataTest(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.path = Path(self.temporary.name)
+        self.fs = WindowsFDs()
+        self.enterContext(mock.patch.object(MOD, "os", self.fs))
+        fd = self.fs.open(self.path, self.fs.O_RDONLY | self.fs.O_DIRECTORY)
+        self.addCleanup(self.fs.close, fd)
+        self.directory = MOD.Directory(fd)
+
+    def test_published_manifest_has_matching_named_and_pinned_change_time(self):
+        # write_manifest renames its staged file; NTFS ChangeTime can then
+        # differ from CreationTime, exposing inconsistent Python stat APIs.
+        self.directory.write_manifest({"label": "old"}, 0)
+        data, pinned = self.directory.read_manifest(0)
+        named = self.directory.stat("manifest.json")
+        self.assertEqual(data, {"label": "old"})
+        self.assertTrue(os.path.samestat(pinned, named))
+        self.assertEqual(pinned.st_size, named.st_size)
+        self.assertEqual(pinned.st_mtime_ns, named.st_mtime_ns)
+        self.assertEqual(pinned.st_ctime_ns, named.st_ctime_ns)
+
+    def test_manifest_read_rejects_same_size_write_and_metadata_change(self):
+        import time
+        for mutation in ("same-size-write", "attributes"):
+            with self.subTest(mutation=mutation):
+                self.directory.write_manifest({"label": "old"}, 0)
+                path = self.path / "manifest.json"
+                before = self.directory.stat("manifest.json")
+                original_stat = self.fs.stat
+
+                def changed(name, **kwargs):
+                    # Ensure the mutation is later even on coarse Windows clocks.
+                    time.sleep(0.02)
+                    if mutation == "same-size-write":
+                        path.write_bytes(b'{"label":"new"}')
+                    else:
+                        os.chmod(path, 0o400)
+                    current = original_stat(name, **kwargs)
+                    self.assertTrue(os.path.samestat(before, current))
+                    self.assertEqual(before.st_size, current.st_size)
+                    self.assertNotEqual(before.st_ctime_ns, current.st_ctime_ns)
+                    return current
+
+                with mock.patch.object(self.fs, "stat", side_effect=changed):
+                    with self.assertRaisesRegex(MOD.Refused, "^manifest_changed$"):
+                        self.directory.read_manifest(0)
+
+    def test_manifest_name_replacement_keeps_the_identity_check(self):
+        self.directory.write_manifest({"label": "old"}, 0)
+        before = self.directory.stat("manifest.json")
+        replacement = self.path / "replacement"
+        replacement.write_bytes(b'{"label":"old"}')
+        os.replace(replacement, self.path / "manifest.json")
+        after = self.directory.stat("manifest.json")
+        self.assertEqual(before.st_size, after.st_size)
+        self.assertFalse(os.path.samestat(before, after))
+        with self.assertRaisesRegex(MOD.Refused, "^manifest_stage_changed$"):
+            self.directory.check_journal_name("manifest.json", before)
+
+
 if __name__ == "__main__":
     unittest.main()
