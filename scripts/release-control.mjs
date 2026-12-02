@@ -148,13 +148,15 @@ export async function prepareRelease({ api, root, ...context }) {
 export async function assembleRelease({ directory, output, version, commitSha, assemble = prepareReleaseAssets }) {
   parseVersion(version);
   if (!shaPattern.test(commitSha)) throw new Error('Invalid artifact commit.');
+  // upload-artifact preserves <version>/<platform> after the releases/* wildcard.
+  const artifactDirectory = join(directory, version);
   for (const platform of platforms) {
-    const metadata = JSON.parse(await readFile(join(directory, platform, 'build-metadata.json'), 'utf8'));
+    const metadata = JSON.parse(await readFile(join(artifactDirectory, platform, 'build-metadata.json'), 'utf8'));
     if (metadata.schema !== 1 || metadata.platform !== platform || metadata.version !== version || metadata.commitSha !== commitSha) {
       throw new Error(`${platform} artifact was not built from the selected version and commit.`);
     }
   }
-  const result = await assemble({ inputs: platforms.map(platform => join(directory, platform)), output });
+  const result = await assemble({ inputs: platforms.map(platform => join(artifactDirectory, platform)), output });
   const required = [`Cage-${version}-windows-amd64-setup.exe`];
   if (result.version !== version || required.some(name => !result.assets.includes(name))) throw new Error('The verified Windows installer is required.');
   return result;

@@ -105,7 +105,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: release-windows
-          path: _output/release-artifacts/windows
+          path: _output/release-artifacts
       - name: Verify Windows assets, promote atomically, then publish the complete release
         id: release
         env:

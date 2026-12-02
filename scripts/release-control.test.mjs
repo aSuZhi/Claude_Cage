@@ -266,8 +266,8 @@ async function artifactFixture(t) {
     windows: { [`Cage-${currentVersion}-windows-amd64-setup.exe`]: 'windows installer', [`mihomo-${windowsDependencies.mihomo.version}-source.tar.gz`]: 'same core source', [`qemu-${windowsDependencies.qemu.version}-windows-full-source.zip`]: 'complete qemu source' },
   };
   for (const [platform, entries] of Object.entries(packages)) {
-    const directory = join(root, platform);
-    await mkdir(directory);
+    const directory = join(root, currentVersion, platform);
+    await mkdir(directory, { recursive: true });
     for (const [name, content] of Object.entries(entries)) await writeFile(join(directory, name), content);
     await writeFile(join(directory, 'SHA256SUMS'), Object.entries(entries).map(([name, content]) => `${digest(content)}  ${name}\n`).join(''));
     await writeFile(join(directory, 'build-metadata.json'), JSON.stringify({ schema: 1, platform, version: currentVersion, commitSha }));
@@ -278,7 +278,7 @@ async function artifactFixture(t) {
 test('the Windows artifact identity is required before any assets are assembled', async t => {
   for (const kind of ['missing metadata', 'different commit', 'different version']) await t.test(kind, async t => {
     const f = await artifactFixture(t);
-    const path = join(f.directory, 'windows', 'build-metadata.json');
+    const path = join(f.directory, f.version, 'windows', 'build-metadata.json');
     if (kind === 'missing metadata') await rm(path);
     else {
       const metadata = JSON.parse(await readFile(path, 'utf8'));
@@ -292,7 +292,7 @@ test('the Windows artifact identity is required before any assets are assembled'
   });
 });
 
-test('assembly accepts Windows alone and excludes metadata from public assets', async t => {
+test('assembly accepts the versioned Windows artifact layout and excludes metadata from public assets', async t => {
   const f = await artifactFixture(t);
   const result = await assembleRelease(f);
   assert.ok(result.assets.includes(`Cage-${currentVersion}-windows-amd64-setup.exe`));
@@ -305,14 +305,14 @@ test('assembly accepts Windows alone and excludes metadata from public assets', 
 
 test('a release without the Windows artifact is not assembled', async t => {
   const f = await artifactFixture(t);
-  await rm(join(f.directory, 'windows'), { recursive: true });
+  await rm(join(f.directory, f.version, 'windows'), { recursive: true });
   await assert.rejects(assembleRelease(f));
 });
 
 test('an installer for an unsupported version cannot enter the public release', async t => {
   const f = await artifactFixture(t);
   const wrong = 'Cage-99999.0.0-windows-amd64-setup.exe';
-  const path = join(f.directory, 'windows');
+  const path = join(f.directory, f.version, 'windows');
   await writeFile(join(path, wrong), 'wrong version');
   const manifest = await readFile(join(path, 'SHA256SUMS'), 'utf8');
   await writeFile(join(path, 'SHA256SUMS'), manifest + `${digest('wrong version')}  ${wrong}\n`);
