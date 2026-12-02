@@ -37,7 +37,7 @@ test("dnsHostSummary returns only host without URL path or query parameters", ()
   assert.equal(dnsHostSummary(""), "");
 });
 
-test("dnsDraftEqual and buildSettingsPayload preserve non-DNS settings and normalize DNS fields", () => {
+test("DNS payload only sends DNS fields so unrelated preferences cannot be overwritten", () => {
   const saved = {
     dns_url: "https://1.1.1.1/dns-query",
     dns_fallback_urls: ["https://dns.quad9.net/dns-query"],
@@ -56,7 +56,9 @@ test("dnsDraftEqual and buildSettingsPayload preserve non-DNS settings and norma
     dns_public_fallback: false,
   }), false);
 
-  const payload = buildSettingsPayload(saved, {
+  const payload = buildSettingsPayload({
+    ...saved,
+    location_ipinfo_fallback: false,
     dns_url: " https://dns.quad9.net/dns-query ",
     dns_fallback_urls: [" https://dns.adguard-dns.com/dns-query ", "", "https://dns.adguard-dns.com/dns-query"],
     dns_public_fallback: true,
@@ -65,8 +67,6 @@ test("dnsDraftEqual and buildSettingsPayload preserve non-DNS settings and norma
     dns_url: "https://dns.quad9.net/dns-query",
     dns_fallback_urls: ["https://dns.adguard-dns.com/dns-query"],
     dns_public_fallback: true,
-    keyboard: "mac",
-    timezone: "UTC",
   });
 });
 

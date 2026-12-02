@@ -62,9 +62,8 @@ export function dnsDraftEqual(a, b) {
   return fa.length === fb.length && fa.every((value, i) => value === fb[i]);
 }
 
-export function buildSettingsPayload(saved, draft) {
+export function buildSettingsPayload(draft) {
   return {
-    ...saved,
     dns_url: (draft.dns_url || "").trim(),
     dns_fallback_urls: cleanFallbackLines(draft.dns_fallback_urls),
     dns_public_fallback: Boolean(draft.dns_public_fallback),

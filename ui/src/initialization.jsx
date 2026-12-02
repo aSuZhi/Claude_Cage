@@ -8,6 +8,8 @@ import { InitializationStorage } from "./initialization-storage";
 import { GuestProfileOptions, guestOptionsForSystem } from "./guest-profile";
 import { ProxySettings } from "./proxy-settings";
 import { InitializationDNS } from "./initialization-dns";
+import { InitializationLocation } from "./initialization-location";
+import { AppUpdateButton, AppUpdateDialog, useAppUpdates } from "./app-updates";
 import { isInstallDNSFailure } from "./initialization-dns-state.mjs";
 import { SetupProgress } from "./setup-progress";
 import { DiagnosticSettings } from "./diagnostics.jsx";
@@ -25,12 +27,13 @@ import { LanguageSettings } from "./language-settings";
 
 const steps = [["system", "系统与存储"], ["proxy", "网络代理"], ["install", "安装与检查"]];
 
-function InitializationFrame({ children }) {
+function InitializationFrame({ children, updateAction }) {
   const tr = useTranslation();
   return <main className="initialization">
     <header className="initialization-brand">
       <img src={logo} alt="" /><strong>Cage</strong><span>{tr("首次设置")}</span>
       <div className="startup-language-slot"><LanguageSettings compact /></div>
+      {updateAction}
     </header>
     {children}
   </main>;
@@ -64,6 +67,7 @@ export function InitializationGate({ children }) {
 
 function Initialization({ initial, onComplete }) {
   const tr = useTranslation();
+  const appUpdates = useAppUpdates();
   const { account, refresh } = useAccount();
   const navigation = useSSHNavigation();
   const [step, setStep] = useState(initial.started || account?.guest_system ? "install" : "system");
@@ -87,6 +91,9 @@ function Initialization({ initial, onComplete }) {
   const [proxyDirty, setProxyDirty] = useState(false);
   const [proxySetupState, setProxySetupState] = useState(null);
   const [dnsDirty, setDnsDirty] = useState(false);
+  const [locationDirty, setLocationDirty] = useState(false);
+  const [locationBusy, setLocationBusy] = useState(false);
+  const [locationFocusNonce, setLocationFocusNonce] = useState(0);
   const [dnsOpen, setDnsOpen] = useState(false);
   const [dnsFocusNonce, setDnsFocusNonce] = useState(0);
   const alive = useRef(true);
@@ -162,6 +169,7 @@ function Initialization({ initial, onComplete }) {
     return { guest_system: choice.guest_system, ...preferences };
   }
   async function install(mirrorChoice) {
+    if (locationDirty || locationBusy) { setError("请先保存出口国家查询设置，等待保存完成后继续安装。"); setStep("proxy"); return; }
     if (needsProxySetup(null, status, proxy)) { setError("请先选择并应用代理节点。"); setStep("proxy"); return; }
     // Before the first install, measure the Debian sources through the proxy
     // once; the saved choice is reused by later updates and maintenance.
@@ -246,6 +254,10 @@ function Initialization({ initial, onComplete }) {
     setDnsFocusNonce(value => value + 1);
     setStep("proxy");
   }
+  function openLocationSettings() {
+    setLocationFocusNonce(value => value + 1);
+    setStep("proxy");
+  }
   async function nextFromSystem() {
     await run(async () => {
       const directory = storage.directory.trim();
@@ -270,12 +282,13 @@ function Initialization({ initial, onComplete }) {
 
   const failed = Boolean(job.error || error);
   const dnsFailed = isInstallDNSFailure(job.error || error);
+  const locationFailed = ["缺少获准的出口定位服务", "尚未授权出口国家查询"].some(message => String(job.error || error || "").includes(message));
   const stopped = !busy && !status?.ready && (job.kind === "stop" || job.canceled);
   const networkPending = Boolean(status?.ready && status.vm_running && network.mode !== "open");
   const progress = !status?.ready && job.setup_progress ? { ...job, setup_progress: job.setup_progress } : null;
   const title = step === "system" ? "为 Cage 准备独立环境" : step === "proxy" ? "连接你的网络代理" : showReady ? "Cage 已准备就绪" : !busy && networkPending ? "系统已安装，完成使用检查" : stopped ? "安装已停止，可以继续" : failed ? "继续完成环境安装" : busy ? "正在准备你的环境" : "安装并检查客机环境";
   const index = steps.findIndex(([key]) => key === step);
-  const proxyReadyToInstall = !busy && !proxyDirty && !dnsDirty && !needsProxySetup(null, status, proxy) && !connectionError;
+  const proxyReadyToInstall = !busy && !proxyDirty && !dnsDirty && !locationDirty && !locationBusy && !needsProxySetup(null, status, proxy) && !connectionError;
   const proxyFooterHint = (() => {
     if (proxyReadyToInstall) return { ready: true, text: tr("代理已就绪") };
     if (proxySetupState?.sourceDirty) return { ready: false, text: tr("完成或取消当前来源编辑后即可安装") };
@@ -285,10 +298,11 @@ function Initialization({ initial, onComplete }) {
     if (proxyDirty || proxySetupState?.blockReason === "unapplied") return { ready: false, text: tr("请先点击上方「应用代理」生效") };
     if (proxySetupState?.blockReason === "empty") return { ready: false, text: tr("请先导入节点并应用代理，即可开始安装") };
     if (needsProxySetup(null, status, proxy)) return { ready: false, text: tr("请选择节点并点击「应用代理」，即可开始安装") };
-    if (dnsDirty) return { ready: false, text: tr("有尚未保存的修改") };
+    if (locationBusy) return { ready: false, text: tr("正在读取或保存出口国家查询设置…") };
+    if (dnsDirty || locationDirty) return { ready: false, text: tr("有尚未保存的修改") };
     return null;
   })();
-  return <InitializationFrame>
+  return <InitializationFrame updateAction={<AppUpdateButton updates={appUpdates} />}>
     <section className="initialization-content">
       <ol className="initialization-steps" aria-label={tr("初始化步骤")}>{steps.map(([key, label], position) => <li key={key} aria-current={step === key ? "step" : undefined}><span>{position < index ? <Check size={14} /> : position + 1}</span>{tr(label)}</li>)}</ol>
       <div className="initialization-title"><h1>{tr(title)}</h1><p>{step === "system" ? tr("Cage 会在这台电脑里创建一套独立的 Debian 系统，供终端、浏览器和编辑器使用。不需要更换磁盘时，可以保留默认存储位置。") : step === "proxy" ? tr("Cage 会用内置代理独立接管环境网络，不影响主机其他软件。直接用单个节点，或通过「中转代理 + 出口节点」连接住宅 IP 都可以。") : showReady ? tr("系统、开发组件和网络检查均已完成，可以进入工作台开始使用。") : networkPending ? tr("系统已经装好，无需重新安装。按下方指引完成检查，就能进入工作台。") : tr("Cage 会自动下载系统、安装工具，再引导你完成授权。需要你操作时会显示具体步骤；中断后可以继续原任务。")}</p></div>
@@ -304,6 +318,7 @@ function Initialization({ initial, onComplete }) {
           </>}
           {step === "proxy" && <>
             <ProxySettings initializing status={status} onConfirm={confirm} onDirty={setProxyDirty} onSetupState={setProxySetupState} onApplied={async () => { setProxy(await api("/proxy")); pollNow.current?.(); }} />
+            <InitializationLocation busy={busy} onDirty={setLocationDirty} onBusy={setLocationBusy} focusNonce={locationFocusNonce} onSaved={() => pollNow.current?.()} />
             <InitializationDNS proxy={proxy} busy={busy} defaultOpen={dnsOpen || dnsFailed} focusNonce={dnsFocusNonce} onDirty={setDnsDirty} onSaved={() => pollNow.current?.()} apiClient={setupApi} />
           </>}
           {step === "install" && (showReady ? <div className="initialization-ready"><ShieldCheck size={36} /><h2>{tr(entering ? "正在进入工作台" : "环境已就绪")}</h2><p role={entering ? "status" : undefined}>{tr(entering ? "正在等待后台检查结束并确认环境状态，请稍候…" : "独立系统已安装，工具、文件和登录状态会持续保存。以后打开 Cage 可直接进入工作台。")}</p></div> : <>
@@ -314,7 +329,7 @@ function Initialization({ initial, onComplete }) {
               <div className="initialization-network"><p>{status.safety?.error || job.error || status.network_error || tr("客机已经连接，请完成网络和隔离检查后进入工作台。")}</p><button disabled={Boolean(connectionError)} onClick={checkNetwork}>{tr("运行网络与隔离检查")}</button></div>
             </>}
             {progress?.setup_progress.phase === "image" && <p>{tr("系统镜像遵循主机代理设置。下载失败时，可在操作详情中查看当前文件和重试记录。客机内的联网请求使用 Cage 代理。")}</p>}
-            <div className="initialization-recovery">{canReselect && <button disabled={busy} onClick={() => setStep("system")}>{tr("查看或撤销原安装选择")}</button>}<button onClick={() => { if (failed) setDnsOpen(true); setStep("proxy"); }} disabled={busy}>{tr("检查 Cage 代理配置")}</button>{!progress && <button onClick={() => setDetails(true)}>{tr("查看操作详情")}</button>}</div>
+            <div className="initialization-recovery">{canReselect && <button disabled={busy} onClick={() => setStep("system")}>{tr("查看或撤销原安装选择")}</button>}{locationFailed && <button onClick={openLocationSettings} disabled={busy}>{tr("设置出口国家查询授权")}</button>}<button onClick={() => { if (failed) setDnsOpen(true); setStep("proxy"); }} disabled={busy}>{tr("检查 Cage 代理配置")}</button>{!progress && <button onClick={() => setDetails(true)}>{tr("查看操作详情")}</button>}</div>
           </>)}
         </div>
         {mirrors && step === "install" && <section className="initialization-notice" aria-label={tr("Debian 软件源")}><h2>{tr("安装前，选择 Debian 软件源")}</h2><p>{tr("已经所选代理依次测量各软件源的下载速度。国内直连时国内镜像通常更快；出口在海外时官方 CDN 更快。")}</p>
@@ -335,7 +350,7 @@ function Initialization({ initial, onComplete }) {
                   {proxyFooterHint.text}
                 </span>
               )}
-              <button className="primary" disabled={busy || proxyDirty || dnsDirty || !account?.guest_system && !pending && !validGuestChoice(choice) || needsProxySetup(null, status, proxy) || Boolean(connectionError)} onClick={install}>{submitting ? <LoaderCircle size={16} className="spin" /> : null}{tr("开始安装")}</button>
+              <button className="primary" disabled={busy || proxyDirty || dnsDirty || locationDirty || locationBusy || !account?.guest_system && !pending && !validGuestChoice(choice) || needsProxySetup(null, status, proxy) || Boolean(connectionError)} onClick={install}>{submitting ? <LoaderCircle size={16} className="spin" /> : null}{tr("开始安装")}</button>
             </div>
           )}
           {step === "install" && showReady && <button className="primary" disabled={busy || Boolean(connectionError)} aria-busy={entering} onClick={enter}>{entering && <LoaderCircle size={16} className="spin" />}{tr(entering ? "正在进入…" : "进入工作台")}</button>}
@@ -345,6 +360,7 @@ function Initialization({ initial, onComplete }) {
       {help && <DiagnosticSettings />}
     </section>
     {details && <Modal title={tr("初始化操作详情")} onClose={() => setDetails(false)}><InitializationDetails status={status} /></Modal>}
+    <AppUpdateDialog updates={appUpdates} onStatus={setStatus} apiClient={setupApi} />
     {dialog && <Modal title={dialog.title} onClose={() => settleDialog(false)} footer={<><button onClick={() => settleDialog(false)}>{tr("取消")}</button><button className="primary" onClick={() => settleDialog(true)}>{tr(dialog.confirm)}</button></>}><div className="modal-body"><p>{tr(dialog.body)}</p></div></Modal>}
   </InitializationFrame>;
 }

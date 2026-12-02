@@ -3549,5 +3549,18 @@
   "调整终端窗格宽度": "Ajustar el ancho de los terminales",
   "调整终端窗格高度": "Ajustar la altura de los terminales",
   "输入原始归档记录中的完整容器 ID": "Introduce el ID completo del contenedor que figura en el registro original del archivo",
-  "核验并绑定": "Verificar y vincular"
+  "核验并绑定": "Verificar y vincular",
+  "设置请求未返回任务编号，请核对状态后重试。": "La solicitud de configuración no devolvió un número de tarea. Compruebe el estado y vuelva a intentarlo.",
+  "设置任务状态已变化，请重新读取设置后重试。": "El estado de la tarea de configuración ha cambiado. Vuelva a cargar la configuración e inténtelo de nuevo.",
+  "出口国家查询设置尚未保存，请重试。": "La configuración de consulta del país de salida aún no se ha guardado. Vuelva a intentarlo.",
+  "出口国家查询": "Consulta del país de salida",
+  "仅发送测得的代理出口 IP，用于核验国家和建议时区。请保存你的选择后继续安装。": "Solo se envía la IP de salida detectada del proxy para verificar el país y sugerir una zona horaria. Guarde su elección antes de continuar con la instalación.",
+  "正在读取设置…": "Cargando la configuración…",
+  "重新读取设置": "Volver a cargar la configuración",
+  "正在读取或保存出口国家查询设置…": "Cargando o guardando la configuración de consulta del país de salida…",
+  "设置出口国家查询授权": "Configurar el permiso para consultar el país de salida",
+  "已保存出口国家查询授权，可以继续安装。": "Se ha guardado el permiso para consultar el país de salida. Puede continuar con la instalación.",
+  "已关闭出口国家查询；缺少国家证据时外网保持关闭。": "La consulta del país de salida está desactivada. El acceso externo permanece bloqueado mientras no se confirme el país.",
+  "正在保存设置…": "Guardando la configuración…",
+  "请先保存出口国家查询设置，等待保存完成后继续安装。": "Primero guarde la configuración de consulta del país de salida y espere a que termine de guardarse antes de continuar con la instalación."
 }

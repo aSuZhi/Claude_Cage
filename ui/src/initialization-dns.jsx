@@ -91,7 +91,7 @@ export function InitializationDNS({
     setError("");
     setNotice("");
     try {
-      const check = await apiClient("/settings/dns-check", buildSettingsPayload(saved, draft));
+      const check = await apiClient("/settings/dns-check", buildSettingsPayload(draft));
       if (alive.current) setResult(check);
     } catch (err) {
       if (alive.current) setError(err.message);
@@ -121,7 +121,7 @@ export function InitializationDNS({
     setError("");
     setNotice("");
     try {
-      const accepted = await apiClient("/settings", buildSettingsPayload(saved, draft));
+      const accepted = await apiClient("/settings", buildSettingsPayload(draft));
       await waitForSettingsJob(accepted);
       if (!alive.current) return;
       const reloaded = await apiClient("/settings");

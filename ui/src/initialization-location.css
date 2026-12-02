@@ -1,0 +1,7 @@
+.initialization-location { margin-top: 20px; padding: 16px; display: grid; gap: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--paper); }
+.initialization-location h2 { display: flex; align-items: center; gap: 8px; margin: 0; color: var(--strong); font-size: 15px; font-weight: 560; }
+.initialization-location h2 svg { color: var(--muted); flex: none; }
+.initialization-location p { margin: 0; }
+.initialization-location-switch { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 14px; border: 1px solid var(--line-subtle); border-radius: 10px; background: var(--chrome); font-size: 14px; }
+.initialization-location-switch input { flex: none; }
+.initialization-location > button { display: inline-flex; align-items: center; gap: 6px; justify-self: start; }

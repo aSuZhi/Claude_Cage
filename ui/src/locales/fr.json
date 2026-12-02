@@ -3549,5 +3549,18 @@
   "调整终端窗格宽度": "Ajuster la largeur des terminaux",
   "调整终端窗格高度": "Ajuster la hauteur des terminaux",
   "输入原始归档记录中的完整容器 ID": "Saisissez l’identifiant complet du conteneur figurant dans le registre d’archive d’origine",
-  "核验并绑定": "Vérifier et associer"
+  "核验并绑定": "Vérifier et associer",
+  "设置请求未返回任务编号，请核对状态后重试。": "La demande d’enregistrement des paramètres n’a pas renvoyé d’identifiant de tâche. Vérifiez l’état, puis réessayez.",
+  "设置任务状态已变化，请重新读取设置后重试。": "L’état de la tâche de configuration a changé. Rechargez les paramètres, puis réessayez.",
+  "出口国家查询设置尚未保存，请重试。": "Les paramètres de recherche du pays de sortie n’ont pas encore été enregistrés. Réessayez.",
+  "出口国家查询": "Recherche du pays de sortie",
+  "仅发送测得的代理出口 IP，用于核验国家和建议时区。请保存你的选择后继续安装。": "Seule l’adresse IP de sortie observée du proxy est envoyée pour vérifier le pays et proposer un fuseau horaire. Enregistrez votre choix avant de poursuivre l’installation.",
+  "正在读取设置…": "Chargement des paramètres…",
+  "重新读取设置": "Recharger les paramètres",
+  "正在读取或保存出口国家查询设置…": "Chargement ou enregistrement des paramètres de recherche du pays de sortie…",
+  "设置出口国家查询授权": "Configurer l’autorisation de recherche du pays de sortie",
+  "已保存出口国家查询授权，可以继续安装。": "L’autorisation de recherche du pays de sortie a été enregistrée. Vous pouvez poursuivre l’installation.",
+  "已关闭出口国家查询；缺少国家证据时外网保持关闭。": "La recherche du pays de sortie est désactivée. L’accès externe reste bloqué tant que le pays n’est pas confirmé.",
+  "正在保存设置…": "Enregistrement des paramètres…",
+  "请先保存出口国家查询设置，等待保存完成后继续安装。": "Enregistrez d’abord les paramètres de recherche du pays de sortie et attendez la fin de l’enregistrement avant de poursuivre l’installation."
 }

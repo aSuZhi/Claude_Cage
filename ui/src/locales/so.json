@@ -3549,5 +3549,18 @@
   "调整终端窗格宽度": "Beddel ballaca qaybaha terminalka",
   "调整终端窗格高度": "Beddel dhererka qaybaha terminalka",
   "输入原始归档记录中的完整容器 ID": "Geli aqoonsiga konteenarka oo buuxa ee ku qoran diiwaanka kaydka asalka ah",
-  "核验并绑定": "Xaqiiji oo xiriiri"
+  "核验并绑定": "Xaqiiji oo xiriiri",
+  "设置请求未返回任务编号，请核对状态后重试。": "Codsiga dejintu ma soo celin aqoonsiga hawsha. Hubi xaaladda, dabadeed isku day mar kale.",
+  "设置任务状态已变化，请重新读取设置后重试。": "Xaaladda hawsha dejinta ayaa is beddeshay. Dib u akhri dejinta, dabadeed isku day mar kale.",
+  "出口国家查询设置尚未保存，请重试。": "Dejinta hubinta dalka IP-ga bixitaanka weli lama kaydin. Isku day mar kale.",
+  "出口国家查询": "Hubinta dalka IP-ga bixitaanka",
+  "仅发送测得的代理出口 IP，用于核验国家和建议时区。请保存你的选择后继续安装。": "Waxaa la dirayaa oo keliya IP-ga bixitaanka ee wakiilka ee la ogaaday, si dalka loo xaqiijiyo loona soo jeediyo aagga waqtiga. Kaydi doorashadaada ka hor intaadan sii wadin rakibidda.",
+  "正在读取设置…": "Dejinta ayaa la akhrinayaa…",
+  "重新读取设置": "Dib u akhri dejinta",
+  "正在读取或保存出口国家查询设置…": "Dejinta hubinta dalka IP-ga bixitaanka ayaa la akhrinayaa ama la kaydinayaa…",
+  "设置出口国家查询授权": "Deji oggolaanshaha hubinta dalka IP-ga bixitaanka",
+  "已保存出口国家查询授权，可以继续安装。": "Oggolaanshaha hubinta dalka IP-ga bixitaanka waa la kaydiyey. Waad sii wadi kartaa rakibidda.",
+  "已关闭出口国家查询；缺少国家证据时外网保持关闭。": "Hubinta dalka IP-ga bixitaanka waa la damiyey; xidhiidhka dibaddu wuu xirnaanayaa haddii aan dalka la xaqiijin.",
+  "正在保存设置…": "Dejinta ayaa la kaydinayaa…",
+  "请先保存出口国家查询设置，等待保存完成后继续安装。": "Marka hore kaydi dejinta hubinta dalka IP-ga bixitaanka, oo sug inta kaydintu dhammaanayso ka hor intaadan sii wadin rakibidda."
 }

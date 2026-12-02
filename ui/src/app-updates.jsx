@@ -100,7 +100,7 @@ export function useAppUpdates() {
   return { state, run, available, startupFailure, coolingDown, installationPrompt, setInstallationPrompt };
 }
 
-export function AppUpdateDialog({ updates, onStatus }) {
+export function AppUpdateDialog({ updates, onStatus, apiClient = api }) {
   const tr = useTranslation();
   const { state, installationPrompt, setInstallationPrompt, run } = updates;
   const [stopping, setStopping] = useState(false);
@@ -124,8 +124,8 @@ export function AppUpdateDialog({ updates, onStatus }) {
       // remote host must never receive the desktop application's stop request.
       if (getClientContext().mode !== "local") throw new Error("请先切回本机工作台，再点击更新按钮继续安装。云端任务会继续运行。");
       await stopAndExit({
-        stop: () => api("/stop", {}),
-        readStatus: () => api("/status"),
+        stop: () => apiClient("/stop", {}),
+        readStatus: () => apiClient("/status"),
         exit: async () => {
           const next = await run("complete");
           if (next?.phase !== "installing") throw new Error(next?.message || "安装尚未开始，请重试。");
