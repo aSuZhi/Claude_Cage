@@ -5,6 +5,6 @@ import (
 	"errors"
 )
 
-func FetchLinuxPackage(context.Context, string, State, func(State)) (State, error) {
-	return disabledState(), errors.New(DisabledMessage)
+func FetchLinuxPackage(_ context.Context, _ string, state State, _ func(State)) (State, error) {
+	return state, errors.New("此发行版仅提供 Windows 应用更新。")
 }

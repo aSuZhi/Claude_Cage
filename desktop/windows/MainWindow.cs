@@ -58,6 +58,7 @@ internal sealed class MainWindow : Form
         var trayMenu = new TrayMenu();
         AddTrayItem("打开 Cage", TrayIconKind.Open, (_, _) => RestoreWindow());
         AddTrayItem("重新加载界面", TrayIconKind.CheckUpdates, async (_, _) => await ReloadWorkbench());
+        AddTrayItem("检查应用更新…", TrayIconKind.CheckUpdates, (_, _) => updater!.Handle("check"));
         AddTrayItem("关于 Cage", TrayIconKind.About, (_, _) => MessageBox.Show(this,
             $"Cage {AppUpdater.Version}\n" + InterfaceLanguage.Text("本机隔离编码工作区"),
             InterfaceLanguage.Text("关于 Cage")));
@@ -663,8 +664,8 @@ internal sealed class MainWindow : Form
                     break;
                 case "appReference":
                     var appReference = request.Text("kind") switch {
-                        "source" => "https://github.com/Lee-xeo/Claude-Cage/commits/main",
-                        "releases" => "https://github.com/Lee-xeo/Claude-Cage/releases",
+                        "source" => "https://github.com/aSuZhi/Claude_Cage/commits/main",
+                        "releases" => "https://github.com/aSuZhi/Claude_Cage/releases",
                         _ => throw new InvalidDataException("未知的项目页面")
                     };
                     System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(appReference) { UseShellExecute = true });

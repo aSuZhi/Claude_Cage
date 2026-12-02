@@ -10,6 +10,7 @@ Push-Location $repository
 $pfx = $null
 $certificate = $null
 $certificates = @()
+$trustedCertificates = [System.Collections.Generic.List[string]]::new()
 $qemuSource = $null
 $savedPath = $env:PATH
 $savedCertificate = $env:CAGE_WINDOWS_CERT_SHA1
@@ -57,14 +58,14 @@ try {
         if ($env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') { throw 'Release candidates require an explicitly dispatched release workflow.' }
         if ($env:CAGE_WINDOWS_SIGNING_PROVIDER -eq 'esigner') {
             foreach ($name in @('CAGE_ESIGNER_USERNAME', 'CAGE_ESIGNER_PASSWORD', 'CAGE_ESIGNER_CREDENTIAL_ID', 'CAGE_ESIGNER_CERTIFICATE_SERIAL', 'CAGE_ESIGNER_TOTP_SECRET')) {
-                if (-not [Environment]::GetEnvironmentVariable($name)) { throw "Missing cage-release setting: $name" }
+                if (-not [Environment]::GetEnvironmentVariable($name)) { throw "Missing repository Actions setting: $name" }
             }
             Assert-WindowsSigningConfiguration
             Invoke-BuildTool 'node' @('scripts/esigner.mjs', 'install')
         } elseif ($env:CAGE_WINDOWS_SIGNING_PROVIDER -and $env:CAGE_WINDOWS_SIGNING_PROVIDER -ne 'certificate-store') {
             throw 'Unknown Windows signing provider.'
         } elseif (-not $env:CAGE_WINDOWS_PFX_BASE64 -or -not $env:CAGE_WINDOWS_PFX_PASSWORD) {
-            throw 'Configure CAGE_WINDOWS_PFX_BASE64 and CAGE_WINDOWS_PFX_PASSWORD in the cage-release environment.'
+            throw 'Configure CAGE_WINDOWS_PFX_BASE64 and CAGE_WINDOWS_PFX_PASSWORD as repository Actions secrets.'
         }
         if ($env:CAGE_WINDOWS_SIGNING_PROVIDER -ne 'esigner') {
             $pfx = Join-Path $env:RUNNER_TEMP ('cage-signing-' + [guid]::NewGuid().ToString('N') + '.pfx')
@@ -77,6 +78,25 @@ try {
             })
             if ($signers.Count -ne 1) { throw 'PFX must contain exactly one code-signing certificate with its private key.' }
             $certificate = $signers[0]
+            if ($certificate.Subject -eq $certificate.Issuer) {
+                # Hosted runners are disposable. Trust only the public certificate
+                # for this run so Authenticode and update-flow checks can validate
+                # our self-signed publisher without distributing its private key.
+                $publicCertificate = [Security.Cryptography.X509Certificates.X509Certificate2]::new($certificate.RawData)
+                try {
+                    foreach ($storeName in @('Root', 'TrustedPublisher')) {
+                        $store = [Security.Cryptography.X509Certificates.X509Store]::new($storeName, 'LocalMachine')
+                        try {
+                            $store.Open([Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+                            $existing = $store.Certificates.Find([Security.Cryptography.X509Certificates.X509FindType]::FindByThumbprint, $certificate.Thumbprint, $false)
+                            if ($existing.Count -eq 0) {
+                                $store.Add($publicCertificate)
+                                $trustedCertificates.Add("Cert:\LocalMachine\$storeName\$($certificate.Thumbprint)")
+                            }
+                        } finally { $store.Dispose() }
+                    }
+                } finally { $publicCertificate.Dispose() }
+            }
             $env:CAGE_WINDOWS_CERT_SHA1 = $certificate.Thumbprint
             Remove-Item Env:CAGE_WINDOWS_PFX_BASE64, Env:CAGE_WINDOWS_PFX_PASSWORD
         }
@@ -136,7 +156,7 @@ try {
     Enter-CiPhase 'Install, update and uninstall with isolated data'
     & (Join-Path $PSScriptRoot 'test-windows-install.ps1') -Installer "$repository/_output/releases/$version/windows/Cage-$version-windows-amd64-setup$suffix.exe" -RequireSignedQemu:$Release
     if ($Release) {
-        Enter-CiPhase 'Disabled host update admission'
+        Enter-CiPhase 'Signed automatic update and rollback transactions'
         & (Join-Path $PSScriptRoot 'test-windows-update-flow.ps1')
         Invoke-BuildTool 'node' @('scripts/release-version.mjs', 'metadata', 'windows', "_output/releases/$version/windows/build-metadata.json")
     }
@@ -153,6 +173,9 @@ try {
 } finally {
     Write-CiPhaseSummary
     if ($pfx) { Remove-Item -LiteralPath $pfx -Force -ErrorAction SilentlyContinue }
+    foreach ($trustedCertificate in $trustedCertificates) {
+        Remove-Item -LiteralPath $trustedCertificate -Force -ErrorAction SilentlyContinue
+    }
     foreach ($imported in $certificates) {
         if ($imported.HasPrivateKey) {
             Remove-Item "Cert:\CurrentUser\My\$($imported.Thumbprint)" -DeleteKey -Force -ErrorAction SilentlyContinue
@@ -165,6 +188,6 @@ try {
     $env:CAGE_WINDOWS_CERT_SHA1 = $savedCertificate
     $env:CAGE_TEST_STORAGE_VOLUME = $savedStorageVolume
     if ($storageTestRoot) { Remove-Item -LiteralPath $storageTestRoot -Recurse -Force -ErrorAction SilentlyContinue }
-    Remove-Item Env:CAGE_ESIGNER_PASSWORD, Env:CAGE_ESIGNER_TOTP_SECRET -ErrorAction SilentlyContinue
+    Remove-Item Env:CAGE_ESIGNER_PASSWORD, Env:CAGE_ESIGNER_TOTP_SECRET, Env:CAGE_WINDOWS_PFX_BASE64, Env:CAGE_WINDOWS_PFX_PASSWORD -ErrorAction SilentlyContinue
     Pop-Location
 }

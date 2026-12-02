@@ -53,7 +53,7 @@ func TestStorageRecoveryRebuildKeepsInterruptedBackupDelete(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(loc.Directory, "sample"), []byte("retained data"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	loc, err = cage.MoveStorage(t.Context(), s.profile, filepath.Join(t.TempDir(), "active"), loc, nil)
+	loc, err = cage.MoveStorage(t.Context(), s.profile, filepath.Join(storageTempDir(t), "active"), loc, nil)
 	if err != nil || len(loc.BackupCopies) != 1 {
 		t.Fatal(loc, err)
 	}
@@ -133,7 +133,7 @@ func TestColdStorageSiblingSharingConflictRetainsRegistration(t *testing.T) {
 	if err = os.MkdirAll(loc.Directory, 0700); err != nil {
 		t.Fatal(err)
 	}
-	loc, err = cage.MoveStorage(t.Context(), s.profile, filepath.Join(t.TempDir(), "active"), loc, nil)
+	loc, err = cage.MoveStorage(t.Context(), s.profile, filepath.Join(storageTempDir(t), "active"), loc, nil)
 	if err != nil || len(loc.BackupCopies) != 1 {
 		t.Fatal(loc, err)
 	}

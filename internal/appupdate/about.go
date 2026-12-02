@@ -15,6 +15,36 @@ import (
 
 const repositoryAPI = "https://api.github.com/repos/" + repository
 
+// CheckItem keeps independent failures visible without discarding other results.
+type CheckItem struct {
+	Status     string `json:"status"`
+	Version    string `json:"version,omitempty"`
+	Commit     string `json:"commit,omitempty"`
+	Prerelease bool   `json:"prerelease,omitempty"`
+	AheadBy    int    `json:"aheadBy,omitempty"`
+	BehindBy   int    `json:"behindBy,omitempty"`
+	Error      string `json:"error,omitempty"`
+	RetryAt    string `json:"retryAt,omitempty"`
+}
+
+type AboutCheck struct {
+	Build     version.Build `json:"build"`
+	Source    CheckItem     `json:"source"`
+	Release   CheckItem     `json:"release"`
+	CheckedAt string        `json:"checkedAt"`
+}
+
+// CheckAbout only reads metadata. It never downloads, installs, or changes the
+// native updater's stable/prerelease channel.
+func CheckAbout(ctx context.Context, configPath string) AboutCheck {
+	ctx, cancel := context.WithTimeout(ctx, 75*time.Second)
+	defer cancel()
+	b := version.CurrentBuild()
+	client := updateClient(configPath)
+	defer client.CloseIdleConnections()
+	return checkAbout(ctx, client, b)
+}
+
 func checkAbout(ctx context.Context, client *http.Client, b version.Build) AboutCheck {
 	result := AboutCheck{Build: b}
 	var wg sync.WaitGroup

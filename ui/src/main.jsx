@@ -83,6 +83,7 @@ import {
   dispatchDesktopNotification,
   normalizeNotificationPreferences,
 } from "./notifications.mjs";
+import { AppUpdateButton, AppUpdateDialog, useAppUpdates } from "./app-updates";
 import "./appearance.css";
 import { stopAndExit } from "./quit";
 import { useTranslation } from "./interface-language.mjs";
@@ -140,6 +141,7 @@ function App() {
     request?.controller.abort();
   }, []);
   const terminalTrigger = useRef(null);
+  const appUpdates = useAppUpdates();
   const [recoveringEditor, setRecoveringEditor] = useState(false);
   const windowVisible = useWindowVisibility();
   const windowVisibleRef = useRef(windowVisible);
@@ -1773,6 +1775,7 @@ function App() {
     onRecover={() => recoverEditor(tab)} />;
   const dialogs = (
     <>
+      <AppUpdateDialog updates={appUpdates} onStatus={setStatus} />
       {dialog && (
         <Modal
           title={dialog.title}
@@ -1948,6 +1951,7 @@ function App() {
               pages, pageOpen: managementPage === "plugin-view" ? pluginView : "",
               floatingOpen: floatingPages.map(page => page.key), onView: openPluginView,
               desktopRunning: pluginDesktopRunning, onDesktopStop: stopPluginDesktopApp } : null}
+            updateAction={<AppUpdateButton updates={appUpdates} />}
             workspace={selectedProject || status.workspace}
             projects={projects}
             projectGroups={groups}
@@ -2415,6 +2419,7 @@ function App() {
             )}
           </main>
           <footer className="status-bar">
+            {sidebarCollapsed && <AppUpdateButton updates={appUpdates} />}
             <button onClick={() => setSafetyOpen(true)} title={tr("网络与隔离检查")}>
               <EnvironmentShield
                 size={14}

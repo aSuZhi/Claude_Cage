@@ -9,8 +9,8 @@ internal static class Authenticode
     // Pinned official release publisher identity. Used only when an eligible
     // unsigned source build opts to upgrade in-place to the official signed
     // release; signed installations always pin to their own running signature.
-    public const string OfficialPublisherKey = "4D26DB6B8D67E016770E2A8530A4BE81D8D82F5778ED9FC368119B6A3F795839";
-    public const string OfficialPublisherOrganization = "CN\nLI SHI HAO";
+    public const string OfficialPublisherKey = "5D74BFCE59A46D2F4FF4B9940C7BA0D4052C7384F99F91E0276225474A28B900";
+    public const string OfficialPublisherOrganization = "CN\naSuZhi";
 
     private static readonly Lazy<(string Key, string Organization)> Own = new(() => Identity(Environment.ProcessPath!, currentApp: true));
 

@@ -163,12 +163,12 @@ test('NSIS temporary executables without an extension are accepted, unrelated fi
   await assert.rejects(assertWindowsExecutable(path), /not a Windows PE/u);
 });
 
-test('release readiness accepts eSigner without a PFX, requires all secrets and rejects unknown providers', () => {
+test('Windows release readiness accepts either signing provider without macOS secrets and rejects incomplete settings', () => {
   const script = fileURLToPath(new URL('./check-release-readiness.mjs', import.meta.url));
   const env = {
     ...process.env,
-    CAGE_MACOS_P12_BASE64: 'fixture', CAGE_MACOS_P12_PASSWORD: 'fixture', CAGE_MACOS_SIGNING_IDENTITY: 'Developer ID Application: Fixture',
-    CAGE_MACOS_NOTARY_KEY_BASE64: 'fixture', CAGE_MACOS_NOTARY_KEY_ID: 'fixture', CAGE_MACOS_NOTARY_ISSUER_ID: 'fixture',
+    CAGE_MACOS_P12_BASE64: '', CAGE_MACOS_P12_PASSWORD: '', CAGE_MACOS_SIGNING_IDENTITY: '',
+    CAGE_MACOS_NOTARY_KEY_BASE64: '', CAGE_MACOS_NOTARY_KEY_ID: '', CAGE_MACOS_NOTARY_ISSUER_ID: '',
     CAGE_WINDOWS_QEMU_SOURCE_URL: 'https://example.invalid/source.zip', CAGE_WINDOWS_QEMU_SOURCE_SHA256: 'a'.repeat(64),
     CAGE_WINDOWS_SIGNING_PROVIDER: 'esigner', CAGE_ESIGNER_USERNAME: 'fixture', CAGE_ESIGNER_PASSWORD: 'private-fixture-password',
     CAGE_ESIGNER_CREDENTIAL_ID: '11111111-2222-3333-4444-555555555555', CAGE_ESIGNER_TOTP_SECRET: 'private-fixture-seed',
@@ -184,6 +184,14 @@ test('release readiness accepts eSigner without a PFX, requires all secrets and 
   }
   assert.equal(run({ CAGE_WINDOWS_SIGNING_PROVIDER: 'typo' }).status, 1);
   assert.equal(run({ CAGE_ESIGNER_CERTIFICATE_SERIAL: 'bad' }).status, 1);
-  assert.equal(run({ CAGE_WINDOWS_SIGNING_PROVIDER: '', CAGE_WINDOWS_PFX_BASE64: 'fixture', CAGE_WINDOWS_PFX_PASSWORD: 'fixture' }).status, 0);
+  const pfx = { CAGE_WINDOWS_SIGNING_PROVIDER: '', CAGE_WINDOWS_PFX_BASE64: 'private-fixture-pfx', CAGE_WINDOWS_PFX_PASSWORD: 'private-fixture-password' };
+  assert.equal(run(pfx).status, 0);
+  assert.equal(run({ ...pfx, CAGE_WINDOWS_SIGNING_PROVIDER: 'certificate-store' }).status, 0);
+  for (const name of ['CAGE_WINDOWS_PFX_BASE64', 'CAGE_WINDOWS_PFX_PASSWORD']) {
+    const result = run({ ...pfx, [name]: '  ' });
+    assert.equal(result.status, 1);
+    assert.ok(result.stderr.includes(name));
+    assert.ok(!result.stderr.includes('private-fixture-pfx') && !result.stderr.includes('private-fixture-password'));
+  }
   assert.equal(run({ CAGE_WINDOWS_SIGNING_PROVIDER: '' }).status, 1);
 });

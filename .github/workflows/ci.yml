@@ -1,7 +1,7 @@
-name: Three-platform checks and test packages
+name: Windows and Linux checks and test packages
 on:
   # The website and user guides have their own workflow (www.yml) and are in
-  # no package, so changes limited to them skip the three-platform builds.
+  # no package, so changes limited to them skip the platform builds.
   # Branches are checked once, through their pull request (pr-checks.yml calls
   # this workflow). A branch without a pull request can be run by hand.
   push:
@@ -118,19 +118,6 @@ jobs:
         # continue-on-error once it has passed on main.
         continue-on-error: true
         run: make test-vm
-  macos:
-    needs: workflow-checks
-    uses: ./.github/workflows/macos-build.yml
-    with:
-      ref: ${{ github.sha }}
-      release: false
-      artifact_name: cage-macos-arm64-test
-  macos-intel:
-    needs: workflow-checks
-    uses: ./.github/workflows/macos-intel-build.yml
-    with:
-      ref: ${{ github.sha }}
-      artifact_name: cage-macos-amd64-test
   windows-updates:
     needs: workflow-checks
     strategy:

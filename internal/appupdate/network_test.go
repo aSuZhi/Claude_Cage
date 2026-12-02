@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -161,4 +162,17 @@ func TestUpdateHostDeadlineStopsAfterHeaders(t *testing.T) {
 	if transfer.Err() != context.Canceled {
 		t.Fatal("closing response did not release request context")
 	}
+}
+
+func TestLiveAboutWithStoppedCageProxy(t *testing.T) {
+	if os.Getenv("CAGE_TEST_APP_UPDATE_LIVE") == "" {
+		t.Skip("set CAGE_TEST_APP_UPDATE_LIVE=1 for host network verification")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	got := CheckAbout(ctx, filepath.Join(t.TempDir(), "not-configured.json"))
+	if got.Source.Status == "failed" || !validCommit(got.Source.Commit) || got.Release.Status == "failed" || got.Release.Version == "" {
+		t.Fatalf("host-only check: %+v", got)
+	}
+	t.Logf("Host-only update check succeeded with no Cage profile: source=%s release=%s prerelease=%t", got.Source.Status, got.Release.Version, got.Release.Prerelease)
 }

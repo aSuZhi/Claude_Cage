@@ -35,6 +35,7 @@ await AppUpdaterTests.Run();
 await CliUpdateTests.Run();
 if (args is ["--updater-tests"]) return;
 if (args is ["--app-updater-only"]) return;
+SessionPolicyTests.Run();
 
 #if WINDOWS
 NativeInputTests.Run();
@@ -215,7 +216,7 @@ try
     {
         Directory.CreateDirectory(Path.Combine(directory, "resources"));
         File.WriteAllText(Path.Combine(directory, "Cage.exe"), "original launcher");
-        File.WriteAllText(Path.Combine(directory, "Cage.install-id"), "io.github.lee-xeo.claude-cage");
+        File.WriteAllText(Path.Combine(directory, "Cage.install-id"), "io.github.lee-xeo.claude-cage.hardened");
         File.WriteAllText(Path.Combine(directory, "resources", "cage.exe"), "original backend");
     }
     Directory.CreateDirectory(Path.Combine(intactApp, "my-project"));
@@ -394,8 +395,18 @@ try
             }
         }
         Console.WriteLine("Windows smoke shutdown: actual controller handle pinned, foreign executable rejected, process exit observed.");
-        using var updater = new AppUpdater(_ => {}, () => throw new Exception("unexpected installation"), () => {});
-        Check(updater.Handle("check")["phase"] as string == "disabled" && !File.Exists(Path.Combine(Backend.Root,"retry-invocations")), "disabled updater invoked a backend");
+        var retryAt = DateTimeOffset.UtcNow.AddHours(1).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'");
+        Directory.CreateDirectory(Backend.Root);
+        Environment.SetEnvironmentVariable("CAGE_UPDATE_RETRY_AT", retryAt);
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var updater = new AppUpdater(state => { if (state.GetValueOrDefault("phase") as string == "failed") completion.TrySetResult(); }, () => throw new Exception("unexpected installation"), () => {}, () => "fixture-publisher");
+        updater.Handle("check");
+        await completion.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Check(updater.Handle("status").GetValueOrDefault("retryAt") as string == retryAt, "process-exit path lost retry deadline");
+        updater.Handle("check"); updater.Handle("install");
+        await Task.Delay(100);
+        Check(File.ReadAllText(Path.Combine(Backend.Root, "retry-invocations")) == "x", "native check/install bypassed server cooldown");
+        Console.WriteLine("Windows updater protocol: real subprocess preserved deadline; early check/install blocked.");
     }
     finally
     {

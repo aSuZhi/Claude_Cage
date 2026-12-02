@@ -5,7 +5,7 @@ on:
       bump:
         description: Version increment (prerelease continues the alpha/beta sequence)
         required: true
-        default: prerelease
+        default: patch
         type: choice
         options: [prerelease, patch, minor, major]
       version:
@@ -23,10 +23,9 @@ concurrency:
   cancel-in-progress: false
 jobs:
   readiness:
-    if: github.repository == 'Lee-xeo/Claude-Cage' && github.ref == 'refs/heads/main'
+    if: github.repository == 'aSuZhi/Claude_Cage' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    environment: cage-release
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,12 +40,6 @@ jobs:
           java-version: '21'
       - name: Check release configuration before creating a candidate
         env:
-          CAGE_MACOS_P12_BASE64: ${{ secrets.CAGE_MACOS_P12_BASE64 }}
-          CAGE_MACOS_P12_PASSWORD: ${{ secrets.CAGE_MACOS_P12_PASSWORD }}
-          CAGE_MACOS_SIGNING_IDENTITY: ${{ secrets.CAGE_MACOS_SIGNING_IDENTITY }}
-          CAGE_MACOS_NOTARY_KEY_BASE64: ${{ secrets.CAGE_MACOS_NOTARY_KEY_BASE64 }}
-          CAGE_MACOS_NOTARY_KEY_ID: ${{ secrets.CAGE_MACOS_NOTARY_KEY_ID }}
-          CAGE_MACOS_NOTARY_ISSUER_ID: ${{ secrets.CAGE_MACOS_NOTARY_ISSUER_ID }}
           CAGE_WINDOWS_SIGNING_PROVIDER: ${{ vars.CAGE_WINDOWS_SIGNING_PROVIDER }}
           CAGE_ESIGNER_USERNAME: ${{ secrets.CAGE_ESIGNER_USERNAME }}
           CAGE_ESIGNER_PASSWORD: ${{ secrets.CAGE_ESIGNER_PASSWORD }}
@@ -83,22 +76,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/release-control.mjs prepare
-  macos:
-    needs: prepare
-    uses: ./.github/workflows/macos-build.yml
-    secrets: inherit
-    with:
-      ref: ${{ needs.prepare.outputs.commit_sha }}
-      release: true
-      artifact_name: release-macos
-  macos-intel:
-    needs: prepare
-    uses: ./.github/workflows/macos-intel-build.yml
-    secrets: inherit
-    with:
-      ref: ${{ needs.prepare.outputs.commit_sha }}
-      release: true
-      artifact_name: release-macos-intel
   windows:
     needs: prepare
     uses: ./.github/workflows/windows-build.yml
@@ -107,15 +84,8 @@ jobs:
       ref: ${{ needs.prepare.outputs.commit_sha }}
       release: true
       artifact_name: release-windows
-  linux:
-    needs: prepare
-    uses: ./.github/workflows/linux-build.yml
-    with:
-      ref: ${{ needs.prepare.outputs.commit_sha }}
-      release: true
-      artifact_name: release-linux
   publish:
-    needs: [prepare, macos, macos-intel, windows, linux]
+    needs: [prepare, windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -134,21 +104,9 @@ jobs:
           node-version: 24
       - uses: actions/download-artifact@v4
         with:
-          name: release-macos
-          path: _output/release-artifacts/macos
-      - uses: actions/download-artifact@v4
-        with:
-          name: release-macos-intel
-          path: _output/release-artifacts/macos-intel
-      - uses: actions/download-artifact@v4
-        with:
           name: release-windows
           path: _output/release-artifacts/windows
-      - uses: actions/download-artifact@v4
-        with:
-          name: release-linux
-          path: _output/release-artifacts/linux
-      - name: Verify all platforms, promote atomically, then publish complete assets
+      - name: Verify Windows assets, promote atomically, then publish the complete release
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -156,12 +114,3 @@ jobs:
           RELEASE_COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: node scripts/release-control.mjs publish
-  website:
-    needs: publish
-    permissions:
-      contents: read
-      pages: write
-      id-token: write
-    uses: ./.github/workflows/www.yml
-    with:
-      release_tag: ${{ needs.publish.outputs.tag }}

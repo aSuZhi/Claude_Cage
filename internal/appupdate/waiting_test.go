@@ -3,32 +3,53 @@ package appupdate
 import (
 	"bytes"
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
-	"sync/atomic"
+	"io"
+	"os"
+	"path/filepath"
 	"testing"
+
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
 )
 
-func TestDisabledUpdaterMakesNoRequests(t *testing.T) {
-	var requests atomic.Int32
-	proxy := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests.Add(1) }))
-	defer proxy.Close()
-	t.Setenv("HTTPS_PROXY", proxy.URL)
+func TestUpdateCheckWaitsForProxyButDownloadReportsFailure(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
 	t.Setenv("NO_PROXY", "")
-	path := t.TempDir() + "/config.json"
-	for _, op := range []string{"check", "download"} {
-		var output bytes.Buffer
-		code := Run(path, []string{op}, &output)
-		var state State
-		if json.Unmarshal(output.Bytes(), &state) != nil || state.Phase != "disabled" || (code == 0) != (op == "check") {
-			t.Fatal(code, output.String())
-		}
-	}
-	if state, err := Check(t.Context(), path); err != nil || state.Phase != "disabled" {
-		t.Fatal(state, err)
-	}
-	about := CheckAbout(t.Context(), path)
-	if about.Source.Status != "disabled" || about.Release.Status != "disabled" || requests.Load() != 0 {
-		t.Fatal(about, requests.Load())
+	t.Setenv("no_proxy", "")
+	for _, operation := range []string{"check", "download"} {
+		t.Run(operation, func(t *testing.T) {
+			profile := t.TempDir()
+			config := filepath.Join(profile, "config.json")
+			data, _ := json.Marshal(cage.DefaultConfig())
+			if err := os.WriteFile(config, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			var output bytes.Buffer
+			code := Run(config, []string{operation}, &output)
+			var state State
+			decoder := json.NewDecoder(&output)
+			for {
+				var next State
+				err := decoder.Decode(&next)
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				state = next
+			}
+			if operation == "check" {
+				if code != 0 || state.Phase != "waiting" || !state.Retryable {
+					t.Fatalf("expected deferred check: code=%d %+v", code, state)
+				}
+				info, err := diagnostics.New(profile).Info()
+				if err != nil || info.Bytes != 0 {
+					t.Fatalf("ordinary wait logged as failure: %+v %v", info, err)
+				}
+			} else if code == 0 || state.Phase != "failed" {
+				t.Fatalf("requested download must report unavailable proxy: code=%d %+v", code, state)
+			}
+		})
 	}
 }

@@ -20,6 +20,8 @@ func TestControllerNamesMatchCLIForIndependentProfiles(t *testing.T) {
 	base := os.TempDir()
 	if filepath.Separator == '/' {
 		base = "/tmp"
+	} else {
+		base = storageTempDir(t)
 	}
 	root, err := os.MkdirTemp(base, "vn")
 	if err != nil {
@@ -66,7 +68,7 @@ func TestControllerNamesMatchCLIForIndependentProfiles(t *testing.T) {
 		t.Fatalf("CLI names differ from their profile budgets: %q != %q, %q != %q", an, wantA, bn, wantB)
 	}
 	// /tmp keeps the POSIX fixture short enough to exercise different socket
-	// budgets. Deep Windows temp paths can legitimately reach the same minimum
+	// budgets. Deep Windows fixture paths can legitimately reach the same minimum
 	// name; independent profile directories still isolate their state.
 	if filepath.Separator == '/' && (an == bn || len(bn) >= len(an) || len(an) >= 76) {
 		t.Fatalf("test requires different truncations: %q, %q", an, bn)

@@ -38,9 +38,20 @@ internal static class CliUpdateTests
         catch (IOException) { }
 
         using var updater = new AppUpdater(_ => {}, () => throw new Exception("unexpected quit"), () => {}, standaloneCLI: true);
-        using var response = new MemoryStream();
-        if (await updater.RunCLI(Stream.Null, response, new(null), deadline.Token) != 1 ||
-            Frames(response).Single().Text("phase") != "disabled") throw new Exception("CLI update was not disabled");
+        var plan = new InstallPlan("unused-archive", "unused-digest", "99.0.0", "fixture-publisher", "unused-target", 1, 2, Guid.NewGuid().ToString(), true);
+        typeof(AppUpdater).GetField("prepared", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(updater, plan);
+        using var pending = new PendingConfirmation(); using var owner = new MemoryStream();
+        var active = updater.RunCLI(pending, owner, new(null), deadline.Token);
+        await pending.Waiting.Task.WaitAsync(deadline.Token);
+        Check(updater.Handle("complete").GetValueOrDefault("phase") as string == "ready", "GUI committed the CLI's pending update");
+        using var contender = new MemoryStream();
+        Check(await updater.RunCLI(Stream.Null, contender, new(null), deadline.Token) == 1 && Frames(contender).Single().Text("phase") == "failed", "parallel CLI acquired update");
+        pending.CloseInput.TrySetResult();
+        Check(await active == 0, "EOF failed to release the CLI update");
+        var states = Frames(owner);
+        Check(states.Select(s => s.Text("phase")).SequenceEqual(["ready", "canceled"]), "EOF committed or lost a terminal state");
+        Check(states[0].GetProperty("officialUpgrade").GetBoolean(), "official replacement confirmation lost");
+        Check(updater.Handle("status").GetValueOrDefault("phase") as string == "ready", "disconnect discarded a GUI-prepared verified update");
         using var progress = new MemoryStream();
         await CliUpdate.Write(progress, new() { ["phase"] = "downloading", ["receivedBytes"] = 3L, ["totalBytes"] = 9L, ["archivePath"] = "private", ["sha256"] = "private" });
         var frame = Frames(progress).Single();

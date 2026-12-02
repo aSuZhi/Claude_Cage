@@ -5,11 +5,39 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 )
+
+// Windows storage destinations must be outside AppData and system Temp. Keep
+// these real migration fixtures in the ignored build output without weakening
+// the production location checks or changing the profile directory fixtures.
+func storageTempDir(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		return t.TempDir()
+	}
+	base, err := filepath.Abs(filepath.Join("..", "..", "_output", "workbench-storage-tests"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(base, 0700); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.MkdirTemp(base, "fixture-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Errorf("remove storage fixture %s: %v", dir, err)
+		}
+	})
+	return dir
+}
 
 func TestStorageFirstSelectionAndMigrationThroughWorkbench(t *testing.T) {
 	s := testServer(t)
@@ -27,7 +55,7 @@ func TestStorageFirstSelectionAndMigrationThroughWorkbench(t *testing.T) {
 	if previous.HasEnvironment {
 		t.Fatal("fresh profile reported an environment")
 	}
-	target := filepath.Join(t.TempDir(), "Cage 空间")
+	target := filepath.Join(storageTempDir(t), "Cage 空间")
 	write := func(target string, prior cage.StorageLocation) Job {
 		t.Helper()
 		body, _ := json.Marshal(map[string]any{"directory": target, "previous": prior.Directory, "migrate": prior.HasEnvironment})
@@ -50,14 +78,14 @@ func TestStorageFirstSelectionAndMigrationThroughWorkbench(t *testing.T) {
 			t.Fatal("environment storage exposed as project", path)
 		}
 	}
-	project := t.TempDir()
+	project := storageTempDir(t)
 	if err := s.rememberSharedProject(project); err != nil {
 		t.Fatal(err)
 	}
 	if job := write(filepath.Join(project, "private-disks"), location); job.Error == "" {
 		t.Fatal("saved project accepted as environment storage")
 	}
-	staleTarget := filepath.Join(t.TempDir(), "old-window")
+	staleTarget := filepath.Join(storageTempDir(t), "old-window")
 	if job := write(staleTarget, previous); job.Error == "" {
 		t.Fatal("stale window redirected the active environment", job)
 	}
@@ -74,7 +102,7 @@ func TestStorageFirstSelectionAndMigrationThroughWorkbench(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(target, relativeDisk), []byte("isolated VM disk"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	second := filepath.Join(t.TempDir(), "Cage 环境")
+	second := filepath.Join(storageTempDir(t), "Cage 环境")
 	if job := write(second, location); job.Error == "" {
 		t.Fatal("unconfirmed migration was accepted")
 	}
@@ -149,7 +177,7 @@ func TestDeletedStorageDirectoryCanBeReplaced(t *testing.T) {
 		return awaitJobIdle(t, &s.jobs)
 	}
 	_, initial, _ := query()
-	target := filepath.Join(t.TempDir(), "CageData")
+	target := filepath.Join(storageTempDir(t), "CageData")
 	if job := write(map[string]any{"directory": target, "previous": initial.Directory, "migrate": false}); job.Error != "" {
 		t.Fatal(job)
 	}
@@ -162,7 +190,7 @@ func TestDeletedStorageDirectoryCanBeReplaced(t *testing.T) {
 	if code != http.StatusOK || !gone.Missing || gone.Directory != moved.Directory || gone.HasEnvironment || !strings.Contains(gone.Error, "已不存在") {
 		t.Fatal("deleted storage hid the location from settings", code, raw)
 	}
-	next := filepath.Join(t.TempDir(), "New CageData")
+	next := filepath.Join(storageTempDir(t), "New CageData")
 	if job := write(map[string]any{"directory": next, "previous": gone.Directory, "migrate": false}); job.Error == "" {
 		t.Fatal("a request unaware of the deleted directory was accepted")
 	}

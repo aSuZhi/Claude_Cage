@@ -84,7 +84,6 @@ jobs:
   release:
     if: ${{ inputs.release }}
     runs-on: windows-2025
-    environment: cage-release
     timeout-minutes: 60
     defaults:
       run:

@@ -42,7 +42,7 @@ func testColdStorageArchive(t *testing.T, mode string, holdDirectory func(*testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	volume := filepath.Join(t.TempDir(), "mounted")
+	volume := filepath.Join(storageTempDir(t), "mounted")
 	if err := os.Mkdir(volume, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +54,7 @@ func testColdStorageArchive(t *testing.T, mode string, holdDirectory func(*testi
 	renamed := mode == "renamed" || mode == "legacy-renamed"
 	if holdDirectory != nil || renamed || mode == "unmounted" || mode == "legacy-offline" || strings.HasPrefix(mode, "remount-") {
 		localBackup := moved.Backup
-		moved, err = cage.MoveStorage(t.Context(), s.profile, filepath.Join(t.TempDir(), "active"), moved, nil)
+		moved, err = cage.MoveStorage(t.Context(), s.profile, filepath.Join(storageTempDir(t), "active"), moved, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -286,7 +286,7 @@ func nativeStorageCleanup(t *testing.T, s *Server, path, key string, missing, su
 func TestNativeStorageReceiptReplayAfterPathReuse(t *testing.T) {
 	for _, missing := range []bool{false, true} {
 		s := testServer(t)
-		x := filepath.Join(t.TempDir(), "reused")
+		x := filepath.Join(storageTempDir(t), "reused")
 		move := func(to string) {
 			t.Helper()
 			loc, err := cage.GetStorageLocation(s.profile)
@@ -298,7 +298,7 @@ func TestNativeStorageReceiptReplayAfterPathReuse(t *testing.T) {
 			}
 		}
 		move(x)
-		move(filepath.Join(t.TempDir(), "second"))
+		move(filepath.Join(storageTempDir(t), "second"))
 		old := registeredBackup(t, s, x)
 		for _, fields := range []map[string]string{{"backup": x}, {"backup": x, "key": ""}, {"backup": x, "key": "invalid"}} {
 			wire, _ := json.Marshal(fields)
@@ -318,7 +318,7 @@ func TestNativeStorageReceiptReplayAfterPathReuse(t *testing.T) {
 		if err := os.WriteFile(payload, []byte("second copy"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		move(filepath.Join(t.TempDir(), "third"))
+		move(filepath.Join(storageTempDir(t), "third"))
 		next := registeredBackup(t, s, x)
 		if next.Key == old.Key {
 			t.Fatal("two generations received the same key")
@@ -337,7 +337,7 @@ func TestDetachedMediaAtOnePathSettleIndividually(t *testing.T) {
 	a, old, _ := legacyProfileAt(t, s.profile)
 	s.account = a
 	sample := oldCollection(t, old)
-	parent := filepath.Join(t.TempDir(), "mounted")
+	parent := filepath.Join(storageTempDir(t), "mounted")
 	path := filepath.Join(parent, "backup")
 	// Two real catalogs register the same logical path on different parent
 	// directories. Swap the parents to model which medium is attached.
@@ -429,7 +429,7 @@ func TestDetachedMediaAtOnePathSettleIndividually(t *testing.T) {
 
 func TestColdStorageCertificateChecksBothCatalogLayouts(t *testing.T) {
 	profile := t.TempDir()
-	dest := filepath.Join(t.TempDir(), "external")
+	dest := filepath.Join(storageTempDir(t), "external")
 	if err := os.MkdirAll(filepath.Join(profile, "state"), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -452,7 +452,7 @@ func TestColdStorageCertificateChecksBothCatalogLayouts(t *testing.T) {
 		return next
 	}
 	local := move(dest).Backup
-	external := move(filepath.Join(t.TempDir(), "next")).Backup
+	external := move(filepath.Join(storageTempDir(t), "next")).Backup
 	check := func(want bool) {
 		t.Helper()
 		clean, err := hostArchivesClean(profile, gen)
@@ -532,7 +532,7 @@ func TestInterruptedMigrationSettlesDetachedCopiesThroughNativeWindow(t *testing
 	if err = os.WriteFile(filepath.Join(loc.Directory, "login.keyring"), sample, 0600); err != nil {
 		t.Fatal(err)
 	}
-	first, second := filepath.Join(t.TempDir(), "original"), filepath.Join(t.TempDir(), "partial")
+	first, second := filepath.Join(storageTempDir(t), "original"), filepath.Join(storageTempDir(t), "partial")
 	loc, err = cage.MoveStorage(t.Context(), s.profile, first, loc, nil)
 	if err != nil {
 		t.Fatal(err)

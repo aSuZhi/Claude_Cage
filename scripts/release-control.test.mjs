@@ -9,14 +9,11 @@ import {
   assembleRelease, expectedFiles, prepareRelease, publishRelease, releaseFiles,
   verifyCandidate, versionPaths, workflowContext, releaseNotes,
 } from './release-control.mjs';
-import { readPin } from './proxy-core.mjs';
 
-const repository = 'Lee-xeo/Claude-Cage';
+const repository = 'aSuZhi/Claude_Cage';
 const base = `/repos/${repository}`;
 const currentVersion = (await readFile(new URL('../VERSION', import.meta.url), 'utf8')).trim();
 const windowsDependencies = JSON.parse(await readFile(new URL('../packaging/windows/dependencies.json', import.meta.url), 'utf8'));
-const linuxDependencies = JSON.parse(await readFile(new URL('../packaging/linux/dependencies.json', import.meta.url), 'utf8'));
-const macCoreVersion = readPin().version;
 const digest = value => createHash('sha256').update(value).digest('hex');
 const copy = value => structuredClone(value);
 
@@ -153,7 +150,7 @@ async function repositoryFixture(t) {
 async function uploadFiles(root, version) {
   const directory = join(root, 'publish');
   await mkdir(directory);
-  const names = [`Cage-${version}-macos-arm64.dmg`, `Cage-${version}-macos-amd64.dmg`, `Cage-${version}-windows-amd64-setup.exe`, `Cage-${version}-linux-amd64.deb`];
+  const names = [`Cage-${version}-windows-amd64-setup.exe`];
   for (const name of names) await writeFile(join(directory, name), `fixture ${name}`);
   await writeFile(join(directory, 'SHA256SUMS'), names.map(name => `${digest(`fixture ${name}`)}  ${name}\n`).join(''));
   return releaseFiles(directory);
@@ -266,10 +263,7 @@ async function artifactFixture(t) {
   const root = await temporary(t);
   const commitSha = 'a'.repeat(40);
   const packages = {
-    macos: { [`Cage-${currentVersion}-macos-arm64.dmg`]: 'mac installer', [`mihomo-${macCoreVersion}-source.tar.gz`]: 'same core source' },
-    'macos-intel': { [`Cage-${currentVersion}-macos-amd64.dmg`]: 'intel mac installer' },
     windows: { [`Cage-${currentVersion}-windows-amd64-setup.exe`]: 'windows installer', [`mihomo-${windowsDependencies.mihomo.version}-source.tar.gz`]: 'same core source', [`qemu-${windowsDependencies.qemu.version}-windows-full-source.zip`]: 'complete qemu source' },
-    linux: { [`Cage-${currentVersion}-linux-amd64.deb`]: 'linux installer', [linuxDependencies.mihomoSource.file]: 'same core source' },
   };
   for (const [platform, entries] of Object.entries(packages)) {
     const directory = join(root, platform);
@@ -281,10 +275,10 @@ async function artifactFixture(t) {
   return { directory: root, output: join(root, 'assembled'), version: currentVersion, commitSha };
 }
 
-test('all four platform identities are required before any assets are assembled', async t => {
+test('the Windows artifact identity is required before any assets are assembled', async t => {
   for (const kind of ['missing metadata', 'different commit', 'different version']) await t.test(kind, async t => {
     const f = await artifactFixture(t);
-    const path = join(f.directory, 'linux', 'build-metadata.json');
+    const path = join(f.directory, 'windows', 'build-metadata.json');
     if (kind === 'missing metadata') await rm(path);
     else {
       const metadata = JSON.parse(await readFile(path, 'utf8'));
@@ -298,27 +292,27 @@ test('all four platform identities are required before any assets are assembled'
   });
 });
 
-test('assembly accepts matching platforms but excludes metadata from public assets', async t => {
+test('assembly accepts Windows alone and excludes metadata from public assets', async t => {
   const f = await artifactFixture(t);
   const result = await assembleRelease(f);
-  assert.ok(result.assets.includes(`Cage-${currentVersion}-linux-amd64.deb`));
-  assert.ok(result.assets.includes(`Cage-${currentVersion}-macos-amd64.dmg`));
-  // One Mihomo source serves both macOS packages.
-  assert.equal(result.assets.filter(name => name === `mihomo-${macCoreVersion}-source.tar.gz`).length, 1);
+  assert.ok(result.assets.includes(`Cage-${currentVersion}-windows-amd64-setup.exe`));
+  assert.ok(result.assets.includes(`mihomo-${windowsDependencies.mihomo.version}-source.tar.gz`));
+  assert.ok(result.assets.includes(`qemu-${windowsDependencies.qemu.version}-windows-full-source.zip`));
+  assert.ok(!result.assets.some(name => /macos|linux/.test(name)));
   assert.ok(!result.assets.some(name => name.includes('metadata')));
   assert.ok((await releaseFiles(f.output)).length > 3);
 });
 
-test('a release without the Intel Mac installer is not assembled', async t => {
+test('a release without the Windows artifact is not assembled', async t => {
   const f = await artifactFixture(t);
-  await rm(join(f.directory, 'macos-intel'), { recursive: true });
+  await rm(join(f.directory, 'windows'), { recursive: true });
   await assert.rejects(assembleRelease(f));
 });
 
 test('an installer for an unsupported version cannot enter the public release', async t => {
   const f = await artifactFixture(t);
-  const wrong = 'Cage-99999.0.0-linux-amd64.deb';
-  const path = join(f.directory, 'linux');
+  const wrong = 'Cage-99999.0.0-windows-amd64-setup.exe';
+  const path = join(f.directory, 'windows');
   await writeFile(join(path, wrong), 'wrong version');
   const manifest = await readFile(join(path, 'SHA256SUMS'), 'utf8');
   await writeFile(join(path, 'SHA256SUMS'), manifest + `${digest('wrong version')}  ${wrong}\n`);
