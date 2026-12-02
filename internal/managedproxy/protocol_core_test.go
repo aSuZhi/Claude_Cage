@@ -202,7 +202,8 @@ func TestCoreCarriesEveryProtocol(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	config["tls"] = map[string]any{"custom-certificates": []string{string(cert)}}
+	// The pinned Mihomo v1.19.33 schema spells this key "custom-certifactes".
+	config["tls"] = map[string]any{"custom-certifactes": []string{string(cert)}}
 	for _, proxy := range config["proxies"].([]any) {
 		proxy.(map[string]any)["server"] = "127.0.0.1"
 	}
@@ -215,6 +216,11 @@ func TestCoreCarriesEveryProtocol(t *testing.T) {
 	waitForProtocol(t, "the generated configuration", func() bool {
 		return API(ctx, profile, "GET", "/proxies/"+Group, nil, nil) == nil
 	})
+	// v1.19.33 constructs QUIC TLS configs before applying custom CAs. Reload
+	// after the fixture CA is installed so those adapters capture its trust pool.
+	if err := API(ctx, profile, "PUT", "/configs", map[string]string{"payload": string(raw)}, nil); err != nil {
+		t.Fatal(err)
+	}
 
 	for _, c := range protocolCases {
 		t.Run(c.name, func(t *testing.T) {

@@ -104,7 +104,7 @@ func TestCoreWebSocketAliasesReachHandshake(t *testing.T) {
 				if err := yaml.Unmarshal(runtime, &conf); err != nil {
 					t.Fatal(err)
 				}
-				conf["tls"] = map[string]any{"custom-certificates": []string{string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}))}}
+				conf["tls"] = map[string]any{"custom-certifactes": []string{string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}))}}
 				runtime, err = yaml.Marshal(conf)
 				if err != nil {
 					t.Fatal(err)

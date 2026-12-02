@@ -127,7 +127,7 @@ func TestCoreLogNamesTheStepADialStoppedAt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	config["tls"] = map[string]any{"custom-certificates": []string{string(cert)}}
+	config["tls"] = map[string]any{"custom-certifactes": []string{string(cert)}}
 	for _, item := range config["proxies"].([]any) {
 		if proxy := item.(map[string]any); proxy["server"] == protocolHost {
 			proxy["server"] = "127.0.0.1"
@@ -158,6 +158,11 @@ func TestCoreLogNamesTheStepADialStoppedAt(t *testing.T) {
 	waitForProtocol(t, "the generated configuration", func() bool {
 		return API(ctx, profile, "GET", "/proxies/"+Group, nil, nil) == nil
 	})
+	// As in the protocol fixture, construct QUIC only after the test CA is loaded.
+	// Force also reapplies the authenticated mixed listener used by these requests.
+	if err := API(ctx, profile, "PUT", "/configs?force=true", map[string]string{"payload": string(raw)}, nil); err != nil {
+		t.Fatal(err)
+	}
 
 	for i, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
